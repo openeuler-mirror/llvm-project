@@ -1198,13 +1198,17 @@ static bool isTrivialLoopInvariantMemoryPhi(MemoryAccess *MA, Loop *L,
     if (!L->contains(InBB))
       continue;
 
-    if (auto *MD = dyn_cast<MemoryDef>(In)) {
-      if (!isNoMemoryInlineAsmClobber(MD))
-        return false;
-      continue;
+    MemoryAccess *SkippedMA = In;
+    if (auto *MD = dyn_cast<MemoryDef>(SkippedMA)) {
+      SkippedMA = skipNoMemoryInlineAsmClobber(SkippedMA);
+      if (MSSA->isLiveOnEntryDef(SkippedMA))
+        continue;
+      BasicBlock *SkippedBB = SkippedMA->getBlock();
+      if (SkippedBB && !L->contains(SkippedBB))
+        continue;
     }
 
-    if (auto *PhiIn = dyn_cast<MemoryPhi>(In)) {
+    if (auto *PhiIn = dyn_cast<MemoryPhi>(SkippedMA)) {
       // FIXME: Ideally, we should recursively check nested MemoryPhis by
       // calling isTrivialLoopInvariantMemoryPhi on their incoming values.
       // This is currently not handled.
