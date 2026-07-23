@@ -427,11 +427,9 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
               Candidates.push_back(C);
               ++NumCandidatesLayer1;
 
-              LLVM_DEBUG({
-                dbgs() << "  [Layer1] Load: " << *LI
-                       << " Latency=" << LPE->AvgLatency
-                       << " Count=" << LPE->Count << "\n";
-              });
+              LLVM_DEBUG(dbgs() << "  [Layer1] Candidate: load latency=" << LPE->AvgLatency
+                     << " count=" << LPE->Count
+                     << " loop=" << L->getHeader()->getName() << "\n");
             }
           }
         }
@@ -771,6 +769,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     // Check stride via SCEV
     Value *LoadPtr = C.Load->getPointerOperand();
     const SCEV *PtrSCEV = SE->getSCEV(LoadPtr);
+    LLVM_DEBUG(dbgs() << "  [findPlacement] LoadPtr SCEV: " << *PtrSCEV << "\n");
     const SCEVAddRecExpr *AddRec = dyn_cast<SCEVAddRecExpr>(PtrSCEV);
     if (!AddRec || !AddRec->isAffine()) {
       LLVM_DEBUG(dbgs() << "  Load pointer is not affine AddRec, skipping\n");
@@ -797,18 +796,21 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     }
 
     unsigned IterTime = estimateIterationTime(C.L);
+    LLVM_DEBUG(dbgs() << "  [findPlacement] IterTime=" << IterTime << "\n");
     if (IterTime == 0) {
       ++NumSkippedDistance;
       return P;
     }
 
     unsigned Distance = estimateDistance(C, IterTime);
+    LLVM_DEBUG(dbgs() << "  [findPlacement] Distance=" << Distance << "\n");
     if (Distance < 1) {
       ++NumSkippedDistance;
       return P;
     }
 
     unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
+    LLVM_DEBUG(dbgs() << "  [findPlacement] MaxAhead=" << MaxAhead << "\n");
     if (Distance > MaxAhead) {
       LLVM_DEBUG(dbgs() << "    Distance " << Distance << " > max "
                         << MaxAhead << ", skipping\n");
@@ -818,6 +820,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
     // Check trip count
     unsigned ConstantMaxTripCount = SE->getSmallConstantMaxTripCount(C.L);
+    LLVM_DEBUG(dbgs() << "  [findPlacement] TripCount=" << ConstantMaxTripCount << "\n");
     if (ConstantMaxTripCount && ConstantMaxTripCount < Distance + 1) {
       LLVM_DEBUG(dbgs() << "  Trip count " << ConstantMaxTripCount
                         << " < distance+1 " << (Distance + 1)
@@ -980,6 +983,9 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
     const SCEVAddRecExpr *AddRec = cast<SCEVAddRecExpr>(PtrSCEV);
 
     // prefetch_addr = base + Distance * stride
+    // For the prefetch, we need the address Distance iterations ahead.
+    // Instead of using SCEVExpander (which can create complex code),
+    // we compute the offset manually: Distance * stride_bytes.
     const SCEV *Stride = AddRec->getStepRecurrence(*SE);
     const SCEV *DistanceSCEV = SE->getConstant(APInt(64, Distance));
     const SCEV *OffsetSCEV = SE->getMulExpr(Stride, DistanceSCEV);
@@ -987,25 +993,25 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 
     // Expand the prefetch address in the loop preheader
     BasicBlock *Preheader = L->getLoopPreheader();
-    IRBuilder<> Builder(Preheader->getTerminator());
+    // Insert prefetch intrinsic in the loop header, before the first
+    // non-PHI instruction. Compute the address there to ensure all
+    // loop variables are available.
+    BasicBlock *Header = L->getHeader();
+    Instruction *InsertPt = &*Header->getFirstInsertionPt();
+    IRBuilder<> Builder(InsertPt);
     Type *I8PtrTy = Builder.getPtrTy();
     SCEVExpander Expander(*SE, F.getParent()->getDataLayout(),
                           "prefetch_addr");
     Value *PrefetchAddr = Expander.expandCodeFor(PrefetchAddrSCEV, I8PtrTy,
-                                                  Preheader->getTerminator());
-
-    // Insert prefetch intrinsic in the loop header, before the first
-    // non-PHI instruction.
-    BasicBlock *Header = L->getHeader();
-    IRBuilder<> PrefetchBuilder(&*Header->getFirstInsertionPt());
+                                                  InsertPt);
 
     // llvm.prefetch(addr, read=0, locality=3, data=1)
-    CallInst *PrefetchCI = PrefetchBuilder.CreateIntrinsic(
+    CallInst *PrefetchCI = Builder.CreateIntrinsic(
         Intrinsic::prefetch,
-        {PrefetchAddr->getType(), PrefetchBuilder.getInt32Ty()},
-        {PrefetchAddr, PrefetchBuilder.getInt32(0),  // read
-         PrefetchBuilder.getInt32(3),                 // high locality
-         PrefetchBuilder.getInt32(1)});               // data cache
+        {PrefetchAddr->getType(), Builder.getInt32Ty()},
+        {PrefetchAddr, Builder.getInt32(0),  // read
+         Builder.getInt32(3),                 // high locality
+         Builder.getInt32(1)});               // data cache
 
     --Budget;
     ++NumPrefetchesDirB;
@@ -1128,11 +1134,12 @@ bool UniversalDataPrefetch::run() {
 
   LLVM_DEBUG({
     dbgs() << "[UniversalPrefetch] Processing function: " << F.getName()
-           << "\n";
+           << " (profile=" << (SampleReader ? "yes" : "no") << ")\n";
   });
 
   if (PrefetchVerboseDump) {
-    dbgs() << "[Prefetch] Function: " << F.getName() << "\n";
+    errs() << "[Prefetch] Function: " << F.getName()
+           << " (profile=" << (SampleReader ? "yes" : "no") << ")\n";
   }
 
   // Phase 0: Precompute module-level info
