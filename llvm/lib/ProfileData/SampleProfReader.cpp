@@ -787,6 +787,10 @@ std::error_code SampleProfileReaderExtBinaryBase::readOneSection(
     if (std::error_code EC = readProfileSymbolList())
       return EC;
     break;
+  case SecLoadProfile:
+    if (std::error_code EC = readLoadProfileSection())
+      return EC;
+    break;
   default:
     if (std::error_code EC = readCustomSection(Entry))
       return EC;
@@ -1341,6 +1345,71 @@ SampleProfileReaderExtBinaryBase::readFuncMetadata(bool ProfileHasAttribute) {
   }
 
   assert(Data == End && "More data is read than expected");
+  return sampleprof_error::success;
+}
+
+std::error_code
+SampleProfileReaderExtBinaryBase::readLoadProfileSection() {
+  auto NumFuncs = readNumber<uint64_t>();
+  if (std::error_code EC = NumFuncs.getError())
+    return EC;
+
+  for (uint64_t I = 0; I < *NumFuncs; ++I) {
+    auto FContext(readSampleContextFromTable());
+    if (std::error_code EC = FContext.getError())
+      return EC;
+
+    FunctionSamples *FProfile = nullptr;
+    auto It = Profiles.find(*FContext);
+    if (It != Profiles.end())
+      FProfile = &It->second;
+
+    auto NumEntries = readNumber<uint32_t>();
+    if (std::error_code EC = NumEntries.getError())
+      return EC;
+
+    for (uint32_t J = 0; J < *NumEntries; ++J) {
+      auto LineOffset = readNumber<uint32_t>();
+      if (std::error_code EC = LineOffset.getError())
+        return EC;
+
+      auto Discriminator = readNumber<uint32_t>();
+      if (std::error_code EC = Discriminator.getError())
+        return EC;
+
+      auto Count = readNumber<uint64_t>();
+      if (std::error_code EC = Count.getError())
+        return EC;
+
+      auto AvgLatency = readNumber<uint32_t>();
+      if (std::error_code EC = AvgLatency.getError())
+        return EC;
+
+      auto MaxLatency = readNumber<uint16_t>();
+      if (std::error_code EC = MaxLatency.getError())
+        return EC;
+
+      auto DataSource = readNumber<uint8_t>();
+      if (std::error_code EC = DataSource.getError())
+        return EC;
+
+      // Read reserved byte.
+      auto Reserved = readNumber<uint8_t>();
+      if (std::error_code EC = Reserved.getError())
+        return EC;
+
+      if (FProfile) {
+        LoadProfileEntry Entry;
+        Entry.Count = *Count;
+        Entry.AvgLatency = *AvgLatency;
+        Entry.MaxLatency = *MaxLatency;
+        Entry.DataSource = *DataSource;
+        Entry.Reserved = *Reserved;
+        FProfile->addLoadProfile(*LineOffset, *Discriminator, Entry);
+      }
+    }
+  }
+
   return sampleprof_error::success;
 }
 

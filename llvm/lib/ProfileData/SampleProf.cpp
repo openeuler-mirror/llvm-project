@@ -109,10 +109,21 @@ void LineLocation::print(raw_ostream &OS) const {
 }
 
 raw_ostream &llvm::sampleprof::operator<<(raw_ostream &OS,
-                                          const LineLocation &Loc) {
+                                           const LineLocation &Loc) {
   Loc.print(OS);
   return OS;
 }
+
+#if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
+LLVM_DUMP_METHOD void LoadProfileEntry::dump() const { print(dbgs()); }
+#endif
+
+raw_ostream &llvm::sampleprof::operator<<(raw_ostream &OS,
+                                           const LoadProfileEntry &LPE) {
+  LPE.print(OS);
+  return OS;
+}
+
 
 /// Merge the samples in \p Other into this record.
 /// Optionally scale sample counts by \p Weight.
@@ -190,6 +201,18 @@ void FunctionSamples::print(raw_ostream &OS, unsigned Indent) const {
     OS << "}\n";
   } else {
     OS << "No inlined callsites in this function\n";
+  }
+
+  OS.indent(Indent);
+  if (!LoadProfiles.empty()) {
+    OS << "Load profile entries {\n";
+    SampleSorter<LineLocation, LoadProfileEntry> SortedLoadProfiles(LoadProfiles);
+    for (const auto &LI : SortedLoadProfiles.get()) {
+      OS.indent(Indent + 2);
+      OS << LI->first << ": " << LI->second << "\n";
+    }
+    OS.indent(Indent);
+    OS << "}\n";
   }
 }
 

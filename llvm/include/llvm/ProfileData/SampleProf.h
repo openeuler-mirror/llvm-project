@@ -123,6 +123,7 @@ enum SecType {
   SecFuncOffsetTable = 4,
   SecFuncMetadata = 5,
   SecCSNameTable = 6,
+  SecLoadProfile = 7,
   // marker for the first type of profile.
   SecFuncProfileFirst = 32,
   SecLBRProfile = SecFuncProfileFirst
@@ -144,6 +145,8 @@ static inline std::string getSecName(SecType Type) {
     return "FunctionMetadata";
   case SecCSNameTable:
     return "CSNameTableSection";
+  case SecLoadProfile:
+    return "LoadProfileSection";
   case SecLBRProfile:
     return "LBRProfileSection";
   default:
@@ -311,6 +314,44 @@ struct LineLocationHash {
 };
 
 raw_ostream &operator<<(raw_ostream &OS, const LineLocation &Loc);
+
+/// Representation of a load profile entry collected by ARM SPE or similar
+/// hardware profiling. Each entry describes the memory access latency
+/// characteristics of a single load instruction at a given source location.
+struct LoadProfileEntry {
+  uint64_t Count = 0;       // Number of SPE samples for this load
+  uint32_t AvgLatency = 0;  // Average latency in cycles
+  uint16_t MaxLatency = 0;  // Maximum observed latency in cycles
+  uint8_t DataSource = 0;   // 0=L1, 1=L2, 2=L3, 3=DRAM (see DataSource enum)
+  uint8_t Reserved = 0;
+
+  // Memory data source classification.
+  enum DataSourceType : uint8_t {
+    DS_L1 = 0,
+    DS_L2 = 1,
+    DS_L3 = 2,
+    DS_DRAM = 3,
+    DS_REMOTE = 4,
+    DS_UNKNOWN = 0xFF
+  };
+
+  bool isDelinquent(uint32_t LatencyThreshold) const {
+    return Count > 0 && AvgLatency >= LatencyThreshold;
+  }
+
+  bool operator==(const LoadProfileEntry &O) const {
+    return Count == O.Count && AvgLatency == O.AvgLatency &&
+           MaxLatency == O.MaxLatency && DataSource == O.DataSource;
+  }
+
+  void print(raw_ostream &OS) const {
+    OS << "Count=" << Count << " AvgLat=" << AvgLatency
+       << " MaxLat=" << MaxLatency << " Src=" << (unsigned)DataSource;
+  }
+  void dump() const;
+};
+
+raw_ostream &operator<<(raw_ostream &OS, const LoadProfileEntry &LPE);
 
 /// Representation of a single sample record.
 ///
@@ -734,6 +775,7 @@ using BodySampleMap = std::map<LineLocation, SampleRecord>;
 // memory, which is *very* significant for large profiles.
 using FunctionSamplesMap = std::map<FunctionId, FunctionSamples>;
 using CallsiteSampleMap = std::map<LineLocation, FunctionSamplesMap>;
+using LoadProfileMap = std::map<LineLocation, LoadProfileEntry>;
 using LocToLocMap =
     std::unordered_map<LineLocation, LineLocation, LineLocationHash>;
 
@@ -977,6 +1019,24 @@ public:
     return CallsiteSamples;
   }
 
+  /// Return all the load profile entries collected for this function.
+  const LoadProfileMap &getLoadProfiles() const { return LoadProfiles; }
+
+  /// Find the load profile entry at the given location.
+  const LoadProfileEntry *
+  findLoadProfile(uint32_t LineOffset, uint32_t Discriminator) const {
+    auto I = LoadProfiles.find(mapIRLocToProfileLoc(
+        LineLocation(LineOffset, Discriminator)));
+    return I == LoadProfiles.end() ? nullptr : &I->second;
+  }
+
+  /// Add or update a load profile entry at the given location.
+  void addLoadProfile(uint32_t LineOffset, uint32_t Discriminator,
+                      const LoadProfileEntry &Entry) {
+    LoadProfiles[mapIRLocToProfileLoc(
+        LineLocation(LineOffset, Discriminator))] = Entry;
+  }
+
   /// Return the maximum of sample counts in a function body. When SkipCallSite
   /// is false, which is the default, the return count includes samples in the
   /// inlined functions. When SkipCallSite is true, the return count only
@@ -1030,6 +1090,23 @@ public:
       for (const auto &Rec : I.second)
         mergeSampleProfErrors(Result,
                               FSMap[Rec.first].merge(Rec.second, Weight));
+    }
+    // Merge load profile entries. When merging, accumulate counts and
+    // recompute average/max latency.
+    for (const auto &I : Other.getLoadProfiles()) {
+      const LineLocation &Loc = I.first;
+      const LoadProfileEntry &OtherEntry = I.second;
+      auto &MyEntry = LoadProfiles[Loc];
+      uint64_t OldTotalLat = (uint64_t)MyEntry.AvgLatency * MyEntry.Count;
+      uint64_t NewTotalLat = (uint64_t)OtherEntry.AvgLatency *
+                             OtherEntry.Count * Weight;
+      MyEntry.Count += OtherEntry.Count * Weight;
+      if (MyEntry.Count > 0)
+        MyEntry.AvgLatency = (OldTotalLat + NewTotalLat) / MyEntry.Count;
+      MyEntry.MaxLatency =
+          std::max(MyEntry.MaxLatency, OtherEntry.MaxLatency);
+      if (OtherEntry.DataSource != LoadProfileEntry::DS_UNKNOWN)
+        MyEntry.DataSource = OtherEntry.DataSource;
     }
     return Result;
   }
@@ -1224,7 +1301,8 @@ public:
            TotalSamples == Other.TotalSamples &&
            TotalHeadSamples == Other.TotalHeadSamples &&
            BodySamples == Other.BodySamples &&
-           CallsiteSamples == Other.CallsiteSamples;
+           CallsiteSamples == Other.CallsiteSamples &&
+           LoadProfiles == Other.LoadProfiles;
   }
 
   bool operator!=(const FunctionSamples &Other) const {
@@ -1273,6 +1351,14 @@ private:
   /// in the call to bar() at line offset 1, the other for all the samples
   /// collected in the call to baz() at line offset 8.
   CallsiteSampleMap CallsiteSamples;
+
+  /// Map load instruction locations to their SPE-collected latency profile.
+  ///
+  /// Each entry contains the memory access latency information collected by
+  /// ARM SPE (Statistical Profiling Extension) or similar hardware profiling.
+  /// This is used by the universal data prefetcher to identify delinquent
+  /// loads (high-latency memory accesses) and insert prefetch instructions.
+  LoadProfileMap LoadProfiles;
 
   /// IR to profile location map generated by stale profile matching.
   ///
