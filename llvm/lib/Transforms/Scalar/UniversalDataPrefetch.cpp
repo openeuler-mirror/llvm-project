@@ -460,16 +460,16 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
 
             // Get delinquent loads in the callee
             for (LoadInst *DL : getDelinquentLoadsIn(Callee)) {
+              const LoadProfileEntry *LPE = getLoadProfile(DL);
+              if (!LPE)
+                continue;
               PrefetchCandidate C;
               C.Layer = CandidateLayer::CrossFunction;
               C.Load = DL;
               C.CallerFunc = &F;
               C.CallSite = CB;
               C.L = L;
-              if (const LoadProfileEntry *LPE = getLoadProfile(DL))
-                C.Profile = *LPE;
-              else
-                continue;
+              C.Profile = *LPE;
               Candidates.push_back(C);
               ++Layer2Count;
 
@@ -511,16 +511,16 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
                             << Callee->getName() << " at " << *CB << "\n");
 
           for (LoadInst *DL : getDelinquentLoadsIn(Callee)) {
+            const LoadProfileEntry *LPE = getLoadProfile(DL);
+            if (!LPE)
+              continue;
             PrefetchCandidate C;
             C.Layer = CandidateLayer::CallChain;
             C.Load = DL;
             C.CallerFunc = &F;
             C.CallSite = CB;
             C.L = nullptr;
-            if (const LoadProfileEntry *LPE = getLoadProfile(DL))
-              C.Profile = *LPE;
-            else
-              continue;
+            C.Profile = *LPE;
             Candidates.push_back(C);
             ++Layer3Count;
 
@@ -716,9 +716,10 @@ LoadInst *UniversalDataPrefetch::cloneAddressSliceFromCallee(
       ClonedLoadPtr, I8PtrTy);
 
   // llvm.prefetch(addr, read=0, locality=3, data=1)
-  CallInst *PrefetchCI = PrefetchBuilder.CreateIntrinsic(
-      Intrinsic::prefetch,
-      {PrefetchPtr->getType(), PrefetchBuilder.getInt32Ty()},
+  Function *PrefetchFunc = Intrinsic::getDeclaration(
+      F.getParent(), Intrinsic::prefetch, PrefetchPtr->getType());
+  CallInst *PrefetchCI = PrefetchBuilder.CreateCall(
+      PrefetchFunc,
       {PrefetchPtr, PrefetchBuilder.getInt32(0),  // read
        PrefetchBuilder.getInt32(3),                // high locality
        PrefetchBuilder.getInt32(1)});              // data cache
@@ -1006,9 +1007,10 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
                                                   InsertPt);
 
     // llvm.prefetch(addr, read=0, locality=3, data=1)
-    CallInst *PrefetchCI = Builder.CreateIntrinsic(
-        Intrinsic::prefetch,
-        {PrefetchAddr->getType(), Builder.getInt32Ty()},
+    Function *PrefetchFunc = Intrinsic::getDeclaration(
+        F.getParent(), Intrinsic::prefetch, PrefetchAddr->getType());
+    CallInst *PrefetchCI = Builder.CreateCall(
+        PrefetchFunc,
         {PrefetchAddr, Builder.getInt32(0),  // read
          Builder.getInt32(3),                 // high locality
          Builder.getInt32(1)});               // data cache
@@ -1100,9 +1102,10 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
     Value *PrefetchPtr = Builder.CreateBitOrPointerCast(
         ClonedLoadPtr, I8PtrTy);
 
-    CallInst *PrefetchCI = Builder.CreateIntrinsic(
-        Intrinsic::prefetch,
-        {PrefetchPtr->getType(), Builder.getInt32Ty()},
+    Function *PrefetchFunc = Intrinsic::getDeclaration(
+        F.getParent(), Intrinsic::prefetch, PrefetchPtr->getType());
+    CallInst *PrefetchCI = Builder.CreateCall(
+        PrefetchFunc,
         {PrefetchPtr, Builder.getInt32(0),  // read
          Builder.getInt32(3),               // high locality
          Builder.getInt32(1)});             // data cache
