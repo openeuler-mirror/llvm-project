@@ -46,6 +46,7 @@
 #include "llvm/ProfileData/SampleProfReader.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -53,6 +54,7 @@
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 
+#include <cmath>
 #include <vector>
 
 #define DEBUG_TYPE "universal-prefetch"
@@ -89,6 +91,11 @@ static cl::opt<unsigned> PrefetchCallChainMinInsns(
 static cl::opt<bool> PrefetchVerboseDump(
     "prefetch-verbose-dump", cl::init(false), cl::Hidden,
     cl::desc("Dump detailed prefetch pass decisions to stderr"));
+
+static cl::opt<std::string> PrefetchProfileFile(
+    "prefetch-profile-file", cl::Hidden,
+    cl::desc("Path to sample profile file with SecLoadProfile for "
+             "universal prefetcher"));
 
 // ============================================================================
 // Statistics
@@ -315,32 +322,27 @@ bool UniversalDataPrefetch::isDelinquentLoad(const Instruction *I) {
 }
 
 unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
-  // Estimate iteration time as: loop_size / issue_width
-  // loop_size = number of instructions in the loop body
-  // issue_width = from TTI (approximated by MicroOpBufferSize or IssueWidth)
-  unsigned LoopSize = 0;
-  for (BasicBlock *BB : L->blocks())
-    LoopSize += BB->size();
+  // Estimate iteration time as the weighted instruction count of the loop body.
+  // The distance formula: distance = K * latency / iteration_time
+  // where K (PrefetchDistanceFactor) implicitly accounts for IPC.
+  // This is equivalent to the existing LoopDataPrefetch approach:
+  //   ItersAhead = PrefetchDistance / LoopSize
+  SmallPtrSet<const Value *, 16> EphValues;
+  CodeMetrics Metrics;
+  for (const auto BB : L->blocks())
+    Metrics.analyzeBasicBlock(BB, *TTI, EphValues);
 
-  // Use SchedModel issue width if available, otherwise default to 4
-  unsigned IssueWidth = 4;
-  if (TTI->getNumberOfRegisters(true) > 0) {
-    // Approximate: use a reasonable default for AArch64 wide cores
-    IssueWidth = 6; // HIP09 default
-  }
-
-  if (LoopSize == 0)
+  if (!Metrics.NumInsts.isValid())
     return 0;
 
-  unsigned IterTime = LoopSize / IssueWidth;
-  if (IterTime == 0)
-    IterTime = 1;
+  unsigned LoopSize = *Metrics.NumInsts.getValue();
+  if (!LoopSize)
+    LoopSize = 1;
 
   LLVM_DEBUG(dbgs() << "    Loop " << L->getHeader()->getName()
-                    << ": size=" << LoopSize << " issue_width=" << IssueWidth
-                    << " iter_time=" << IterTime << " cycles\n");
+                    << ": loop_size=" << LoopSize << "\n");
 
-  return IterTime;
+  return LoopSize;
 }
 
 unsigned UniversalDataPrefetch::estimateDistance(
@@ -446,6 +448,34 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
   // Direction B: Loop-based prefetch
   if (C.L) {
+    // Check stride via SCEV
+    Value *LoadPtr = C.Load->getPointerOperand();
+    const SCEV *PtrSCEV = SE->getSCEV(LoadPtr);
+    const SCEVAddRecExpr *AddRec = dyn_cast<SCEVAddRecExpr>(PtrSCEV);
+    if (!AddRec || !AddRec->isAffine()) {
+      LLVM_DEBUG(dbgs() << "  Load pointer is not affine AddRec, skipping\n");
+      ++NumSkippedDistance;
+      return P;
+    }
+
+    // Check stride is large enough
+    unsigned TargetMinStride = TTI->getMinPrefetchStride(0, 0, 0, false);
+    if (TargetMinStride > 1) {
+      const auto *ConstStride = dyn_cast<SCEVConstant>(AddRec->getStepRecurrence(*SE));
+      if (!ConstStride) {
+        LLVM_DEBUG(dbgs() << "  Non-constant stride with MinStride>1, skipping\n");
+        ++NumSkippedDistance;
+        return P;
+      }
+      unsigned AbsStride = std::abs(ConstStride->getAPInt().getSExtValue());
+      if (TargetMinStride > AbsStride) {
+        LLVM_DEBUG(dbgs() << "  Stride " << AbsStride << " < min "
+                          << TargetMinStride << ", skipping\n");
+        ++NumSkippedDistance;
+        return P;
+      }
+    }
+
     unsigned IterTime = estimateIterationTime(C.L);
     if (IterTime == 0) {
       ++NumSkippedDistance;
@@ -466,19 +496,51 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       return P;
     }
 
+    // Check trip count
+    unsigned ConstantMaxTripCount = SE->getSmallConstantMaxTripCount(C.L);
+    if (ConstantMaxTripCount && ConstantMaxTripCount < Distance + 1) {
+      LLVM_DEBUG(dbgs() << "  Trip count " << ConstantMaxTripCount
+                        << " < distance+1 " << (Distance + 1)
+                        << ", skipping\n");
+      ++NumSkippedDistance;
+      return P;
+    }
+
+    // Check that the prefetch address is safe to expand
+    const SCEV *Stride = AddRec->getStepRecurrence(*SE);
+    const SCEV *DistanceSCEV = SE->getConstant(APInt(64, Distance));
+    const SCEV *OffsetSCEV = SE->getMulExpr(Stride, DistanceSCEV);
+    const SCEV *PrefetchAddrSCEV = SE->getAddExpr(PtrSCEV, OffsetSCEV);
+
+    BasicBlock *Preheader = C.L->getLoopPreheader();
+    if (!Preheader) {
+      LLVM_DEBUG(dbgs() << "  No preheader, skipping\n");
+      ++NumSkippedSafety;
+      return P;
+    }
+
+    SCEVExpander Expander(*SE, F.getParent()->getDataLayout(),
+                          "prefetch_addr");
+    if (!Expander.isSafeToExpand(PrefetchAddrSCEV)) {
+      LLVM_DEBUG(dbgs() << "  Prefetch address not safe to expand, skipping\n");
+      ++NumSkippedSafety;
+      return P;
+    }
+
     P.Dir = PrefetchDirection::DirectionB;
     P.TargetLoop = C.L;
     P.Distance = Distance;
 
     LLVM_DEBUG(dbgs() << "  [DirectionB] Loop="
                       << C.L->getHeader()->getName()
-                      << " Distance=" << Distance << "\n");
+                      << " Distance=" << Distance
+                      << " IterTime=" << IterTime
+                      << " Latency=" << C.Profile.AvgLatency << "\n");
 
     return P;
   }
 
   // Direction A: Call-chain delay (implemented in Phase 5)
-  // TODO: implement Direction A
   return P;
 }
 
@@ -527,39 +589,30 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
     Loop *L = P.TargetLoop;
     unsigned Distance = P.Distance;
 
-    // Extract address slice
+    LLVM_DEBUG({
+      dbgs() << "[UniversalPrefetch] === Step 6: Code Generation ===\n";
+      dbgs() << "  Direction: B (loop-based)\n";
+      dbgs() << "  TargetLoop: " << L->getHeader()->getName() << "\n";
+      dbgs() << "  Distance: " << Distance << " iterations\n";
+    });
+
+    // Extract address slice for debugging/profiling
     SmallVector<Instruction *, 16> Slice;
     extractAddressSlice(C.Load, Slice);
 
     LLVM_DEBUG({
-      dbgs() << "[UniversalPrefetch] === Step 6: Code Generation ===\n";
       dbgs() << "  Slice for load: " << *C.Load << "\n";
       for (auto *I : Slice)
         dbgs() << "    " << *I << "\n";
       dbgs() << "  Slice size: " << Slice.size() << " instructions\n";
     });
 
-    // Try to compute the prefetch address using SCEV
-    // Get the pointer operand of the load
+    // Compute the prefetch address using SCEV
     Value *LoadPtr = C.Load->getPointerOperand();
-
-    // Use SCEV to compute the address Distance iterations ahead
     const SCEV *PtrSCEV = SE->getSCEV(LoadPtr);
-    if (!PtrSCEV) {
-      LLVM_DEBUG(dbgs() << "  Cannot get SCEV for load pointer, skipping\n");
-      ++NumSkippedSafety;
-      return false;
-    }
+    const SCEVAddRecExpr *AddRec = cast<SCEVAddRecExpr>(PtrSCEV);
 
-    // Get the stride of the load in the loop
-    const SCEVAddRecExpr *AddRec = dyn_cast<SCEVAddRecExpr>(PtrSCEV);
-    if (!AddRec) {
-      LLVM_DEBUG(dbgs() << "  Load pointer is not AddRec, skipping\n");
-      ++NumSkippedSafety;
-      return false;
-    }
-
-    // Compute the prefetch address: base + Distance * stride
+    // prefetch_addr = base + Distance * stride
     const SCEV *Stride = AddRec->getStepRecurrence(*SE);
     const SCEV *DistanceSCEV = SE->getConstant(APInt(64, Distance));
     const SCEV *OffsetSCEV = SE->getMulExpr(Stride, DistanceSCEV);
@@ -567,34 +620,20 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 
     // Expand the prefetch address in the loop preheader
     BasicBlock *Preheader = L->getLoopPreheader();
-    if (!Preheader) {
-      LLVM_DEBUG(dbgs() << "  No preheader, skipping\n");
-      ++NumSkippedSafety;
-      return false;
-    }
-
     IRBuilder<> Builder(Preheader->getTerminator());
     Type *I8PtrTy = Builder.getPtrTy();
     SCEVExpander Expander(*SE, F.getParent()->getDataLayout(),
                           "prefetch_addr");
+    Value *PrefetchAddr = Expander.expandCodeFor(PrefetchAddrSCEV, I8PtrTy,
+                                                  Preheader->getTerminator());
 
-    // Check if safe to expand
-    if (!Expander.isSafeToExpand(PrefetchAddrSCEV)) {
-      LLVM_DEBUG(dbgs() << "  Prefetch address not safe to expand, skipping\n");
-      ++NumSkippedSafety;
-      return false;
-    }
-
-    Value *PrefetchAddr =
-        Expander.expandCodeFor(PrefetchAddrSCEV, I8PtrTy,
-                               Preheader->getTerminator());
-
-    // Insert prefetch intrinsic in the loop header
+    // Insert prefetch intrinsic in the loop header, before the first
+    // non-PHI instruction.
     BasicBlock *Header = L->getHeader();
     IRBuilder<> PrefetchBuilder(&*Header->getFirstInsertionPt());
 
     // llvm.prefetch(addr, read=0, locality=3, data=1)
-    PrefetchBuilder.CreateIntrinsic(
+    CallInst *PrefetchCI = PrefetchBuilder.CreateIntrinsic(
         Intrinsic::prefetch,
         {PrefetchAddr->getType(), PrefetchBuilder.getInt32Ty()},
         {PrefetchAddr, PrefetchBuilder.getInt32(0),  // read
@@ -604,8 +643,7 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
     --Budget;
     ++NumPrefetchesDirB;
 
-    LLVM_DEBUG(dbgs() << "  Inserted prefetch at: "
-                      << *Header->getFirstInsertionPt() << "\n"
+    LLVM_DEBUG(dbgs() << "  Inserted prefetch: " << *PrefetchCI << "\n"
                       << "  Prefetch addr: " << *PrefetchAddr << "\n");
 
     ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchInserted", C.Load)
@@ -726,15 +764,33 @@ public:
     auto *TTI = &getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
     auto *ORE = &getAnalysis<OptimizationRemarkEmitterWrapperPass>().getORE();
 
-    // Try to get SampleProfileReader if available
-    SampleProfileReader *SampleReader = nullptr;
-    // The SampleProfileReader is loaded by the SampleProfileLoaderPass which
-    // runs earlier in the pipeline. We access it through the function's
-    // module-level metadata or through a global reader.
-    // For now, we leave this as nullptr and rely on the profile being
-    // loaded by an earlier pass. This will be connected in Phase 3.
+    // Load the sample profile reader if a profile file is specified.
+    // The profile should contain SecLoadProfile entries with load latency
+    // information collected by ARM SPE.
+    std::unique_ptr<SampleProfileReader> ProfileReader;
+    if (!PrefetchProfileFile.empty()) {
+      LLVMContext &Ctx = F.getContext();
+      auto FS = vfs::getRealFileSystem();
+      auto ReaderOrErr =
+          SampleProfileReader::create(PrefetchProfileFile, Ctx, *FS);
+      if (std::error_code EC = ReaderOrErr.getError()) {
+        LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to load profile: "
+                          << EC.message() << "\n");
+      } else {
+        ProfileReader = std::move(ReaderOrErr.get());
+        if (std::error_code EC = ProfileReader->read()) {
+          LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to read profile: "
+                            << EC.message() << "\n");
+          ProfileReader.reset();
+        } else {
+          LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Loaded profile from "
+                            << PrefetchProfileFile << "\n");
+        }
+      }
+    }
 
-    UniversalDataPrefetch Impl(F, AA, AC, DT, LI, SE, TTI, ORE, SampleReader);
+    UniversalDataPrefetch Impl(F, AA, AC, DT, LI, SE, TTI, ORE,
+                               ProfileReader.get());
     return Impl.run();
   }
 };
@@ -775,10 +831,21 @@ UniversalDataPrefetchPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto &TTI = AM.getResult<TargetIRAnalysis>(F);
   auto &ORE = AM.getResult<OptimizationRemarkEmitterAnalysis>(F);
 
-  SampleProfileReader *SampleReader = nullptr;
+  std::unique_ptr<SampleProfileReader> ProfileReader;
+  if (!PrefetchProfileFile.empty()) {
+    LLVMContext &Ctx = F.getContext();
+    auto FS = vfs::getRealFileSystem();
+    auto ReaderOrErr =
+        SampleProfileReader::create(PrefetchProfileFile, Ctx, *FS);
+    if (!ReaderOrErr.getError()) {
+      ProfileReader = std::move(ReaderOrErr.get());
+      if (ProfileReader->read())
+        ProfileReader.reset();
+    }
+  }
 
   UniversalDataPrefetch Impl(F, &AA, &AC, &DT, &LI, &SE, &TTI, &ORE,
-                             SampleReader);
+                             ProfileReader.get());
   bool Changed = Impl.run();
 
   if (!Changed)
