@@ -969,11 +969,41 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     }
   }
 
-  if (!FoundIV || !Info.IndexLoad) {
-    LLVM_DEBUG(dbgs() << "  [IndirectAccess] IV=" << FoundIV
-                      << " IndexLoad=" << (Info.IndexLoad != nullptr)
-                      << " - incomplete chain\n");
+  if (!FoundIV) {
+    LLVM_DEBUG(dbgs() << "  [IndirectAccess] No IV found\n");
     return false;
+  }
+
+  // If no IndexLoad found, the dependency chain is pure computation
+  // (e.g., b[compute_index(i)] where compute_index is inlined).
+  // In this case, all instructions are "PreIndex" (between IV and target load),
+  // and there's no intermediate load to prefetch or boundary-check.
+  // We treat this as a single-level indirect prefetch: clone the entire
+  // computation chain with advanced IV, then prefetch the result.
+  if (!Info.IndexLoad) {
+    // All instructions between IV and target load go into PreIndexInsts
+    for (Instruction *I : PostOrder) {
+      if (I == Info.IV || I == TargetLoad)
+        continue;
+      // Include StartInst (target load's pointer) in the chain
+      // so it gets cloned and appears in VMap
+      Info.PreIndexInsts.push_back(I);
+    }
+
+    // Verify: the index load's pointer (i.e., the target load's pointer)
+    // should depend on IV through the computation chain
+    // (No SCEV check needed since there's no index load)
+
+    Info.Valid = true;
+    LLVM_DEBUG({
+      dbgs() << "  [IndirectAccess] Analysis succeeded (no index load, "
+             << "pure computation chain):\n";
+      dbgs() << "    IV: " << *Info.IV << " step=" << Info.Step << "\n";
+      dbgs() << "    PreIndexInsts (" << Info.PreIndexInsts.size() << "):\n";
+      for (auto *I : Info.PreIndexInsts)
+        dbgs() << "      " << *I << "\n";
+    });
+    return true;
   }
 
   // Now split PostOrder into PreIndexInsts and PostIndexInsts
@@ -1050,16 +1080,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       LLVM_DEBUG(dbgs() << "  Load pointer not affine, trying indirect access...\n");
 
       if (analyzeIndirectAccess(C, P.Indirect)) {
-        // Need profile for both index load and target load
-        const LoadProfileEntry *IndexProfile =
-            getLoadProfile(P.Indirect.IndexLoad);
         const LoadProfileEntry *TargetProfile = getLoadProfile(C.Load);
-
-        if (!IndexProfile || !IndexProfile->isDelinquent(PrefetchMinLatency)) {
-          LLVM_DEBUG(dbgs() << "  Index load not delinquent, skipping indirect\n");
-          ++NumSkippedDistance;
-          return P;
-        }
         if (!TargetProfile || !TargetProfile->isDelinquent(PrefetchMinLatency)) {
           LLVM_DEBUG(dbgs() << "  Target load not delinquent, skipping indirect\n");
           ++NumSkippedDistance;
@@ -1072,13 +1093,31 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
           return P;
         }
 
-        // k = index prefetch distance, n+k = data prefetch distance
-        unsigned k = (unsigned)std::ceil(
-            PrefetchDistanceFactor * IndexProfile->AvgLatency / IterTime);
-        unsigned n = (unsigned)std::ceil(
-            PrefetchDistanceFactor * TargetProfile->AvgLatency / IterTime);
-        if (k < 1) k = 1;
-        if (n < k + 1) n = k + 1; // data prefetch must be further than index
+        unsigned k, n;
+        if (P.Indirect.IndexLoad) {
+          // Two-level prefetch: need profile for index load too
+          const LoadProfileEntry *IndexProfile =
+              getLoadProfile(P.Indirect.IndexLoad);
+          if (!IndexProfile || !IndexProfile->isDelinquent(PrefetchMinLatency)) {
+            LLVM_DEBUG(dbgs() << "  Index load not delinquent, skipping indirect\n");
+            ++NumSkippedDistance;
+            return P;
+          }
+          k = (unsigned)std::ceil(
+              PrefetchDistanceFactor * IndexProfile->AvgLatency / IterTime);
+          n = (unsigned)std::ceil(
+              PrefetchDistanceFactor * TargetProfile->AvgLatency / IterTime);
+        } else {
+          // Single-level: no index load, pure computation chain
+          // Only need data prefetch, no index prefetch
+          k = 0;
+          n = (unsigned)std::ceil(
+              PrefetchDistanceFactor * TargetProfile->AvgLatency / IterTime);
+        }
+
+        if (k < 1 && P.Indirect.IndexLoad) k = 1;
+        if (n < 1) n = 1;
+        if (P.Indirect.IndexLoad && n < k + 1) n = k + 1;
 
         unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
         if (n > MaxAhead) {
@@ -1108,10 +1147,15 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
         P.IndexDistance = k;
         P.DataDistance = n;
 
-        LLVM_DEBUG(dbgs() << "  [DirectionBIndirect] k=" << k << " n=" << n
-                          << " IterTime=" << IterTime
-                          << " IndexLat=" << IndexProfile->AvgLatency
-                          << " DataLat=" << TargetProfile->AvgLatency << "\n");
+        LLVM_DEBUG({
+          dbgs() << "  [DirectionBIndirect] k=" << k << " n=" << n
+                 << " IterTime=" << IterTime;
+          if (P.Indirect.IndexLoad) {
+            const LoadProfileEntry *IP = getLoadProfile(P.Indirect.IndexLoad);
+            dbgs() << " IndexLat=" << (IP ? IP->AvgLatency : 0);
+          }
+          dbgs() << " DataLat=" << TargetProfile->AvgLatency << "\n";
+        });
 
         return P;
       }
@@ -1334,9 +1378,11 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
 
   // ========================================================================
   // Part 1: Index prefetch (distance k, no boundary check needed)
+  // Only when there's an index load (two-level pattern).
   // ========================================================================
-  // prefetch &a[iv + k]
-  // The index load's pointer is SCEV-analyzable (&a[iv] is affine).
+  if (Info.IndexLoad && k > 0) {
+    // prefetch &a[iv + k]
+    // The index load's pointer is SCEV-analyzable (&a[iv] is affine).
 
   Value *IndexLoadPtr = Info.IndexLoad->getPointerOperand();
   const SCEV *IndexPtrSCEV = SE->getSCEV(IndexLoadPtr);
@@ -1366,9 +1412,10 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
        Builder.getInt32(1)});                    // data cache
 
   LLVM_DEBUG(dbgs() << "  Inserted index prefetch: " << *IndexPrefetch << "\n");
+  } // end if (Info.IndexLoad && k > 0)
 
   // ========================================================================
-  // Part 2: Data prefetch (distance k+n, needs boundary check)
+  // Part 2: Data prefetch (distance n, needs boundary check)
   // ========================================================================
 
   // Get IV type
@@ -1434,51 +1481,46 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     LLVM_DEBUG(dbgs() << "  Cloned pre-index: " << *Clone << "\n");
   }
 
-  // Clone the index load with the new pointer
-  // The index load's pointer should now be in VMap
-  Value *OrigIndexPtr = Info.IndexLoad->getPointerOperand();
-  Value *NewIndexPtr = VMap.lookup(OrigIndexPtr);
-  if (!NewIndexPtr) {
-    // The pointer might be the IV itself (e.g., gep a, iv where gep is in PreIndexInsts)
-    // Or it might be an instruction not in PreIndexInsts
-    NewIndexPtr = OrigIndexPtr;
-    // Try to find in VMap after stripping pointer casts
-    Value *Stripped = OrigIndexPtr->stripPointerCasts();
-    if (auto *StrippedInst = dyn_cast<Instruction>(Stripped))
-      NewIndexPtr = VMap.lookup(StrippedInst);
-  }
-
-  if (!NewIndexPtr || NewIndexPtr == OrigIndexPtr) {
-    LLVM_DEBUG(dbgs() << "  Cannot find transformed index load pointer\n");
-    ++NumSkippedSafety;
-    return false;
-  }
-
-  LoadInst *ClonedIndexLoad = cast<LoadInst>(Info.IndexLoad->clone());
-  ClonedIndexLoad->setDebugLoc(DebugLoc());
-  ClonedIndexLoad->setName(Info.IndexLoad->getName() + ".pref");
-  ClonedIndexLoad->setOperand(0, NewIndexPtr);
-  Builder.Insert(ClonedIndexLoad);
-  VMap[Info.IndexLoad] = ClonedIndexLoad;
-
-  LLVM_DEBUG(dbgs() << "  Cloned index load: " << *ClonedIndexLoad << "\n");
-
-  // Clone PostIndexInsts: replace IndexLoad with ClonedIndexLoad
-  for (Instruction *I : Info.PostIndexInsts) {
-    Instruction *Clone = I->clone();
-    Clone->setDebugLoc(DebugLoc());
-    Clone->setName(I->getName() + ".pref");
-    Builder.Insert(Clone);
-
-    // Remap operands
-    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-      Value *Op = Clone->getOperand(OpIdx);
-      auto It = VMap.find(Op);
-      if (It != VMap.end())
-        Clone->setOperand(OpIdx, It->second);
+  // Clone the index load (if present) and post-index instructions
+  if (Info.IndexLoad) {
+    // Clone the index load with the new pointer
+    Value *OrigIndexPtr = Info.IndexLoad->getPointerOperand();
+    Value *NewIndexPtr = VMap.lookup(OrigIndexPtr);
+    if (!NewIndexPtr) {
+      Value *Stripped = OrigIndexPtr->stripPointerCasts();
+      if (auto *StrippedInst = dyn_cast<Instruction>(Stripped))
+        NewIndexPtr = VMap.lookup(StrippedInst);
     }
-    VMap[I] = Clone;
-    LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
+
+    if (!NewIndexPtr || NewIndexPtr == OrigIndexPtr) {
+      LLVM_DEBUG(dbgs() << "  Cannot find transformed index load pointer\n");
+      ++NumSkippedSafety;
+      return false;
+    }
+
+    LoadInst *ClonedIndexLoad = cast<LoadInst>(Info.IndexLoad->clone());
+    ClonedIndexLoad->setDebugLoc(DebugLoc());
+    ClonedIndexLoad->setName(Info.IndexLoad->getName() + ".pref");
+    ClonedIndexLoad->setOperand(0, NewIndexPtr);
+    Builder.Insert(ClonedIndexLoad);
+    VMap[Info.IndexLoad] = ClonedIndexLoad;
+    LLVM_DEBUG(dbgs() << "  Cloned index load: " << *ClonedIndexLoad << "\n");
+
+    // Clone PostIndexInsts: replace IndexLoad with ClonedIndexLoad
+    for (Instruction *I : Info.PostIndexInsts) {
+      Instruction *Clone = I->clone();
+      Clone->setDebugLoc(DebugLoc());
+      Clone->setName(I->getName() + ".pref");
+      Builder.Insert(Clone);
+      for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+        Value *Op = Clone->getOperand(OpIdx);
+        auto It = VMap.find(Op);
+        if (It != VMap.end())
+          Clone->setOperand(OpIdx, It->second);
+      }
+      VMap[I] = Clone;
+      LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
+    }
   }
 
   // The data prefetch address is the result of the last cloned instruction
