@@ -31,7 +31,9 @@
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CodeMetrics.h"
+#include "llvm/Analysis/IVDescriptors.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -106,6 +108,7 @@ STATISTIC(NumCandidatesLayer1, "Candidates from Layer 1 (loop-local)");
 STATISTIC(NumCandidatesLayer2, "Candidates from Layer 2 (cross-function)");
 STATISTIC(NumCandidatesLayer3, "Candidates from Layer 3 (call-chain)");
 STATISTIC(NumPrefetchesDirB, "Prefetches inserted (Direction B, loop-based)");
+STATISTIC(NumPrefetchesDirBIndirect, "Prefetches inserted (Direction B indirect)");
 STATISTIC(NumPrefetchesDirA, "Prefetches inserted (Direction A, call-chain)");
 STATISTIC(NumPartialInlined, "Partial inlining performed");
 STATISTIC(NumSkippedProfit, "Candidates skipped by profitability check");
@@ -124,7 +127,7 @@ namespace {
 enum class CandidateLayer { LoopLocal, CrossFunction, CallChain };
 
 /// Describes the prefetch placement direction.
-enum class PrefetchDirection { Skip, DirectionA, DirectionB };
+enum class PrefetchDirection { Skip, DirectionA, DirectionB, DirectionBIndirect };
 
 /// A delinquent load identified as a prefetch candidate.
 struct PrefetchCandidate {
@@ -137,11 +140,44 @@ struct PrefetchCandidate {
   unsigned SliceSize = 0; // Number of instructions in address slice
 };
 
+/// Information about an indirect memory access pattern (e.g. b[a[i]]).
+/// Stores the use-def chain from the loop induction variable to the
+/// target load, enabling two-level prefetch generation.
+struct IndirectAccessInfo {
+  /// The loop induction variable PHI node.
+  PHINode *IV = nullptr;
+  /// Constant step of the induction variable.
+  int64_t Step = 0;
+  /// Whether the step is positive.
+  bool PositiveStep = true;
+
+  /// The intermediate index load (e.g. a[i] in b[a[i]]).
+  LoadInst *IndexLoad = nullptr;
+
+  /// Instructions from IV to IndexLoad (exclusive of both),
+  /// in topological order (definitions before uses).
+  /// E.g. [gep a, iv]
+  SmallVector<Instruction *, 8> PreIndexInsts;
+
+  /// Instructions from IndexLoad to TargetLoad (exclusive of both),
+  /// in topological order.
+  /// E.g. [mul idx 16, gep b, ...]
+  SmallVector<Instruction *, 8> PostIndexInsts;
+
+  /// Whether the analysis succeeded.
+  bool Valid = false;
+};
+
 /// Placement decision for a candidate.
 struct PlacementDecision {
   PrefetchDirection Dir = PrefetchDirection::Skip;
   Loop *TargetLoop = nullptr;
   unsigned Distance = 0; // Iterations ahead (Direction B) or 0 (Direction A)
+
+  // For DirectionBIndirect: two-level prefetch distances
+  unsigned IndexDistance = 0;  // k: index prefetch distance
+  unsigned DataDistance = 0;   // k+n: data prefetch distance
+  IndirectAccessInfo Indirect;
 };
 
 /// Module-level precomputed information about delinquent loads.
@@ -208,12 +244,15 @@ private:
 
   // --- Step 4: Placement decision ---
   PlacementDecision findPlacement(PrefetchCandidate &C);
+  bool analyzeIndirectAccess(PrefetchCandidate &C, IndirectAccessInfo &Info);
 
   // --- Step 5: Profitability ---
   bool isProfitable(const PrefetchCandidate &C, unsigned SliceSize);
 
   // --- Step 6: Code generation ---
   bool generateCode(PrefetchCandidate &C, const PlacementDecision &P);
+  bool generateIndirectPrefetchCode(PrefetchCandidate &C,
+                                    const PlacementDecision &P);
 
   // --- Helper functions ---
   const LoadProfileEntry *getLoadProfile(const Instruction *I);
@@ -774,6 +813,227 @@ bool UniversalDataPrefetch::performPartialInlining(PrefetchCandidate &C) {
   return Result == nullptr;
 }
 
+// ============================================================================
+// Indirect access analysis: analyze use-def chain for b[a[i]] patterns
+// ============================================================================
+
+bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
+                                                   IndirectAccessInfo &Info) {
+  // DFS post-order traversal from the target load's pointer operand
+  // to find the loop induction variable and any intermediate loads.
+  //
+  // For b[a[i]*16]:
+  //   TargetLoad = load b[a[i]*16]
+  //   → gep b, mul(a[i], 16)        (PostIndexInsts)
+  //   → mul a[i], 16                (PostIndexInsts)
+  //   → load a[i]  = IndexLoad
+  //   → gep a, iv                   (PreIndexInsts)
+  //   → phi iv                      (IV found, done)
+
+  LoadInst *TargetLoad = C.Load;
+  Loop *L = C.L;
+  if (!L || !TargetLoad)
+    return false;
+
+  // Collect store pointers in the loop for alias checking
+  SmallVector<StoreInst *, 4> LoopStores;
+  for (BasicBlock *BB : L->blocks())
+    for (Instruction &I : *BB)
+      if (auto *SI = dyn_cast<StoreInst>(&I))
+        LoopStores.push_back(SI);
+
+  // DFS post-order worklist: (instruction, expanded)
+  SmallVector<std::pair<Instruction *, bool>, 32> Worklist;
+  SmallPtrSet<Instruction *, 32> Visited;
+
+  // Start from the pointer operand of the target load
+  Value *StartPtr = TargetLoad->getPointerOperand()->stripPointerCasts();
+  Instruction *StartInst = dyn_cast<Instruction>(StartPtr);
+  if (!StartInst)
+    return false;
+  Worklist.push_back({StartInst, false});
+
+  // Post-order result (definitions before uses)
+  SmallVector<Instruction *, 16> PostOrder;
+
+  while (!Worklist.empty()) {
+    auto [I, Expanded] = Worklist.pop_back_val();
+    if (!I)
+      continue;
+
+    // For first visit (not expanded), check if already visited
+    if (!Expanded && Visited.count(I))
+      continue;
+
+    // For second visit (expanded), skip if not in Visited
+    if (Expanded && !Visited.count(I))
+      continue;
+
+    if (!Expanded)
+      Visited.insert(I);
+
+    // Stop at loop-invariant values (only on first visit)
+    if (!Expanded && L->isLoopInvariant(I))
+      continue;
+
+    // Stop at arguments, constants, globals
+    if (isa<Argument>(I) || isa<Constant>(I) || isa<GlobalValue>(I))
+      continue;
+
+    if (!Expanded) {
+      // First visit: push back with Expanded=true, then push operands
+      Worklist.push_back({I, true});
+
+      for (Use &U : I->operands()) {
+        Value *Op = U.get();
+        if (auto *OpInst = dyn_cast<Instruction>(Op)) {
+          if (!Visited.count(OpInst) &&
+              !isa<Argument>(OpInst) && !isa<Constant>(OpInst) &&
+              !isa<GlobalValue>(OpInst))
+            Worklist.push_back({OpInst, false});
+        }
+      }
+    } else {
+      // Second visit: all children processed
+      PostOrder.push_back(I);
+    }
+  }
+
+  // Now scan PostOrder to find IV, IndexLoad, and classify instructions
+  bool FoundIV = false;
+
+  for (Instruction *I : PostOrder) {
+    if (auto *PN = dyn_cast<PHINode>(I)) {
+      // Check if this is a loop induction variable using SCEV
+      // (more robust than InductionDescriptor for unrolled loops)
+      const SCEV *PHISCEV = SE->getSCEV(PN);
+      const auto *AddRec = dyn_cast<SCEVAddRecExpr>(PHISCEV);
+      if (AddRec && AddRec->getLoop() == L) {
+        const SCEV *StepSCEV = AddRec->getStepRecurrence(*SE);
+        if (const auto *ConstStep = dyn_cast<SCEVConstant>(StepSCEV)) {
+          Info.IV = PN;
+          Info.Step = ConstStep->getAPInt().getSExtValue();
+          Info.PositiveStep = Info.Step > 0;
+          if (!Info.PositiveStep)
+            Info.Step = -Info.Step;
+          FoundIV = true;
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Found IV: " << *PN
+                            << " step=" << Info.Step << "\n");
+          continue;
+        }
+      }
+      // Non-induction PHI or non-constant step
+      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I
+                        << " SCEV: " << *PHISCEV << "\n");
+      return false;
+    }
+
+    if (auto *LI = dyn_cast<LoadInst>(I)) {
+      // Found a load in the dependency chain
+      if (LI == TargetLoad)
+        continue; // Skip the target load itself
+
+      if (Info.IndexLoad) {
+        // Already have an index load - this is 3+ level indirection
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Multiple intermediate loads, "
+                             "not supported\n");
+        return false;
+      }
+
+      // Check alias safety: index load must not alias with any store
+      MemoryLocation LoadLoc = MemoryLocation::get(LI);
+      for (StoreInst *SI : LoopStores) {
+        MemoryLocation StoreLoc = MemoryLocation::get(SI);
+        if (!AA->isNoAlias(LoadLoc, StoreLoc)) {
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Index load may alias with "
+                               "store, skipping\n");
+          return false;
+        }
+      }
+
+      Info.IndexLoad = LI;
+      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Found index load: " << *LI
+                        << "\n");
+      continue;
+    }
+
+    if (auto *CB = dyn_cast<CallBase>(I)) {
+      // Only allow pure, nothrow calls (already inlined functions)
+      if (CB->mayReadOrWriteMemory() || !CB->doesNotThrow()) {
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call with side effects: "
+                          << *I << "\n");
+        return false;
+      }
+      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Pure call allowed: " << *I
+                        << "\n");
+    }
+  }
+
+  if (!FoundIV || !Info.IndexLoad) {
+    LLVM_DEBUG(dbgs() << "  [IndirectAccess] IV=" << FoundIV
+                      << " IndexLoad=" << (Info.IndexLoad != nullptr)
+                      << " - incomplete chain\n");
+    return false;
+  }
+
+  // Now split PostOrder into PreIndexInsts and PostIndexInsts
+  // PreIndexInsts: instructions after IndexLoad in PostOrder (i.e.,
+  //   between IV and IndexLoad, since PostOrder is topological)
+  // PostIndexInsts: instructions before IndexLoad in PostOrder (i.e.,
+  //   between IndexLoad and TargetLoad)
+  //
+  // PostOrder is: [IV, ..., PreIndex, IndexLoad, PostIndex, ..., TargetLoadPtr]
+  // We want:
+  //   PreIndexInsts  = everything between IV (exclusive) and IndexLoad (exclusive)
+  //   PostIndexInsts = everything between IndexLoad (exclusive) and end (exclusive of target load's ptr)
+
+  bool FoundIndexLoad = false;
+  for (Instruction *I : PostOrder) {
+    if (I == Info.IV)
+      continue;
+    if (I == Info.IndexLoad) {
+      FoundIndexLoad = true;
+      continue;
+    }
+    if (I == TargetLoad || I == StartInst)
+      continue;
+
+    if (!FoundIndexLoad) {
+      // Between IV and IndexLoad
+      Info.PreIndexInsts.push_back(I);
+    } else {
+      // Between IndexLoad and TargetLoad
+      Info.PostIndexInsts.push_back(I);
+    }
+  }
+
+  // Verify: the index load's pointer operand should be SCEV-analyzable
+  // (i.e., &a[iv] is affine)
+  Value *IndexLoadPtr = Info.IndexLoad->getPointerOperand();
+  const SCEV *IndexPtrSCEV = SE->getSCEV(IndexLoadPtr);
+  if (!isa<SCEVAddRecExpr>(IndexPtrSCEV)) {
+    LLVM_DEBUG(dbgs() << "  [IndirectAccess] Index load pointer not affine: "
+                      << *IndexPtrSCEV << "\n");
+    return false;
+  }
+
+  Info.Valid = true;
+
+  LLVM_DEBUG({
+    dbgs() << "  [IndirectAccess] Analysis succeeded!\n";
+    dbgs() << "    IV: " << *Info.IV << " step=" << Info.Step << "\n";
+    dbgs() << "    IndexLoad: " << *Info.IndexLoad << "\n";
+    dbgs() << "    PreIndexInsts (" << Info.PreIndexInsts.size() << "):\n";
+    for (auto *I : Info.PreIndexInsts)
+      dbgs() << "      " << *I << "\n";
+    dbgs() << "    PostIndexInsts (" << Info.PostIndexInsts.size() << "):\n";
+    for (auto *I : Info.PostIndexInsts)
+      dbgs() << "      " << *I << "\n";
+  });
+
+  return true;
+}
+
 PlacementDecision UniversalDataPrefetch::findPlacement(
     PrefetchCandidate &C) {
   PlacementDecision P;
@@ -786,7 +1046,77 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     LLVM_DEBUG(dbgs() << "  [findPlacement] LoadPtr SCEV: " << *PtrSCEV << "\n");
     const SCEVAddRecExpr *AddRec = dyn_cast<SCEVAddRecExpr>(PtrSCEV);
     if (!AddRec || !AddRec->isAffine()) {
-      LLVM_DEBUG(dbgs() << "  Load pointer is not affine AddRec, skipping\n");
+      // SCEV can't analyze this load - try indirect access analysis
+      LLVM_DEBUG(dbgs() << "  Load pointer not affine, trying indirect access...\n");
+
+      if (analyzeIndirectAccess(C, P.Indirect)) {
+        // Need profile for both index load and target load
+        const LoadProfileEntry *IndexProfile =
+            getLoadProfile(P.Indirect.IndexLoad);
+        const LoadProfileEntry *TargetProfile = getLoadProfile(C.Load);
+
+        if (!IndexProfile || !IndexProfile->isDelinquent(PrefetchMinLatency)) {
+          LLVM_DEBUG(dbgs() << "  Index load not delinquent, skipping indirect\n");
+          ++NumSkippedDistance;
+          return P;
+        }
+        if (!TargetProfile || !TargetProfile->isDelinquent(PrefetchMinLatency)) {
+          LLVM_DEBUG(dbgs() << "  Target load not delinquent, skipping indirect\n");
+          ++NumSkippedDistance;
+          return P;
+        }
+
+        unsigned IterTime = estimateIterationTime(C.L);
+        if (IterTime == 0) {
+          ++NumSkippedDistance;
+          return P;
+        }
+
+        // k = index prefetch distance, n+k = data prefetch distance
+        unsigned k = (unsigned)std::ceil(
+            PrefetchDistanceFactor * IndexProfile->AvgLatency / IterTime);
+        unsigned n = (unsigned)std::ceil(
+            PrefetchDistanceFactor * TargetProfile->AvgLatency / IterTime);
+        if (k < 1) k = 1;
+        if (n < k + 1) n = k + 1; // data prefetch must be further than index
+
+        unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
+        if (n > MaxAhead) {
+          LLVM_DEBUG(dbgs() << "  Data distance " << n << " > max "
+                            << MaxAhead << ", skipping\n");
+          ++NumSkippedDistance;
+          return P;
+        }
+
+        // Check trip count
+        unsigned TripCount = SE->getSmallConstantMaxTripCount(C.L);
+        if (TripCount && TripCount < n + 1) {
+          LLVM_DEBUG(dbgs() << "  Trip count " << TripCount << " < n+1 "
+                            << (n + 1) << ", skipping\n");
+          ++NumSkippedDistance;
+          return P;
+        }
+
+        BasicBlock *Preheader = C.L->getLoopPreheader();
+        if (!Preheader) {
+          ++NumSkippedSafety;
+          return P;
+        }
+
+        P.Dir = PrefetchDirection::DirectionBIndirect;
+        P.TargetLoop = C.L;
+        P.IndexDistance = k;
+        P.DataDistance = n;
+
+        LLVM_DEBUG(dbgs() << "  [DirectionBIndirect] k=" << k << " n=" << n
+                          << " IterTime=" << IterTime
+                          << " IndexLat=" << IndexProfile->AvgLatency
+                          << " DataLat=" << TargetProfile->AvgLatency << "\n");
+
+        return P;
+      }
+
+      LLVM_DEBUG(dbgs() << "  Indirect access analysis failed, skipping\n");
       ++NumSkippedDistance;
       return P;
     }
@@ -966,6 +1296,234 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
 // Step 6: Code generation
 // ============================================================================
 
+bool UniversalDataPrefetch::generateIndirectPrefetchCode(
+    PrefetchCandidate &C, const PlacementDecision &P) {
+  Loop *L = P.TargetLoop;
+  const IndirectAccessInfo &Info = P.Indirect;
+  unsigned k = P.IndexDistance;
+  unsigned n = P.DataDistance;
+
+  LLVM_DEBUG({
+    dbgs() << "[UniversalPrefetch] === Step 6: Indirect Code Generation ===\n";
+    dbgs() << "  Direction: B-Indirect (two-level prefetch)\n";
+    dbgs() << "  TargetLoop: " << L->getHeader()->getName() << "\n";
+    dbgs() << "  IndexDistance (k): " << k << "\n";
+    dbgs() << "  DataDistance (k+n): " << n << "\n";
+  });
+
+  // Get the loop preheader and header for insertion
+  BasicBlock *Header = L->getHeader();
+  Instruction *InsertPt = &*Header->getFirstInsertionPt();
+  IRBuilder<> Builder(InsertPt);
+
+  Module *M = F.getParent();
+  Function *PrefetchFunc = Intrinsic::getDeclaration(
+      M, Intrinsic::prefetch, Builder.getPtrTy());
+
+  // Get loop bounds for boundary checking
+  auto LoopLB = L->getBounds(*SE);
+  if (!LoopLB) {
+    LLVM_DEBUG(dbgs() << "  Cannot get loop bounds for boundary check\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  Value *StartVal = &LoopLB->getInitialIVValue();
+  Value *EndVal = &LoopLB->getFinalIVValue();
+  Value *StepVal = LoopLB->getStepValue();
+
+  // ========================================================================
+  // Part 1: Index prefetch (distance k, no boundary check needed)
+  // ========================================================================
+  // prefetch &a[iv + k]
+  // The index load's pointer is SCEV-analyzable (&a[iv] is affine).
+
+  Value *IndexLoadPtr = Info.IndexLoad->getPointerOperand();
+  const SCEV *IndexPtrSCEV = SE->getSCEV(IndexLoadPtr);
+  const SCEVAddRecExpr *IndexAddRec = cast<SCEVAddRecExpr>(IndexPtrSCEV);
+
+  // Compute &a[iv + k] = base + k * stride
+  const SCEV *IndexStride = IndexAddRec->getStepRecurrence(*SE);
+  const SCEV *kSCEV = SE->getConstant(APInt(64, k));
+  const SCEV *IndexOffsetSCEV = SE->getMulExpr(IndexStride, kSCEV);
+  const SCEV *IndexPrefetchAddrSCEV = SE->getAddExpr(IndexPtrSCEV, IndexOffsetSCEV);
+
+  SCEVExpander Expander(*SE, M->getDataLayout(), "prefetch");
+  if (!Expander.isSafeToExpand(IndexPrefetchAddrSCEV)) {
+    LLVM_DEBUG(dbgs() << "  Index prefetch addr not safe to expand\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  Value *IndexPrefetchAddr = Expander.expandCodeFor(
+      IndexPrefetchAddrSCEV, Builder.getPtrTy(), InsertPt);
+
+  // Insert index prefetch
+  CallInst *IndexPrefetch = Builder.CreateCall(
+      PrefetchFunc,
+      {IndexPrefetchAddr, Builder.getInt32(0),  // read
+       Builder.getInt32(3),                      // high locality
+       Builder.getInt32(1)});                    // data cache
+
+  LLVM_DEBUG(dbgs() << "  Inserted index prefetch: " << *IndexPrefetch << "\n");
+
+  // ========================================================================
+  // Part 2: Data prefetch (distance k+n, needs boundary check)
+  // ========================================================================
+
+  // Get IV type
+  PHINode *IV = Info.IV;
+  Type *IVTy = IV->getType();
+  if (!IVTy->isIntegerTy()) {
+    LLVM_DEBUG(dbgs() << "  IV is not integer type\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  // Compute advanced IV value: iv + (k+n) * step
+  Constant *OffsetVal = ConstantInt::getSigned(
+      IVTy, Info.PositiveStep ? (int64_t)n * Info.Step
+                               : -(int64_t)n * Info.Step);
+  Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
+
+  // Boundary check: clamp to bound
+  // bound = EndVal - Step (for positive step) or EndVal + Step (for negative)
+  // Actually, the last valid index is EndVal - Step (exclusive upper bound)
+  // So we clamp: select(AdvancedIV < bound, AdvancedIV, bound)
+  Value *Bound = nullptr;
+  if (Info.PositiveStep) {
+    // bound = EndVal - Step
+    Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+    Bound = Builder.CreateSub(EndVal, StepC, "loop_bound");
+  } else {
+    // For negative step: bound = EndVal + Step (which is StartVal for simple loops)
+    Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+    Bound = Builder.CreateAdd(EndVal, StepC, "loop_bound");
+  }
+
+  // Clamp: select(AdvancedIV cmp Bound, AdvancedIV, Bound)
+  // For positive step: icmp slt (AdvancedIV < Bound)
+  // For negative step: icmp sgt (AdvancedIV > Bound)
+  Value *Cmp = Builder.CreateICmp(
+      Info.PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
+      AdvancedIV, Bound, "bound_check");
+  Value *SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+
+  LLVM_DEBUG(dbgs() << "  AdvancedIV: " << *AdvancedIV << "\n"
+                    << "  Bound: " << *Bound << "\n"
+                    << "  SafeIV: " << *SafeIV << "\n");
+
+  // Clone PreIndexInsts: replace IV with SafeIV
+  DenseMap<Value *, Value *> VMap;
+  VMap[IV] = SafeIV;
+
+  for (Instruction *I : Info.PreIndexInsts) {
+    Instruction *Clone = I->clone();
+    Clone->setDebugLoc(DebugLoc());
+    Clone->setName(I->getName() + ".pref");
+    Builder.Insert(Clone);
+
+    // Remap operands
+    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+      Value *Op = Clone->getOperand(OpIdx);
+      auto It = VMap.find(Op);
+      if (It != VMap.end())
+        Clone->setOperand(OpIdx, It->second);
+    }
+    VMap[I] = Clone;
+    LLVM_DEBUG(dbgs() << "  Cloned pre-index: " << *Clone << "\n");
+  }
+
+  // Clone the index load with the new pointer
+  // The index load's pointer should now be in VMap
+  Value *OrigIndexPtr = Info.IndexLoad->getPointerOperand();
+  Value *NewIndexPtr = VMap.lookup(OrigIndexPtr);
+  if (!NewIndexPtr) {
+    // The pointer might be the IV itself (e.g., gep a, iv where gep is in PreIndexInsts)
+    // Or it might be an instruction not in PreIndexInsts
+    NewIndexPtr = OrigIndexPtr;
+    // Try to find in VMap after stripping pointer casts
+    Value *Stripped = OrigIndexPtr->stripPointerCasts();
+    if (auto *StrippedInst = dyn_cast<Instruction>(Stripped))
+      NewIndexPtr = VMap.lookup(StrippedInst);
+  }
+
+  if (!NewIndexPtr || NewIndexPtr == OrigIndexPtr) {
+    LLVM_DEBUG(dbgs() << "  Cannot find transformed index load pointer\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  LoadInst *ClonedIndexLoad = cast<LoadInst>(Info.IndexLoad->clone());
+  ClonedIndexLoad->setDebugLoc(DebugLoc());
+  ClonedIndexLoad->setName(Info.IndexLoad->getName() + ".pref");
+  ClonedIndexLoad->setOperand(0, NewIndexPtr);
+  Builder.Insert(ClonedIndexLoad);
+  VMap[Info.IndexLoad] = ClonedIndexLoad;
+
+  LLVM_DEBUG(dbgs() << "  Cloned index load: " << *ClonedIndexLoad << "\n");
+
+  // Clone PostIndexInsts: replace IndexLoad with ClonedIndexLoad
+  for (Instruction *I : Info.PostIndexInsts) {
+    Instruction *Clone = I->clone();
+    Clone->setDebugLoc(DebugLoc());
+    Clone->setName(I->getName() + ".pref");
+    Builder.Insert(Clone);
+
+    // Remap operands
+    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+      Value *Op = Clone->getOperand(OpIdx);
+      auto It = VMap.find(Op);
+      if (It != VMap.end())
+        Clone->setOperand(OpIdx, It->second);
+    }
+    VMap[I] = Clone;
+    LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
+  }
+
+  // The data prefetch address is the result of the last cloned instruction
+  // in PostIndexInsts (which computes &b[a[iv+n]*16]).
+  // If PostIndexInsts is empty, the data address is ClonedIndexLoad itself
+  // (e.g., b[a[i]] where b is the same as a).
+  Value *DataPrefetchAddr = nullptr;
+  if (!Info.PostIndexInsts.empty()) {
+    DataPrefetchAddr = VMap.lookup(Info.PostIndexInsts.back());
+  }
+  if (!DataPrefetchAddr) {
+    // The target load's pointer is directly the index load or a simple GEP
+    Value *TargetPtr = C.Load->getPointerOperand()->stripPointerCasts();
+    DataPrefetchAddr = VMap.lookup(TargetPtr);
+  }
+  if (!DataPrefetchAddr) {
+    LLVM_DEBUG(dbgs() << "  Cannot determine data prefetch address\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  // Cast to i8* for prefetch
+  Value *DataPrefetchPtr = Builder.CreateBitOrPointerCast(
+      DataPrefetchAddr, Builder.getPtrTy());
+
+  // Insert data prefetch
+  CallInst *DataPrefetch = Builder.CreateCall(
+      PrefetchFunc,
+      {DataPrefetchPtr, Builder.getInt32(0),  // read
+       Builder.getInt32(3),                    // high locality
+       Builder.getInt32(1)});                  // data cache
+
+  LLVM_DEBUG(dbgs() << "  Inserted data prefetch: " << *DataPrefetch << "\n");
+
+  Budget -= 2; // Two prefetches
+  NumPrefetchesDirBIndirect += 2;
+
+  ORE->emit(OptimizationRemark(DEBUG_TYPE, "IndirectPrefetchInserted", C.Load)
+            << "Inserted two-level indirect prefetch (index distance="
+            << ore::NV("k", k) << ", data distance="
+            << ore::NV("n", n) << ")");
+
+  return true;
+}
+
 bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
                                           const PlacementDecision &P) {
   if (P.Dir == PrefetchDirection::DirectionB) {
@@ -1041,6 +1599,10 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
               << ", distance=" << ore::NV("Distance", Distance) << ")");
 
     return true;
+  }
+
+  if (P.Dir == PrefetchDirection::DirectionBIndirect) {
+    return generateIndirectPrefetchCode(C, P);
   }
 
   if (P.Dir == PrefetchDirection::DirectionA) {
