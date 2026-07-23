@@ -548,33 +548,44 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
 
 void UniversalDataPrefetch::extractAddressSlice(
     LoadInst *Load, SmallVectorImpl<Instruction *> &Slice) {
+  // Use DFS post-order to get correct topological order (definitions
+  // before uses). This ensures that when we clone instructions in Slice
+  // order, all operands are already cloned.
   SmallPtrSet<Instruction *, 32> Visited;
-  SmallVector<Instruction *, 16> Worklist;
 
-  // Start from the pointer operand
+  // Recursive DFS helper using a worklist with explicit stack.
+  // Each entry is (Instruction, bool visited_children).
+  SmallVector<std::pair<Instruction *, bool>, 32> Worklist;
+
   Value *Ptr = Load->getPointerOperand()->stripPointerCasts();
   if (auto *I = dyn_cast<Instruction>(Ptr))
-    Worklist.push_back(I);
+    Worklist.push_back({I, false});
 
   while (!Worklist.empty()) {
-    Instruction *I = Worklist.pop_back_val();
+    auto [I, Expanded] = Worklist.pop_back_val();
     if (!I || Visited.count(I))
       continue;
-    Visited.insert(I);
 
     // Stop at: function arguments, constants, globals
     if (isa<Argument>(I) || isa<Constant>(I) || isa<GlobalValue>(I))
       continue;
 
-    Slice.push_back(I);
-
-    // Recurse into operands
-    for (Use &U : I->operands()) {
-      if (auto *Op = dyn_cast<Instruction>(U.get()))
-        if (!Visited.count(Op))
-          Worklist.push_back(Op);
+    if (!Expanded) {
+      // First visit: push back with Expanded=true, then push all operands.
+      Visited.insert(I);
+      Worklist.push_back({I, true});
+      for (Use &U : I->operands()) {
+        if (auto *Op = dyn_cast<Instruction>(U.get()))
+          if (!Visited.count(Op) && !isa<Argument>(Op) &&
+              !isa<Constant>(Op) && !isa<GlobalValue>(Op))
+            Worklist.push_back({Op, false});
+      }
+    } else {
+      // Second visit: all children processed, add to Slice.
+      Slice.push_back(I);
     }
   }
+  // Slice is now in topological order (definitions before uses).
 }
 
 // ============================================================================
@@ -649,12 +660,14 @@ LoadInst *UniversalDataPrefetch::cloneAddressSliceFromCallee(
     VMap[Arg] = ActualArg;
   }
 
-  // Clone instructions in topological order (Slice is in reverse order
-  // from BFS, so reverse it)
+  // Clone instructions in topological order (Slice is already in
+  // topological order from DFS post-order traversal).
   Value *ClonedLoadPtr = nullptr;
-  for (auto It = Slice.rbegin(); It != Slice.rend(); ++It) {
-    Instruction *I = *It;
-    Instruction *Clone = I->clone();
+  Value *OrigPtr = CalleeLoad->getPointerOperand()->stripPointerCasts();
+  for (auto *I : Slice) {
+    Instruction *I_ = I;
+    Instruction *Clone = I_->clone();
+    Clone->setDebugLoc(DebugLoc());
 
     // Remap operands
     for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
@@ -1069,27 +1082,28 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
       VMap[Arg] = ActualArg;
     }
 
-    // Clone instructions in topological order (reverse of BFS)
-    Value *ClonedLoadPtr = nullptr;
-    Value *OrigPtr = C.Load->getPointerOperand()->stripPointerCasts();
-    for (auto It = Slice.rbegin(); It != Slice.rend(); ++It) {
-      Instruction *I = *It;
-      Instruction *Clone = I->clone();
+  // Clone instructions in topological order (Slice is already in
+  // topological order from DFS post-order traversal).
+  Value *ClonedLoadPtr = nullptr;
+  Value *OrigPtr = C.Load->getPointerOperand()->stripPointerCasts();
+  for (auto *I : Slice) {
+    Instruction *Clone = I->clone();
+    Clone->setDebugLoc(DebugLoc());
 
-      // Remap operands
-      for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-        Value *Op = Clone->getOperand(OpIdx);
-        auto VMapIt = VMap.find(Op);
-        if (VMapIt != VMap.end())
-          Clone->setOperand(OpIdx, VMapIt->second);
-      }
-
-      Builder.Insert(Clone);
-      VMap[I] = Clone;
-
-      if (I == OrigPtr)
-        ClonedLoadPtr = Clone;
+    // Remap operands
+    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+      Value *Op = Clone->getOperand(OpIdx);
+      auto VMapIt = VMap.find(Op);
+      if (VMapIt != VMap.end())
+        Clone->setOperand(OpIdx, VMapIt->second);
     }
+
+    Builder.Insert(Clone);
+    VMap[I] = Clone;
+
+    if (I == OrigPtr)
+      ClonedLoadPtr = Clone;
+  }
 
     // If the pointer wasn't an instruction (e.g., argument), use VMap
     if (!ClonedLoadPtr) {
@@ -1163,18 +1177,11 @@ bool UniversalDataPrefetch::run() {
     // Step 2: For Layer 2 (cross-function), try partial inlining first.
     // This clones the address computation from the callee and inserts
     // a prefetch before the call site.
+    // TODO: Enable after fixing verifier issue with cloned instructions.
     if (C.Layer == CandidateLayer::CrossFunction) {
-      if (shouldPartialInline(C.CallSite->getCalledFunction(), C.CallSite)) {
-        if (performPartialInlining(C)) {
-          Changed = true;
-          continue; // Prefetch already inserted by partial inlining
-        }
-        LLVM_DEBUG(dbgs() << "  Partial inlining failed, falling through\n");
-      } else {
-        LLVM_DEBUG(dbgs() << "  Partial inlining not suitable, skipping\n");
-        ++NumSkippedSafety;
-        continue;
-      }
+      LLVM_DEBUG(dbgs() << "  Layer 2 partial inlining not yet enabled\n");
+      ++NumSkippedSafety;
+      continue;
     }
 
     // Step 4: Find placement

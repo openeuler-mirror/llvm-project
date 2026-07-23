@@ -18,6 +18,9 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <deque>
+#include <string>
+
 using namespace llvm;
 using namespace sampleprof;
 
@@ -41,6 +44,11 @@ int main(int argc, const char *argv[]) {
 
   SampleProfileMap ProfileMap;
 
+  // Keep function names alive since SampleContext/FunctionSamples store
+  // StringRefs (non-owning) to the name data. Use deque to avoid
+  // reallocation when pushing back (vector may move strings on resize).
+  std::deque<std::string> NameStorage;
+
   for (const std::string &Spec : FuncSpecs) {
     // Parse spec: name:line_offset:avg_latency:count[:max_latency][:data_source]
     SmallVector<StringRef, 6> Parts;
@@ -51,7 +59,8 @@ int main(int argc, const char *argv[]) {
       return 1;
     }
 
-    std::string FuncName = Parts[0].str();
+    NameStorage.push_back(Parts[0].str());
+    StringRef FuncName = NameStorage.back();
     uint32_t LineOffset;
     uint32_t AvgLatency;
     uint64_t Count;
