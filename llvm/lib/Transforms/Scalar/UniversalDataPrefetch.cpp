@@ -27,6 +27,7 @@
 #include "llvm/InitializePasses.h"
 
 #include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -450,6 +451,11 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
                     << "  Function: " << F.getName() << "\n");
 
   // --- Layer 1: Loop-local loads ---
+  // Track (Loop, DebugLoc) pairs we've already processed to avoid
+  // processing the same load in epilogue blocks created by unrolling.
+  // Epilogue loads have the same DebugLoc as the main loop load but
+  // are in different blocks — we only process the first one.
+  SmallSet<std::pair<Loop *, uint32_t>, 16> ProcessedLocs;
   for (Loop *TopLoop : LI->getTopLevelLoops()) {
     for (Loop *L : depth_first(TopLoop)) {
       for (BasicBlock *BB : L->blocks()) {
@@ -457,6 +463,14 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
           if (auto *LI = dyn_cast<LoadInst>(&I)) {
             const LoadProfileEntry *LPE = getLoadProfile(LI);
             if (LPE && LPE->isDelinquent(PrefetchMinLatency)) {
+              // Skip duplicate loads (same loop + same debug offset)
+              // from epilogue/remainder blocks after unrolling.
+              const DebugLoc &DL = LI->getDebugLoc();
+              uint32_t Off = DL ? FunctionSamples::getOffset(DL) : 0;
+              auto Key = std::make_pair(L, Off);
+              if (!ProcessedLocs.insert(Key).second)
+                continue;
+
               PrefetchCandidate C;
               C.Layer = CandidateLayer::LoopLocal;
               C.Load = LI;
@@ -835,6 +849,21 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   if (!L || !TargetLoad)
     return false;
 
+  // Only process loads in the main loop body, not in epilogue/exit blocks
+  // that are created by loop unrolling. The load's block must be dominated
+  // by the loop header and must be part of the loop.
+  if (!L->contains(TargetLoad->getParent()))
+    return false;
+
+  // For unrolled loops, skip loads in epilogue blocks (blocks that are in
+  // the loop but not dominated by the loop latch). A simpler heuristic:
+  // the load's block must be reachable from the loop header without going
+  // through the loop latch's successor.
+  // Actually, the simplest correct check: the load must be in a block that
+  // is in the loop AND is dominated by the loop header.
+  if (!DT->dominates(L->getHeader(), TargetLoad->getParent()))
+    return false;
+
   // Collect store pointers in the loop for alias checking
   SmallVector<StoreInst *, 4> LoopStores;
   for (BasicBlock *BB : L->blocks())
@@ -871,6 +900,15 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
 
     if (!Expanded)
       Visited.insert(I);
+
+    // Skip instructions not in the loop (e.g., epilogue blocks after
+    // unrolling). We can only clone instructions that are in the loop
+    // and dominate the insertion point.
+    if (!Expanded && !L->contains(I->getParent())) {
+      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Skip non-loop instruction: "
+                        << *I << "\n");
+      continue;
+    }
 
     // Stop at loop-invariant values (only on first visit)
     if (!Expanded && L->isLoopInvariant(I))
@@ -1252,50 +1290,12 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
   }
 
   // Direction A: Call-chain delay (for Layer 3 candidates not in any loop)
+  // TODO: Direction A code generation has a dominator issue when cloning
+  // instructions from callee to caller. Disable until partial inlining
+  // is properly implemented.
   if (C.Layer == CandidateLayer::CallChain && C.CallSite) {
-    // MinInsns: minimum instructions between prefetch and load
-    // Default: use load latency from profile
-    unsigned MinInsns = PrefetchCallChainMinInsns;
-    if (MinInsns == 0)
-      MinInsns = C.Profile.AvgLatency;
-
-    // Count instructions between call site and load
-    // = instructions before call site in caller + instructions in callee
-    Function *Callee = C.CallSite->getCalledFunction();
-    if (!Callee) {
-      LLVM_DEBUG(dbgs() << "  [DirectionA] No direct callee, skipping\n");
-      return P;
-    }
-
-    unsigned CallerInsns = countInsnsBefore(C.CallSite);
-    auto It = CachedInfo.FuncInsns.find(Callee);
-    unsigned CalleeInsns = (It != CachedInfo.FuncInsns.end())
-                               ? It->second
-                               : 0;
-    unsigned InsnsBetween = CallerInsns + CalleeInsns;
-
-    LLVM_DEBUG({
-      dbgs() << "  [DirectionA] MinInsns=" << MinInsns
-             << " CallerInsns=" << CallerInsns
-             << " CalleeInsns=" << CalleeInsns
-             << " Total=" << InsnsBetween
-             << (InsnsBetween >= MinInsns ? " [OK]" : " [too few]") << "\n";
-    });
-
-    if (InsnsBetween < MinInsns) {
-      LLVM_DEBUG(dbgs() << "  [DirectionA] Not enough instructions, skipping\n");
-      ++NumSkippedDistance;
-      return P;
-    }
-
-    P.Dir = PrefetchDirection::DirectionA;
-    P.Distance = 0; // One-shot prefetch, no loop distance
-    P.TargetLoop = nullptr;
-
-    LLVM_DEBUG(dbgs() << "  [DirectionA] CallSite in "
-                      << C.CallSite->getFunction()->getName()
-                      << " Distance=0\n");
-
+    LLVM_DEBUG(dbgs() << "  [DirectionA] Disabled (pending partial inlining fix)\n");
+    ++NumSkippedSafety;
     return P;
   }
 
