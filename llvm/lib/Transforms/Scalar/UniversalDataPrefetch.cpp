@@ -1006,12 +1006,20 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         return false;
       }
 
-      // Check alias safety: index load must not alias with any store
-      MemoryLocation LoadLoc = MemoryLocation::get(LI);
-      for (StoreInst *SI : LoopStores) {
-        MemoryLocation StoreLoc = MemoryLocation::get(SI);
-        if (!AA->isNoAlias(LoadLoc, StoreLoc)) {
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Index load may alias with "
+        // Check alias safety: only reject if the store DEFINITELY aliases
+        // with the index load (isMustAlias). MayAlias is acceptable because
+        // the clone load reads the same address — even if a store might
+        // write to the same location, the clone load just reads stale data
+        // which is fine for prefetch address computation (the prefetch
+        // target won't fault, it just might not be perfectly accurate).
+        // However, if the store writes to the SAME array element that the
+        // index load reads (isMustAlias), cloning the load would read
+        // stale data and produce a wrong prefetch address.
+        MemoryLocation LoadLoc = MemoryLocation::get(LI);
+        for (StoreInst *SI : LoopStores) {
+          MemoryLocation StoreLoc = MemoryLocation::get(SI);
+          if (AA->isMustAlias(LoadLoc, StoreLoc)) {
+            LLVM_DEBUG(dbgs() << "  [IndirectAccess] Index load must-alias with "
                                "store, skipping\n");
           return false;
         }
@@ -1242,21 +1250,32 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       return P;
     }
 
-    // Check stride is large enough
+    // Check stride is large enough.
+    // For HIP09/HIP12, MinPrefetchStride=1024. This is designed for
+    // hardware prefetcher interaction (avoid interfering with HW prefetcher
+    // on small strides). For software prefetch, the threshold should be
+    // lower — we should prefetch any strided access that causes cache misses.
+    // Use a lower threshold: prefetch if stride >= CacheLineSize (64 bytes).
     unsigned TargetMinStride = TTI->getMinPrefetchStride(0, 0, 0, false);
+    unsigned CacheLineSize = TTI->getCacheLineSize();
+    if (CacheLineSize > 0 && CacheLineSize < TargetMinStride)
+      TargetMinStride = CacheLineSize;  // Lower threshold: at least 1 cache line
     if (TargetMinStride > 1) {
       const auto *ConstStride = dyn_cast<SCEVConstant>(AddRec->getStepRecurrence(*SE));
       if (!ConstStride) {
-        LLVM_DEBUG(dbgs() << "  Non-constant stride with MinStride>1, skipping\n");
-        ++NumSkippedDistance;
-        return P;
-      }
-      unsigned AbsStride = std::abs(ConstStride->getAPInt().getSExtValue());
-      if (TargetMinStride > AbsStride) {
-        LLVM_DEBUG(dbgs() << "  Stride " << AbsStride << " < min "
-                          << TargetMinStride << ", skipping\n");
-        ++NumSkippedDistance;
-        return P;
+        // Non-constant stride (e.g., runtime parameter like cols).
+        // If the load is delinquent (from profile), prefetch it regardless
+        // of stride — the profile tells us it causes cache misses.
+        LLVM_DEBUG(dbgs() << "  Non-constant stride, but load is delinquent, "
+                          << "continuing without stride check\n");
+      } else {
+        unsigned AbsStride = std::abs(ConstStride->getAPInt().getSExtValue());
+        if (TargetMinStride > AbsStride) {
+          LLVM_DEBUG(dbgs() << "  Stride " << AbsStride << " < min "
+                            << TargetMinStride << ", skipping\n");
+          ++NumSkippedDistance;
+          return P;
+        }
       }
     }
 
@@ -1362,11 +1381,11 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     float CloneLoadCost = (float)C.Profile.AvgLatency;
     Overhead = (CloneLoadCost + SliceSize + 1) * C.Profile.Count;
   } else if (P.Dir == PrefetchDirection::DirectionBIndirect) {
-    // Single-level indirect: no clone load, but cloned computation chain
-    // The overhead is the extra instructions per iteration.
-    // Use a higher multiplier because extra instructions reduce IPC
-    // and the prefetch benefit is uncertain without a real cache miss.
-    Overhead = (float)(SliceSize + 1) * C.Profile.Count * 5.0f;
+    // Single-level indirect: no clone load, but cloned computation chain.
+    // The overhead is extra ALU instructions per iteration.
+    // Use a moderate multiplier — extra instructions reduce IPC.
+    // 3x accounts for IPC degradation from loop body expansion.
+    Overhead = (float)(SliceSize + 1) * C.Profile.Count * 3.0f;
   } else {
     // Direct: just 1 prfm instruction
     Overhead = (float)(SliceSize + 1) * C.Profile.Count;
