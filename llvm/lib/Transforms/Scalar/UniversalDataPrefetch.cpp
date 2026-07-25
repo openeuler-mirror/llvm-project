@@ -248,7 +248,8 @@ private:
   bool analyzeIndirectAccess(PrefetchCandidate &C, IndirectAccessInfo &Info);
 
   // --- Step 5: Profitability ---
-  bool isProfitable(const PrefetchCandidate &C, unsigned SliceSize);
+  bool isProfitable(const PrefetchCandidate &C, unsigned SliceSize,
+                    const PlacementDecision &P);
 
   // --- Step 6: Code generation ---
   bool generateCode(PrefetchCandidate &C, const PlacementDecision &P);
@@ -1168,21 +1169,32 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
             ++NumSkippedDistance;
             return P;
           }
-          k = (unsigned)std::ceil(
+          // k = index prefetch distance (for the normal index load a[iv])
+          // n = data prefetch distance (for the clone load a[iv+n] + data prefetch)
+          //
+          // The clone load at a[iv+n] is itself a cache miss.
+          // We need to prefetch &a[iv+n] so it's in cache when we clone-load it.
+          // So the index prefetch distance k must equal n (the data distance),
+          // not just the index load latency.
+          //
+          // k = n = max(index_latency, data_latency) / IterTime
+          // This ensures both the clone load and the data load are covered.
+          unsigned k_base = (unsigned)std::ceil(
               PrefetchDistanceFactor * IndexProfile->AvgLatency / IterTime);
-          n = (unsigned)std::ceil(
+          unsigned n_base = (unsigned)std::ceil(
               PrefetchDistanceFactor * TargetProfile->AvgLatency / IterTime);
+          // n must be >= k_base (data prefetch at least as far as index prefetch)
+          n = std::max(n_base, k_base);
+          if (n < 1) n = 1;
+          // k = n: prefetch &a[iv+n] to cover the clone load a[iv+n]
+          k = n;
         } else {
           // Single-level: no index load, pure computation chain
-          // Only need data prefetch, no index prefetch
           k = 0;
           n = (unsigned)std::ceil(
               PrefetchDistanceFactor * TargetProfile->AvgLatency / IterTime);
+          if (n < 1) n = 1;
         }
-
-        if (k < 1 && P.Indirect.IndexLoad) k = 1;
-        if (n < 1) n = 1;
-        if (P.Indirect.IndexLoad && n < k + 1) n = k + 1;
 
         unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
         if (n > MaxAhead) {
@@ -1334,19 +1346,39 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 // ============================================================================
 
 bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
-                                          unsigned SliceSize) {
+                                          unsigned SliceSize,
+                                          const PlacementDecision &P) {
   // Benefit: latency * count (profile-based)
   float Benefit = (float)C.Profile.AvgLatency * C.Profile.Count;
 
-  // Overhead: slice size + 1 (prefetch intrinsic)
-  float Overhead = (float)(SliceSize + 1);
+  // Overhead depends on prefetch type:
+  // - DirectionB (direct): 1 prfm instruction per iteration
+  // - DirectionBIndirect: clone load (potential miss) + N compute + prfm
+  //   The clone load cost ≈ target load latency (both miss to same level)
+  float Overhead;
+  if (P.Dir == PrefetchDirection::DirectionBIndirect &&
+      P.Indirect.IndexLoad) {
+    // Two-level indirect: clone load is a cache miss
+    float CloneLoadCost = (float)C.Profile.AvgLatency;
+    Overhead = (CloneLoadCost + SliceSize + 1) * C.Profile.Count;
+  } else if (P.Dir == PrefetchDirection::DirectionBIndirect) {
+    // Single-level indirect: no clone load, but cloned computation chain
+    // The overhead is the extra instructions per iteration.
+    // Use a higher multiplier because extra instructions reduce IPC
+    // and the prefetch benefit is uncertain without a real cache miss.
+    Overhead = (float)(SliceSize + 1) * C.Profile.Count * 5.0f;
+  } else {
+    // Direct: just 1 prfm instruction
+    Overhead = (float)(SliceSize + 1) * C.Profile.Count;
+  }
 
-  // Simple threshold: benefit must exceed overhead * 3
-  float Threshold = 3.0f;
+  float Threshold = 1.5f;
   bool Profitable = Benefit > Overhead * Threshold;
 
-  LLVM_DEBUG(dbgs() << "  [Profitability] Benefit=" << Benefit
+  LLVM_DEBUG(dbgs() << "  [Profitability] Dir=" << (int)P.Dir
+                    << " Benefit=" << Benefit
                     << " Overhead=" << Overhead
+                    << " Threshold=" << Threshold
                     << " Profitable=" << (Profitable ? "yes" : "no") << "\n");
 
   if (!Profitable) {
@@ -1354,7 +1386,6 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     return false;
   }
 
-  // Check budget
   if (Budget == 0) {
     ++NumSkippedBudget;
     return false;
@@ -1823,11 +1854,16 @@ bool UniversalDataPrefetch::run() {
     }
 
     // Step 5: Check profitability
-    SmallVector<Instruction *, 16> Slice;
-    extractAddressSlice(C.Load, Slice);
-    C.SliceSize = Slice.size();
+    unsigned EffectiveSliceSize = C.SliceSize;
+    if (P.Dir == PrefetchDirection::DirectionBIndirect) {
+      // For indirect prefetch, the real overhead is the number of cloned
+      // instructions, not just the address slice.
+      EffectiveSliceSize = P.Indirect.PreIndexInsts.size() +
+                           P.Indirect.PostIndexInsts.size() +
+                           (P.Indirect.IndexLoad ? 1 : 0);
+    }
 
-    if (!isProfitable(C, C.SliceSize)) {
+    if (!isProfitable(C, EffectiveSliceSize, P)) {
       LLVM_DEBUG(dbgs() << "  Skipped: not profitable\n");
       continue;
     }
