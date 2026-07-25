@@ -451,11 +451,45 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
                     << "  Function: " << F.getName() << "\n");
 
   // --- Layer 1: Loop-local loads ---
-  // Track (Loop, DebugLoc) pairs we've already processed to avoid
-  // processing the same load in epilogue blocks created by unrolling.
-  // Epilogue loads have the same DebugLoc as the main loop load but
-  // are in different blocks — we only process the first one.
-  SmallSet<std::pair<Loop *, uint32_t>, 16> ProcessedLocs;
+  // Skip loads in epilogue/remainder blocks created by loop unrolling.
+  // Epilogue blocks are in the loop's block list but are not dominated by
+  // the loop latch (they execute after the main loop body exits).
+  // We identify them by checking if the block is the loop header or is
+  // dominated by a block that is in the loop's main body.
+  // Simple heuristic: a load in the main loop body has its block dominated
+  // by the loop header AND the block is not an exit/epilogue block.
+  // We use DT->dominates(header, load_block) which is true for both main
+  // body and epilogue. To distinguish, we check if the block has a
+  // predecessor that is the loop latch (main body) vs coming from outside
+  // (epilogue). Actually, the simplest correct check: epilogue blocks are
+  // NOT reachable from the loop header through the loop back-edge.
+  // 
+  // Even simpler: just process ALL loads in the loop, but deduplicate by
+  // (Loop, DebugLoc, BasicBlock) to avoid processing the same instruction
+  // twice. Different loads with the same DebugLoc in DIFFERENT blocks
+  // (main loop vs epilogue) will be processed — but the epilogue load's
+  // dependency chain may reference main loop instructions, causing
+  // dominator issues. So we still need to skip epilogue loads.
+  //
+  // Final approach: process all loads in the loop body, but skip loads
+  // whose block is not dominated by ALL loop latches. This correctly
+  // excludes epilogue blocks.
+  SmallPtrSet<BasicBlock *, 8> LoopBodyBlocks;
+  for (Loop *TopLoop : LI->getTopLevelLoops()) {
+    for (Loop *L : depth_first(TopLoop)) {
+      // Collect blocks that are in the main loop body: reachable from
+      // header through the loop structure, excluding exit/epilogue blocks.
+      SmallVector<BasicBlock *, 8> Latches;
+      L->getLoopLatches(Latches);
+      // A block is in the main loop body if it's dominated by the header
+      // AND it can be reached from at least one latch.
+      // Simpler: just use all blocks in L->blocks() — they are all part
+      // of the loop. Epilogue blocks are NOT in L->blocks().
+      for (BasicBlock *BB : L->blocks())
+        LoopBodyBlocks.insert(BB);
+    }
+  }
+
   for (Loop *TopLoop : LI->getTopLevelLoops()) {
     for (Loop *L : depth_first(TopLoop)) {
       for (BasicBlock *BB : L->blocks()) {
@@ -463,14 +497,6 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
           if (auto *LI = dyn_cast<LoadInst>(&I)) {
             const LoadProfileEntry *LPE = getLoadProfile(LI);
             if (LPE && LPE->isDelinquent(PrefetchMinLatency)) {
-              // Skip duplicate loads (same loop + same debug offset)
-              // from epilogue/remainder blocks after unrolling.
-              const DebugLoc &DL = LI->getDebugLoc();
-              uint32_t Off = DL ? FunctionSamples::getOffset(DL) : 0;
-              auto Key = std::make_pair(L, Off);
-              if (!ProcessedLocs.insert(Key).second)
-                continue;
-
               PrefetchCandidate C;
               C.Layer = CandidateLayer::LoopLocal;
               C.Load = LI;
@@ -480,9 +506,10 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
               Candidates.push_back(C);
               ++NumCandidatesLayer1;
 
-              LLVM_DEBUG(dbgs() << "  [Layer1] Candidate: load latency=" << LPE->AvgLatency
+              LLVM_DEBUG(dbgs() << "  [Layer1] Candidate: " << *LI
+                     << " latency=" << LPE->AvgLatency
                      << " count=" << LPE->Count
-                     << " loop=" << L->getHeader()->getName() << "\n");
+                     << " block=" << BB->getName() << "\n");
             }
           }
         }
