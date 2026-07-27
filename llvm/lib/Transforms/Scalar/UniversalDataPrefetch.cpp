@@ -57,6 +57,7 @@
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <vector>
@@ -100,6 +101,10 @@ static cl::opt<std::string> PrefetchProfileFile(
     "prefetch-profile-file", cl::Hidden,
     cl::desc("Path to sample profile file with SecLoadProfile for "
              "universal prefetcher"));
+
+static cl::opt<unsigned> PrefetchTopN(
+    "prefetch-top-n", cl::init(0), cl::Hidden,
+    cl::desc("Only prefetch the top N hottest cache miss loads (0=all)"));
 
 // ============================================================================
 // Statistics
@@ -634,6 +639,28 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   NumCandidatesTotal += Layer3Count;
 
   LLVM_DEBUG(dbgs() << "  Layer 3 candidates: " << Layer3Count << "\n");
+
+  // Top-N filtering: only keep the N hottest candidates by Count * AvgLatency
+  if (PrefetchTopN > 0 && Candidates.size() > PrefetchTopN) {
+    // Sort by "hotness" = Count * AvgLatency (descending)
+    std::sort(Candidates.begin(), Candidates.end(),
+              [](const PrefetchCandidate &A, const PrefetchCandidate &B) {
+                uint64_t HotA = (uint64_t)A.Profile.Count * A.Profile.AvgLatency;
+                uint64_t HotB = (uint64_t)B.Profile.Count * B.Profile.AvgLatency;
+                return HotA > HotB;
+              });
+    LLVM_DEBUG({
+      dbgs() << "  Top-N filtering: keeping top " << PrefetchTopN
+             << " of " << Candidates.size() << " candidates\n";
+      for (unsigned i = 0; i < Candidates.size(); ++i) {
+        uint64_t hot = (uint64_t)Candidates[i].Profile.Count *
+                       Candidates[i].Profile.AvgLatency;
+        dbgs() << "    #" << i << " hot=" << hot
+               << (i < PrefetchTopN ? " [KEEP]" : " [DROP]") << "\n";
+      }
+    });
+    Candidates.resize(PrefetchTopN);
+  }
 
   return Candidates;
 }
@@ -1629,15 +1656,16 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     Overhead = (CloneLoadCost + ComputeCost) * C.Profile.Count;
   } else if (P.Dir == PrefetchDirection::DirectionBIndirect) {
     // Single-level indirect: only ALU overhead, no clone load.
-    // Apply 2x multiplier for IPC degradation from loop body expansion.
+    // Apply 5x multiplier for IPC degradation from loop body expansion.
+    // TTI RecipThroughput returns 1 for most ALU ops, but real cost includes
+    // pipeline stalls, instruction cache pressure, register pressure, etc.
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
-    Overhead = (float)ComputeCost * C.Profile.Count * 2.0f;
+    Overhead = (float)ComputeCost * C.Profile.Count * 5.0f;
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     // Partial inlining (Layer 2 or Direction A): TTI-based cost
-    // Apply a 2x multiplier to account for IPC degradation from loop body
-    // expansion that TTI reciprocal throughput doesn't capture.
+    // Apply 5x multiplier for IPC degradation from loop body expansion.
     unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice);
-    Overhead = (float)ComputeCost * C.Profile.Count * 2.0f;
+    Overhead = (float)ComputeCost * C.Profile.Count * 5.0f;
   } else {
     // Direct SCEV-based: just prefetch instruction overhead
     Overhead = 1.0f * C.Profile.Count;
