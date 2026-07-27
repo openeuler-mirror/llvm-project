@@ -1385,26 +1385,25 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
         unsigned k, n;
         if (P.Indirect.IndexLoad) {
-          // Two-level prefetch: need profile for index load too
+          // Two-level prefetch
           const LoadProfileEntry *IndexProfile =
               getLoadProfile(P.Indirect.IndexLoad);
-          if (!IndexProfile || !IndexProfile->isDelinquent(PrefetchMinLatency)) {
-            LLVM_DEBUG(dbgs() << "  Index load not delinquent, skipping indirect\n");
-            ++NumSkippedDistance;
-            return P;
+          
+          // If index load is not delinquent (no profile or low latency),
+          // it means the index array fits in L1/L2 cache. The clone load
+          // a[iv+n] will also be an L1 hit → low overhead.
+          // Still proceed with two-level prefetch, using low clone cost.
+          unsigned indexLatency = 4; // default L1 latency
+          if (IndexProfile && IndexProfile->isDelinquent(PrefetchMinLatency)) {
+            indexLatency = IndexProfile->AvgLatency;
+          } else {
+            LLVM_DEBUG(dbgs() << "  Index load not delinquent (L1 hit), "
+                              << "using low clone cost\n");
           }
-          // k = index prefetch distance (for the normal index load a[iv])
-          // n = data prefetch distance (for the clone load a[iv+n] + data prefetch)
-          //
-          // The clone load at a[iv+n] is itself a cache miss.
-          // We need to prefetch &a[iv+n] so it's in cache when we clone-load it.
-          // So the index prefetch distance k must equal n (the data distance),
-          // not just the index load latency.
-          //
+          
           // k = n = max(index_latency, data_latency) / IterTime
-          // This ensures both the clone load and the data load are covered.
           unsigned k_base = (unsigned)std::ceil(
-              PrefetchDistanceFactor * IndexProfile->AvgLatency / IterTime);
+              PrefetchDistanceFactor * indexLatency / IterTime);
           unsigned n_base = (unsigned)std::ceil(
               PrefetchDistanceFactor * TargetProfile->AvgLatency / IterTime);
           // n must be >= k_base (data prefetch at least as far as index prefetch)
@@ -1653,12 +1652,26 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
 
   if (P.Dir == PrefetchDirection::DirectionBIndirect &&
       P.Indirect.IndexLoad) {
-    // Two-level indirect: clone load is itself a cache miss
-    float CloneLoadCost = (float)C.Profile.AvgLatency;
+    // Two-level indirect: clone load accesses the index array (e.g. a[iv+n])
+    // The clone load's cost depends on the index array's cache behavior.
+    // Use the index load's profile latency if available (even if not
+    // "delinquent" — L2 latency is still significant overhead).
+    // If no profile, default to L1 latency (4 cycles).
+    const LoadProfileEntry *IndexProfile =
+        getLoadProfile(P.Indirect.IndexLoad);
+    float CloneLoadCost = 4.0f; // default L1 latency
+    if (IndexProfile)
+      CloneLoadCost = (float)IndexProfile->AvgLatency;
     // Use TTI cost for the computation instructions
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
     ComputeCost += computeSliceCostTTI(P.Indirect.PostIndexInsts);
-    Overhead = (CloneLoadCost + ComputeCost) * C.Profile.Count;
+    // Clone load doesn't cause IPC degradation (it's a memory op, not ALU).
+    // For two-level indirect, the clone load is the main overhead.
+    // Use a lower IPC multiplier (3x) for ALU instructions since the
+    // clone load cost already accounts for most of the overhead.
+    Overhead = (CloneLoadCost * C.Profile.Count) +
+               ((float)ComputeCost * C.Profile.Count * 
+                (PrefetchIpcMultiplier * 0.6f));
   } else if (P.Dir == PrefetchDirection::DirectionBIndirect) {
     // Single-level indirect: only ALU overhead, no clone load.
     // Apply IPC degradation multiplier for loop body expansion.
