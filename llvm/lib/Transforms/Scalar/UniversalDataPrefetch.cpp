@@ -106,6 +106,11 @@ static cl::opt<unsigned> PrefetchTopN(
     "prefetch-top-n", cl::init(0), cl::Hidden,
     cl::desc("Only prefetch the top N hottest cache miss loads (0=all)"));
 
+static cl::opt<float> PrefetchIpcMultiplier(
+    "prefetch-ipc-multiplier", cl::init(5.0f), cl::Hidden,
+    cl::desc("IPC degradation multiplier for cloned instruction overhead "
+             "in cost model (default 5.0)"));
+
 // ============================================================================
 // Statistics
 // ============================================================================
@@ -1656,16 +1661,16 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     Overhead = (CloneLoadCost + ComputeCost) * C.Profile.Count;
   } else if (P.Dir == PrefetchDirection::DirectionBIndirect) {
     // Single-level indirect: only ALU overhead, no clone load.
-    // Apply 5x multiplier for IPC degradation from loop body expansion.
+    // Apply IPC degradation multiplier for loop body expansion.
     // TTI RecipThroughput returns 1 for most ALU ops, but real cost includes
     // pipeline stalls, instruction cache pressure, register pressure, etc.
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
-    Overhead = (float)ComputeCost * C.Profile.Count * 5.0f;
+    Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     // Partial inlining (Layer 2 or Direction A): TTI-based cost
-    // Apply 5x multiplier for IPC degradation from loop body expansion.
+    // Apply IPC degradation multiplier for loop body expansion.
     unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice);
-    Overhead = (float)ComputeCost * C.Profile.Count * 5.0f;
+    Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
   } else {
     // Direct SCEV-based: just prefetch instruction overhead
     Overhead = 1.0f * C.Profile.Count;
