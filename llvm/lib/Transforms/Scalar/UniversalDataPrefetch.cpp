@@ -111,6 +111,14 @@ static cl::opt<float> PrefetchIpcMultiplier(
     cl::desc("IPC degradation multiplier for cloned instruction overhead "
              "in cost model (default 5.0)"));
 
+static cl::opt<bool> PrefetchEnableTwoLevel(
+    "prefetch-enable-two-level", cl::init(false), cl::Hidden,
+    cl::desc("Enable two-level indirect prefetch (b[a[i]] pattern). "
+             "This clones the index load a[iv+n] to compute the data "
+             "prefetch address. Default off because the clone load "
+             "adds overhead that may cause performance degradation. "
+             "Enable when the index array fits in L1 cache."));
+
 // ============================================================================
 // Statistics
 // ============================================================================
@@ -1385,7 +1393,17 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
         unsigned k, n;
         if (P.Indirect.IndexLoad) {
-          // Two-level prefetch
+          // Two-level indirect prefetch (b[a[i]] pattern).
+          // This clones the index load a[iv+n] to compute the data
+          // prefetch address. The clone load adds overhead.
+          // Disabled by default — enable with -prefetch-enable-two-level.
+          if (!PrefetchEnableTwoLevel) {
+            LLVM_DEBUG(dbgs() << "  Two-level indirect disabled "
+                              << "(use -prefetch-enable-two-level to enable)\n");
+            ++NumSkippedDistance;
+            return P;
+          }
+
           const LoadProfileEntry *IndexProfile =
               getLoadProfile(P.Indirect.IndexLoad);
           
