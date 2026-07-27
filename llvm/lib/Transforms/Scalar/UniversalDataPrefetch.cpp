@@ -111,14 +111,6 @@ static cl::opt<float> PrefetchIpcMultiplier(
     cl::desc("IPC degradation multiplier for cloned instruction overhead "
              "in cost model (default 5.0)"));
 
-static cl::opt<bool> PrefetchEnableTwoLevel(
-    "prefetch-enable-two-level", cl::init(false), cl::Hidden,
-    cl::desc("Enable two-level indirect prefetch (b[a[i]] pattern). "
-             "This clones the index load a[iv+n] to compute the data "
-             "prefetch address. Default off because the clone load "
-             "adds overhead that may cause performance degradation. "
-             "Enable when the index array fits in L1 cache."));
-
 // ============================================================================
 // Statistics
 // ============================================================================
@@ -1394,41 +1386,40 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
         unsigned k, n;
         if (P.Indirect.IndexLoad) {
           // Two-level indirect prefetch (b[a[i]] pattern).
-          // This clones the index load a[iv+n] to compute the data
-          // prefetch address. The clone load adds overhead.
-          // Disabled by default — enable with -prefetch-enable-two-level.
-          if (!PrefetchEnableTwoLevel) {
-            LLVM_DEBUG(dbgs() << "  Two-level indirect disabled "
-                              << "(use -prefetch-enable-two-level to enable)\n");
-            ++NumSkippedDistance;
-            return P;
-          }
-
+          // Always do data prefetch (clone a[iv+n] → prefetch b[a[iv+n]]).
+          // Only do index prefetch (&a[iv+k]) if the index load is also
+          // delinquent (misses cache). If the index array is sequential
+          // and fits in cache, the HW prefetcher handles it — no need
+          // for software index prefetch.
           const LoadProfileEntry *IndexProfile =
               getLoadProfile(P.Indirect.IndexLoad);
-          
-          // If index load is not delinquent (no profile or low latency),
-          // it means the index array fits in L1/L2 cache. The clone load
-          // a[iv+n] will also be an L1 hit → low overhead.
-          // Still proceed with two-level prefetch, using low clone cost.
+
+          // Determine clone load cost and whether to do index prefetch
           unsigned indexLatency = 4; // default L1 latency
+          bool doIndexPrefetch = false;
           if (IndexProfile && IndexProfile->isDelinquent(PrefetchMinLatency)) {
+            // Index load misses cache → clone load will also miss.
+            // Need index prefetch to cover the clone load.
             indexLatency = IndexProfile->AvgLatency;
+            doIndexPrefetch = true;
           } else {
-            LLVM_DEBUG(dbgs() << "  Index load not delinquent (L1 hit), "
-                              << "using low clone cost\n");
+            // Index load is L1/L2 hit (sequential, small array).
+            // HW prefetcher handles it. No index prefetch needed.
+            // Clone load a[iv+n] is also L1/L2 hit → low overhead.
+            LLVM_DEBUG(dbgs() << "  Index load in cache (L1/L2), "
+                              << "skipping index prefetch\n");
           }
-          
-          // k = n = max(index_latency, data_latency) / IterTime
-          unsigned k_base = (unsigned)std::ceil(
-              PrefetchDistanceFactor * indexLatency / IterTime);
+
+          // n = data prefetch distance (always computed)
           unsigned n_base = (unsigned)std::ceil(
               PrefetchDistanceFactor * TargetProfile->AvgLatency / IterTime);
-          // n must be >= k_base (data prefetch at least as far as index prefetch)
+          // k = index prefetch distance (only if index is delinquent)
+          unsigned k_base = (unsigned)std::ceil(
+              PrefetchDistanceFactor * indexLatency / IterTime);
           n = std::max(n_base, k_base);
           if (n < 1) n = 1;
-          // k = n: prefetch &a[iv+n] to cover the clone load a[iv+n]
-          k = n;
+          // k = n only if we need index prefetch; otherwise k=0
+          k = doIndexPrefetch ? n : 0;
         } else {
           // Single-level: no index load, pure computation chain
           k = 0;
