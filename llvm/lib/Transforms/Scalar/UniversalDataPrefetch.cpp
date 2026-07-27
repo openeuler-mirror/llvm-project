@@ -58,6 +58,7 @@
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 
 #include <cmath>
+#include <optional>
 #include <vector>
 
 #define DEBUG_TYPE "universal-prefetch"
@@ -179,6 +180,14 @@ struct PlacementDecision {
   unsigned IndexDistance = 0;  // k: index prefetch distance
   unsigned DataDistance = 0;   // k+n: data prefetch distance
   IndirectAccessInfo Indirect;
+
+  // For DirectionA and Layer 2 partial inlining: callee address slice info
+  struct CalleeSliceData {
+    SmallVector<Instruction *, 16> Slice; // topological order
+    Argument *IVArg = nullptr;            // callee arg matching caller IV
+    bool Safe = false;
+  };
+  std::optional<CalleeSliceData> CalleeSlice;
 };
 
 /// Module-level precomputed information about delinquent loads.
@@ -236,8 +245,13 @@ private:
   // --- Step 2: Partial inlining for Layer 2 candidates ---
   bool performPartialInlining(PrefetchCandidate &C);
   bool shouldPartialInline(Function *Callee, CallBase *CB);
-  LoadInst *cloneAddressSliceFromCallee(Function *Callee, LoadInst *CalleeLoad,
-                                        CallBase *CB);
+  bool analyzeCalleeSlice(Function *Callee, LoadInst *CalleeLoad,
+                          CallBase *CB, Loop *L,
+                          PlacementDecision::CalleeSliceData &Info);
+  bool generatePartialInlinePrefetch(
+      PrefetchCandidate &C,
+      const PlacementDecision::CalleeSliceData &Info,
+      Loop *L, unsigned Distance);
 
   // --- Step 3: Address slice extraction ---
   void extractAddressSlice(LoadInst *Load,
@@ -250,6 +264,7 @@ private:
   // --- Step 5: Profitability ---
   bool isProfitable(const PrefetchCandidate &C, unsigned SliceSize,
                     const PlacementDecision &P);
+  unsigned computeSliceCostTTI(const SmallVectorImpl<Instruction *> &Slice);
 
   // --- Step 6: Code generation ---
   bool generateCode(PrefetchCandidate &C, const PlacementDecision &P);
@@ -716,143 +731,312 @@ bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
   return true;
 }
 
-LoadInst *UniversalDataPrefetch::cloneAddressSliceFromCallee(
-    Function *Callee, LoadInst *CalleeLoad, CallBase *CB) {
-  // Extract the address computation slice from the callee
-  SmallVector<Instruction *, 16> Slice;
-  extractAddressSlice(CalleeLoad, Slice);
+// ============================================================================
+// Callee slice analysis: extract safe address computation chain from callee
+// ============================================================================
 
-  LLVM_DEBUG({
-    dbgs() << "  [PartialInline] Cloning address slice from "
-           << Callee->getName() << ":\n";
-    for (auto *I : Slice)
-      dbgs() << "    " << *I << "\n";
-    dbgs() << "  Slice size: " << Slice.size() << " instructions\n";
-  });
+bool UniversalDataPrefetch::analyzeCalleeSlice(
+    Function *Callee, LoadInst *CalleeLoad, CallBase *CB, Loop *L,
+    PlacementDecision::CalleeSliceData &Info) {
+  if (!Callee || Callee->isDeclaration() || Callee->empty())
+    return false;
 
-  // Clone the slice into the caller, right before the call site
-  IRBuilder<> Builder(CB);
-  DenseMap<const Value *, Value *> VMap;
+  // DFS post-order extraction with safety checks
+  SmallPtrSet<Instruction *, 32> Visited;
+  SmallVector<std::pair<Instruction *, bool>, 32> Worklist;
 
-  // Map callee arguments to call site actual arguments
-  for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
-    Argument *Arg = Callee->getArg(ArgNo);
-    Value *ActualArg = CB->getArgOperand(ArgNo);
-    VMap[Arg] = ActualArg;
-  }
+  Value *StartPtr = CalleeLoad->getPointerOperand()->stripPointerCasts();
+  Instruction *StartInst = dyn_cast<Instruction>(StartPtr);
+  if (!StartInst)
+    return false;
+  Worklist.push_back({StartInst, false});
 
-  // Clone instructions in topological order (Slice is already in
-  // topological order from DFS post-order traversal).
-  Value *ClonedLoadPtr = nullptr;
-  Value *OrigPtr = CalleeLoad->getPointerOperand()->stripPointerCasts();
-  for (auto *I : Slice) {
-    Instruction *I_ = I;
-    Instruction *Clone = I_->clone();
-    Clone->setDebugLoc(DebugLoc());
+  while (!Worklist.empty()) {
+    auto [I, Expanded] = Worklist.pop_back_val();
+    if (!I)
+      continue;
+    if (!Expanded && Visited.count(I))
+      continue;
+    if (Expanded && !Visited.count(I))
+      continue;
+    if (!Expanded)
+      Visited.insert(I);
 
-    // Remap operands
-    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-      Value *Op = Clone->getOperand(OpIdx);
-      auto VMapIt = VMap.find(Op);
-      if (VMapIt != VMap.end())
-        Clone->setOperand(OpIdx, VMapIt->second);
+    // Safety checks (only on first visit)
+    if (!Expanded) {
+      // Reject stores (side effects)
+      if (isa<StoreInst>(I)) {
+        LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject store: " << *I << "\n");
+        return false;
+      }
+      // Reject volatile loads
+      if (auto *LI = dyn_cast<LoadInst>(I)) {
+        if (LI->isVolatile()) {
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject volatile load: " << *I << "\n");
+          return false;
+        }
+      }
+      // Reject calls with side effects
+      if (auto *CB2 = dyn_cast<CallBase>(I)) {
+        if (CB2->mayReadOrWriteMemory() || !CB2->doesNotThrow()) {
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject side-effect call: " << *I << "\n");
+          return false;
+        }
+      }
+      // Reject invoke instructions
+      if (isa<InvokeInst>(I)) {
+        LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject invoke: " << *I << "\n");
+        return false;
+      }
+      // Reject alloca: its initialization store is not in the def-use chain,
+      // so cloning the load would read uninitialized memory
+      if (isa<AllocaInst>(I)) {
+        LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject alloca: " << *I << "\n");
+        return false;
+      }
+      // Reject PHI nodes: indicates inner loop in callee, not supported
+      if (isa<PHINode>(I)) {
+        LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject PHI (inner loop?): " << *I << "\n");
+        return false;
+      }
+      // Stop at arguments, constants, globals
+      if (isa<Argument>(I) || isa<Constant>(I) || isa<GlobalValue>(I))
+        continue;
     }
 
-    // Insert before the call site
-    Builder.Insert(Clone);
-    VMap[I] = Clone;
-
-    // Track the pointer operand of the load
-    if (I == CalleeLoad->getPointerOperand()->stripPointerCasts())
-      ClonedLoadPtr = Clone;
-
-    LLVM_DEBUG(dbgs() << "    Cloned: " << *Clone << "\n");
+    if (!Expanded) {
+      Worklist.push_back({I, true});
+      for (Use &U : I->operands()) {
+        Value *Op = U.get();
+        if (auto *OpInst = dyn_cast<Instruction>(Op)) {
+          if (!Visited.count(OpInst) && !isa<Argument>(OpInst) &&
+              !isa<Constant>(OpInst) && !isa<GlobalValue>(OpInst))
+            Worklist.push_back({OpInst, false});
+        }
+      }
+    } else {
+      Info.Slice.push_back(I);
+    }
   }
 
-  // If we cloned the address computation, return a fake "load" that
-  // represents the address we want to prefetch. We don't actually clone
-  // the load itself - we just need the address.
-  // Create a new LoadInst that uses the cloned pointer, placed before CB.
-  if (!ClonedLoadPtr) {
-    // The load's pointer operand is a direct argument or constant
-    Value *OrigPtr = CalleeLoad->getPointerOperand()->stripPointerCasts();
-    auto VMapIt = VMap.find(OrigPtr);
-    ClonedLoadPtr = (VMapIt != VMap.end()) ? VMapIt->second : OrigPtr;
+  // Identify IV argument (only for Layer 2, when L != null)
+  if (L) {
+    PHINode *IV = L->getInductionVariable(*SE);
+    if (IV) {
+      for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
+        Value *ActualArg = CB->getArgOperand(ArgNo);
+        // Match IV directly, or through trunc/zext/sext/casts
+        Value *Stripped = ActualArg->stripPointerCasts();
+        while (auto *Trunc = dyn_cast<TruncInst>(Stripped))
+          Stripped = Trunc->getOperand(0);
+        while (auto *ZExt = dyn_cast<ZExtInst>(Stripped))
+          Stripped = ZExt->getOperand(0);
+        while (auto *SExt = dyn_cast<SExtInst>(Stripped))
+          Stripped = SExt->getOperand(0);
+        if (ActualArg == IV || Stripped == IV ||
+            ActualArg == IV->stripPointerCasts()) {
+          Info.IVArg = Callee->getArg(ArgNo);
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] IV arg: " << *Info.IVArg
+                            << " (arg " << ArgNo << ")\n");
+          break;
+        }
+      }
+    }
   }
 
-  // We don't actually need to create a load - we just need the address
-  // for prefetching. Store the cloned pointer in a dummy LoadInst
-  // so the rest of the pipeline can use it.
-  // Actually, let's create a new approach: return nullptr and handle
-  // the prefetch directly in the caller.
-  // For now, we store the cloned address as a metadata on the original
-  // callee load for later use. But this is complex.
-  //
-  // Simpler approach: We don't clone the load at all. We just clone the
-  // address computation and insert a prefetch instruction right before
-  // the call site. The callee's load will then hit the cache.
-  //
-  // This means Layer 2 candidates with Direction B need special handling
-  // in generateCode(). For now, let's just insert the prefetch directly
-  // here and return nullptr to signal that code generation is done.
+  Info.Safe = true;
 
-  // Safety check: verify no aliasing store between the prefetch point
-  // (call site) and the load (inside callee). Since we're prefetching
-  // the callee's data address, we need to check that the callee doesn't
-  // write to that address before the load. This is a conservative check
-  // that would require interprocedural alias analysis. For now, we skip
-  // this check and rely on the profile data being accurate.
+  LLVM_DEBUG({
+    dbgs() << "  [CalleeSlice] Analysis succeeded for " << Callee->getName()
+           << ": " << Info.Slice.size() << " instructions"
+           << (Info.IVArg ? " (has IV arg)" : " (no IV arg)") << "\n";
+    for (auto *I : Info.Slice)
+      dbgs() << "    " << *I << "\n";
+  });
 
-  // Insert prefetch before the call site
-  IRBuilder<> PrefetchBuilder(CB);
-  Type *I8PtrTy = PrefetchBuilder.getPtrTy();
-  Value *PrefetchPtr = PrefetchBuilder.CreateBitOrPointerCast(
-      ClonedLoadPtr, I8PtrTy);
-
-  // llvm.prefetch(addr, read=0, locality=3, data=1)
-  Function *PrefetchFunc = Intrinsic::getDeclaration(
-      F.getParent(), Intrinsic::prefetch, PrefetchPtr->getType());
-  CallInst *PrefetchCI = PrefetchBuilder.CreateCall(
-      PrefetchFunc,
-      {PrefetchPtr, PrefetchBuilder.getInt32(0),  // read
-       PrefetchBuilder.getInt32(3),                // high locality
-       PrefetchBuilder.getInt32(1)});              // data cache
-
-  --Budget;
-  ++NumPartialInlined;
-  ++NumPrefetchesDirB; // Count as Direction B for now
-
-  LLVM_DEBUG(dbgs() << "  [PartialInline] Inserted prefetch: " << *PrefetchCI
-                    << " before call: " << *CB << "\n");
-
-  ORE->emit(OptimizationRemark(DEBUG_TYPE, "PartialInlined", CB)
-            << "Partially inlined address slice from "
-            << ore::NV("Callee", Callee->getName())
-            << " and inserted prefetch");
-
-  return nullptr; // Signal that code generation is already done
+  return true;
 }
 
-bool UniversalDataPrefetch::performPartialInlining(PrefetchCandidate &C) {
-  if (C.Layer != CandidateLayer::CrossFunction)
-    return false;
+// ============================================================================
+// Generate partial inline prefetch: clone callee slice into caller
+// ============================================================================
+
+bool UniversalDataPrefetch::generatePartialInlinePrefetch(
+    PrefetchCandidate &C,
+    const PlacementDecision::CalleeSliceData &Info,
+    Loop *L, unsigned Distance) {
 
   Function *Callee = C.CallSite->getCalledFunction();
   if (!Callee)
     return false;
 
-  if (!shouldPartialInline(Callee, C.CallSite))
-    return false;
-
   LLVM_DEBUG({
-    dbgs() << "[UniversalPrefetch] === Step 2: Partial Inlining ===\n";
+    dbgs() << "[UniversalPrefetch] === Partial Inline Code Gen ===\n";
     dbgs() << "  Callee: " << Callee->getName() << "\n";
+    dbgs() << "  Loop: " << (L ? L->getHeader()->getName() : "none") << "\n";
+    dbgs() << "  Distance: " << Distance << "\n";
+    dbgs() << "  Slice: " << Info.Slice.size() << " instructions\n";
   });
 
-  // Clone address slice and insert prefetch before call site
-  LoadInst *Result = cloneAddressSliceFromCallee(Callee, C.Load, C.CallSite);
-  // If Result is nullptr, the prefetch was already inserted
-  return Result == nullptr;
+  // Determine insertion point
+  IRBuilder<> Builder(C.CallSite);
+  if (L) {
+    // Layer 2: insert in loop header
+    BasicBlock *Header = L->getHeader();
+    Instruction *InsertPt = &*Header->getFirstInsertionPt();
+    Builder.SetInsertPoint(InsertPt);
+  }
+  // else Direction A: insert before call site (already set)
+
+  Module *M = F.getParent();
+  Function *PrefetchFunc = Intrinsic::getDeclaration(
+      M, Intrinsic::prefetch, Builder.getPtrTy());
+
+  // Build VMap: callee args → caller values
+  DenseMap<const Value *, Value *> VMap;
+
+  for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
+    Argument *Arg = Callee->getArg(ArgNo);
+    Value *ActualArg = C.CallSite->getArgOperand(ArgNo);
+
+    if (Info.IVArg && Arg == Info.IVArg && L && Distance > 0) {
+      // Layer 2: offset the IV argument by Distance iterations
+      PHINode *IV = L->getInductionVariable(*SE);
+      if (!IV) {
+        VMap[Arg] = ActualArg;
+        continue;
+      }
+
+      // Get loop bounds for boundary check
+      auto LoopLB = L->getBounds(*SE);
+      if (!LoopLB) {
+        VMap[Arg] = ActualArg;
+        continue;
+      }
+      Value *EndVal = &LoopLB->getFinalIVValue();
+      Value *StepVal = LoopLB->getStepValue();
+
+      // Compute advanced IV: iv + Distance * step
+      Type *IVTy = IV->getType();
+      if (!IVTy->isIntegerTy()) {
+        VMap[Arg] = ActualArg;
+        continue;
+      }
+
+      // Get SCEV step
+      const SCEV *StepSCEV = SE->getSCEV(StepVal);
+      const auto *ConstStep = dyn_cast<SCEVConstant>(StepSCEV);
+      if (!ConstStep) {
+        VMap[Arg] = ActualArg;
+        continue;
+      }
+      int64_t Step = ConstStep->getAPInt().getSExtValue();
+      bool PositiveStep = Step > 0;
+      if (!PositiveStep) Step = -Step;
+
+      Constant *OffsetVal = ConstantInt::getSigned(
+          IVTy, PositiveStep ? (int64_t)Distance * Step
+                              : -(int64_t)Distance * Step);
+      Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
+
+      // Boundary check: clamp to bound
+      Constant *StepC = ConstantInt::getSigned(IVTy, Step);
+      Value *Bound = PositiveStep
+          ? Builder.CreateSub(EndVal, StepC, "loop_bound")
+          : Builder.CreateAdd(EndVal, StepC, "loop_bound");
+      Value *Cmp = Builder.CreateICmp(
+          PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
+          AdvancedIV, Bound, "bound_check");
+      Value *SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+
+      // If the original call argument was a truncation of the IV,
+      // apply the same truncation to the offset IV
+      Value *MappedVal = SafeIV;
+      Type *ArgTy = Arg->getType();
+      if (ArgTy != IVTy) {
+        if (ArgTy->isIntegerTy() && IVTy->isIntegerTy()) {
+          unsigned ArgBits = ArgTy->getIntegerBitWidth();
+          unsigned IVBits = IVTy->getIntegerBitWidth();
+          if (ArgBits < IVBits)
+            MappedVal = Builder.CreateTrunc(SafeIV, ArgTy, "iv_trunc");
+          else if (ArgBits > IVBits)
+            MappedVal = Builder.CreateZExt(SafeIV, ArgTy, "iv_zext");
+        }
+      }
+
+      VMap[Arg] = MappedVal;
+      LLVM_DEBUG(dbgs() << "  IV offset: " << *MappedVal << "\n");
+    } else {
+      VMap[Arg] = ActualArg;
+    }
+  }
+
+  // Clone slice instructions in topological order
+  Value *ClonedPtr = nullptr;
+  Value *OrigPtr = C.Load->getPointerOperand()->stripPointerCasts();
+
+  for (auto *I : Info.Slice) {
+    Instruction *Clone = I->clone();
+    Clone->setDebugLoc(DebugLoc());
+    Clone->setName(I->getName() + ".pref");
+
+    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+      Value *Op = Clone->getOperand(OpIdx);
+      auto It = VMap.find(Op);
+      if (It != VMap.end())
+        Clone->setOperand(OpIdx, It->second);
+    }
+
+    Builder.Insert(Clone);
+    VMap[I] = Clone;
+
+    if (I == OrigPtr)
+      ClonedPtr = Clone;
+
+    LLVM_DEBUG(dbgs() << "  Cloned: " << *Clone << "\n");
+  }
+
+  // Find the prefetch address
+  if (!ClonedPtr) {
+    auto It = VMap.find(OrigPtr);
+    ClonedPtr = (It != VMap.end()) ? It->second : OrigPtr;
+  }
+  if (!ClonedPtr) {
+    LLVM_DEBUG(dbgs() << "  Cannot determine prefetch address\n");
+    return false;
+  }
+
+  // Insert prefetch
+  Value *PrefetchAddr = Builder.CreateBitOrPointerCast(
+      ClonedPtr, Builder.getPtrTy());
+  CallInst *PrefetchCI = Builder.CreateCall(
+      PrefetchFunc,
+      {PrefetchAddr, Builder.getInt32(0),  // read
+       Builder.getInt32(3),                 // high locality
+       Builder.getInt32(1)});               // data cache
+
+  --Budget;
+  if (L) {
+    ++NumPrefetchesDirB;
+  } else {
+    ++NumPrefetchesDirA;
+  }
+  ++NumPartialInlined;
+
+  LLVM_DEBUG(dbgs() << "  Inserted prefetch: " << *PrefetchCI << "\n");
+
+  ORE->emit(OptimizationRemark(DEBUG_TYPE, "PartialInlined", C.CallSite)
+            << "Partially inlined address slice from "
+            << ore::NV("Callee", Callee->getName())
+            << " and inserted prefetch"
+            << (L ? " (loop)" : " (call-chain)"));
+
+  return true;
+}
+
+bool UniversalDataPrefetch::performPartialInlining(PrefetchCandidate &C) {
+  // This is now called from run() directly, not used as a separate step
+  return false;
 }
 
 // ============================================================================
@@ -1348,12 +1532,59 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
   }
 
   // Direction A: Call-chain delay (for Layer 3 candidates not in any loop)
-  // TODO: Direction A code generation has a dominator issue when cloning
-  // instructions from callee to caller. Disable until partial inlining
-  // is properly implemented.
   if (C.Layer == CandidateLayer::CallChain && C.CallSite) {
-    LLVM_DEBUG(dbgs() << "  [DirectionA] Disabled (pending partial inlining fix)\n");
-    ++NumSkippedSafety;
+    Function *Callee = C.CallSite->getCalledFunction();
+    if (!Callee) {
+      LLVM_DEBUG(dbgs() << "  [DirectionA] No direct callee, skipping\n");
+      ++NumSkippedSafety;
+      return P;
+    }
+
+    // Analyze callee slice
+    PlacementDecision::CalleeSliceData SliceInfo;
+    if (!analyzeCalleeSlice(Callee, C.Load, C.CallSite, nullptr, SliceInfo)) {
+      LLVM_DEBUG(dbgs() << "  [DirectionA] Callee slice unsafe, skipping\n");
+      ++NumSkippedSafety;
+      return P;
+    }
+
+    if (!shouldPartialInline(Callee, C.CallSite)) {
+      ++NumSkippedSafety;
+      return P;
+    }
+
+    // Check instruction gap between call site and load
+    unsigned MinInsns = PrefetchCallChainMinInsns;
+    if (MinInsns == 0)
+      MinInsns = C.Profile.AvgLatency;
+
+    unsigned CallerInsns = countInsnsBefore(C.CallSite);
+    auto It = CachedInfo.FuncInsns.find(Callee);
+    unsigned CalleeInsns = (It != CachedInfo.FuncInsns.end())
+                               ? It->second : 0;
+    unsigned InsnsBetween = CallerInsns + CalleeInsns;
+
+    LLVM_DEBUG({
+      dbgs() << "  [DirectionA] MinInsns=" << MinInsns
+             << " CallerInsns=" << CallerInsns
+             << " CalleeInsns=" << CalleeInsns
+             << " Total=" << InsnsBetween
+             << (InsnsBetween >= MinInsns ? " [OK]" : " [too few]") << "\n";
+    });
+
+    if (InsnsBetween < MinInsns) {
+      ++NumSkippedDistance;
+      return P;
+    }
+
+    P.Dir = PrefetchDirection::DirectionA;
+    P.Distance = 0;
+    P.TargetLoop = nullptr;
+    P.CalleeSlice = std::move(SliceInfo);
+
+    LLVM_DEBUG(dbgs() << "  [DirectionA] CallSite in "
+                      << C.CallSite->getFunction()->getName()
+                      << " Distance=0\n");
     return P;
   }
 
@@ -1364,31 +1595,52 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 // Step 5: Profitability
 // ============================================================================
 
+unsigned UniversalDataPrefetch::computeSliceCostTTI(
+    const SmallVectorImpl<Instruction *> &Slice) {
+  // Compute total throughput cost (cycles) of cloned instructions using TTI
+  unsigned TotalCost = 1; // +1 for prefetch instruction itself
+  for (Instruction *I : Slice) {
+    auto Cost = TTI->getInstructionCost(I, TTI::TCK_RecipThroughput);
+    if (Cost.isValid()) {
+      auto V = Cost.getValue();
+      if (V && *V > 0)
+        TotalCost += static_cast<unsigned>(*V);
+    }
+  }
+  return TotalCost;
+}
+
 bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
                                           unsigned SliceSize,
                                           const PlacementDecision &P) {
-  // Benefit: latency * count (profile-based)
+  // Benefit: latency saved per occurrence * execution count
   float Benefit = (float)C.Profile.AvgLatency * C.Profile.Count;
 
-  // Overhead depends on prefetch type:
-  // - DirectionB (direct): 1 prfm instruction per iteration
-  // - DirectionBIndirect: clone load (potential miss) + N compute + prfm
-  //   The clone load cost ≈ target load latency (both miss to same level)
+  // Overhead computation using TTI instruction cost when available
   float Overhead;
+
   if (P.Dir == PrefetchDirection::DirectionBIndirect &&
       P.Indirect.IndexLoad) {
-    // Two-level indirect: clone load is a cache miss
+    // Two-level indirect: clone load is itself a cache miss
     float CloneLoadCost = (float)C.Profile.AvgLatency;
-    Overhead = (CloneLoadCost + SliceSize + 1) * C.Profile.Count;
+    // Use TTI cost for the computation instructions
+    unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
+    ComputeCost += computeSliceCostTTI(P.Indirect.PostIndexInsts);
+    Overhead = (CloneLoadCost + ComputeCost) * C.Profile.Count;
   } else if (P.Dir == PrefetchDirection::DirectionBIndirect) {
-    // Single-level indirect: no clone load, but cloned computation chain.
-    // The overhead is extra ALU instructions per iteration.
-    // Use a moderate multiplier — extra instructions reduce IPC.
-    // 3x accounts for IPC degradation from loop body expansion.
-    Overhead = (float)(SliceSize + 1) * C.Profile.Count * 3.0f;
+    // Single-level indirect: only ALU overhead, no clone load.
+    // Apply 2x multiplier for IPC degradation from loop body expansion.
+    unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
+    Overhead = (float)ComputeCost * C.Profile.Count * 2.0f;
+  } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
+    // Partial inlining (Layer 2 or Direction A): TTI-based cost
+    // Apply a 2x multiplier to account for IPC degradation from loop body
+    // expansion that TTI reciprocal throughput doesn't capture.
+    unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice);
+    Overhead = (float)ComputeCost * C.Profile.Count * 2.0f;
   } else {
-    // Direct: just 1 prfm instruction
-    Overhead = (float)(SliceSize + 1) * C.Profile.Count;
+    // Direct SCEV-based: just prefetch instruction overhead
+    Overhead = 1.0f * C.Profile.Count;
   }
 
   float Threshold = 1.5f;
@@ -1726,97 +1978,13 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 
   if (P.Dir == PrefetchDirection::DirectionA) {
     // Direction A: Call-chain delay prefetch
-    // Insert a one-shot prefetch before the call site.
-    // Clone the address computation slice from the callee to the caller.
-    LLVM_DEBUG({
-      dbgs() << "[UniversalPrefetch] === Step 6: Code Generation ===\n";
-      dbgs() << "  Direction: A (call-chain delay)\n";
-      dbgs() << "  CallSite: " << *C.CallSite << "\n";
-      dbgs() << "  Distance: 0 (one-shot)\n";
-    });
-
-    Function *Callee = C.CallSite->getCalledFunction();
-    if (!Callee) {
+    // Clone the safe address slice from callee to caller, insert prefetch
+    // before the call site. Distance = 0 (one-shot, no loop).
+    if (!P.CalleeSlice || !P.CalleeSlice->Safe) {
       ++NumSkippedSafety;
       return false;
     }
-
-    // Extract address slice from the callee
-    SmallVector<Instruction *, 16> Slice;
-    extractAddressSlice(C.Load, Slice);
-
-    LLVM_DEBUG({
-      dbgs() << "  Cloning address slice from " << Callee->getName() << ":\n";
-      for (auto *I : Slice)
-        dbgs() << "    " << *I << "\n";
-      dbgs() << "  Slice size: " << Slice.size() << " instructions\n";
-    });
-
-    // Clone the slice into the caller, right before the call site
-    IRBuilder<> Builder(C.CallSite);
-    DenseMap<const Value *, Value *> VMap;
-
-    // Map callee arguments to call site actual arguments
-    for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
-      Argument *Arg = Callee->getArg(ArgNo);
-      Value *ActualArg = C.CallSite->getArgOperand(ArgNo);
-      VMap[Arg] = ActualArg;
-    }
-
-  // Clone instructions in topological order (Slice is already in
-  // topological order from DFS post-order traversal).
-  Value *ClonedLoadPtr = nullptr;
-  Value *OrigPtr = C.Load->getPointerOperand()->stripPointerCasts();
-  for (auto *I : Slice) {
-    Instruction *Clone = I->clone();
-    Clone->setDebugLoc(DebugLoc());
-
-    // Remap operands
-    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-      Value *Op = Clone->getOperand(OpIdx);
-      auto VMapIt = VMap.find(Op);
-      if (VMapIt != VMap.end())
-        Clone->setOperand(OpIdx, VMapIt->second);
-    }
-
-    Builder.Insert(Clone);
-    VMap[I] = Clone;
-
-    if (I == OrigPtr)
-      ClonedLoadPtr = Clone;
-  }
-
-    // If the pointer wasn't an instruction (e.g., argument), use VMap
-    if (!ClonedLoadPtr) {
-      auto VMapIt = VMap.find(OrigPtr);
-      ClonedLoadPtr = (VMapIt != VMap.end()) ? VMapIt->second : OrigPtr;
-    }
-
-    // Insert prefetch before the call site
-    Type *I8PtrTy = Builder.getPtrTy();
-    Value *PrefetchPtr = Builder.CreateBitOrPointerCast(
-        ClonedLoadPtr, I8PtrTy);
-
-    Function *PrefetchFunc = Intrinsic::getDeclaration(
-        F.getParent(), Intrinsic::prefetch, PrefetchPtr->getType());
-    CallInst *PrefetchCI = Builder.CreateCall(
-        PrefetchFunc,
-        {PrefetchPtr, Builder.getInt32(0),  // read
-         Builder.getInt32(3),               // high locality
-         Builder.getInt32(1)});             // data cache
-
-    --Budget;
-    ++NumPrefetchesDirA;
-
-    LLVM_DEBUG(dbgs() << "  Inserted prefetch: " << *PrefetchCI << "\n"
-                      << "  Before call: " << *C.CallSite << "\n");
-
-    ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchInserted", C.Load)
-              << "Inserted call-chain delay prefetch (latency="
-              << ore::NV("Latency", C.Profile.AvgLatency)
-              << ", direction=A, distance=0)");
-
-    return true;
+    return generatePartialInlinePrefetch(C, *P.CalleeSlice, nullptr, 0);
   }
 
   return false;
@@ -1855,13 +2023,68 @@ bool UniversalDataPrefetch::run() {
     LLVM_DEBUG(dbgs() << "\n[UniversalPrefetch] Processing candidate: "
                       << *C.Load << "\n");
 
-    // Step 2: For Layer 2 (cross-function), try partial inlining first.
-    // This clones the address computation from the callee and inserts
-    // a prefetch before the call site.
-    // TODO: Enable after fixing verifier issue with cloned instructions.
+    // Step 2: For Layer 2 (cross-function), try partial inlining.
+    // Clone the safe address computation from the callee, offset the IV
+    // by the prefetch distance, and insert a prefetch in the loop header.
     if (C.Layer == CandidateLayer::CrossFunction) {
-      LLVM_DEBUG(dbgs() << "  Layer 2 partial inlining not yet enabled\n");
-      ++NumSkippedSafety;
+      Function *Callee = C.CallSite->getCalledFunction();
+      if (!Callee) {
+        ++NumSkippedSafety;
+        continue;
+      }
+
+      if (!shouldPartialInline(Callee, C.CallSite)) {
+        ++NumSkippedSafety;
+        continue;
+      }
+
+      // Analyze callee slice
+      PlacementDecision::CalleeSliceData SliceInfo;
+      if (!analyzeCalleeSlice(Callee, C.Load, C.CallSite, C.L, SliceInfo)) {
+        LLVM_DEBUG(dbgs() << "  Layer 2: callee slice unsafe, skipping\n");
+        ++NumSkippedSafety;
+        continue;
+      }
+
+      // Compute prefetch distance
+      unsigned IterTime = estimateIterationTime(C.L);
+      if (IterTime == 0) {
+        ++NumSkippedDistance;
+        continue;
+      }
+      unsigned Distance = estimateDistance(C, IterTime);
+      if (Distance < 1) {
+        ++NumSkippedDistance;
+        continue;
+      }
+      unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
+      if (Distance > MaxAhead) {
+        LLVM_DEBUG(dbgs() << "  Layer 2: distance " << Distance << " > max "
+                          << MaxAhead << ", skipping\n");
+        ++NumSkippedDistance;
+        continue;
+      }
+
+      // Check trip count
+      unsigned TripCount = SE->getSmallConstantMaxTripCount(C.L);
+      if (TripCount && TripCount < Distance + 1) {
+        ++NumSkippedDistance;
+        continue;
+      }
+
+      // Check profitability with TTI-based cost model
+      PlacementDecision P;
+      P.Dir = PrefetchDirection::DirectionB; // reuse DirectionB for cost
+      P.CalleeSlice = std::move(SliceInfo);
+      unsigned SliceCost = computeSliceCostTTI(P.CalleeSlice->Slice);
+      if (!isProfitable(C, SliceCost, P)) {
+        continue;
+      }
+
+      // Generate code
+      if (generatePartialInlinePrefetch(C, *P.CalleeSlice, C.L, Distance)) {
+        Changed = true;
+      }
       continue;
     }
 
