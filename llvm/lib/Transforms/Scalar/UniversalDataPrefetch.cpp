@@ -1328,10 +1328,33 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   }
 
   // Verify: the index load's pointer operand should be SCEV-analyzable
-  // (i.e., &a[iv] is affine)
+  // (i.e., &a[iv] is affine). The SCEV may be wrapped in zext/mul/add
+  // (e.g., from i % N optimization to i & (N-1) with narrow types).
+  // Search for an AddRec by stripping wrapper expressions.
   Value *IndexLoadPtr = Info.IndexLoad->getPointerOperand();
   const SCEV *IndexPtrSCEV = SE->getSCEV(IndexLoadPtr);
-  if (!isa<SCEVAddRecExpr>(IndexPtrSCEV)) {
+
+  // Recursively search for an AddRec in the SCEV tree
+  SmallVector<const SCEV *, 8> SCEVWorklist;
+  SCEVWorklist.push_back(IndexPtrSCEV);
+  bool FoundAddRec = false;
+  while (!SCEVWorklist.empty()) {
+    const SCEV *S = SCEVWorklist.pop_back_val();
+    if (auto *AR = dyn_cast<SCEVAddRecExpr>(S)) {
+      if (AR->getLoop() == L) {
+        FoundAddRec = true;
+        break;
+      }
+    }
+    if (auto *NA = dyn_cast<SCEVNAryExpr>(S)) {
+      for (const SCEV *Op : NA->operands())
+        SCEVWorklist.push_back(Op);
+    }
+    if (auto *Cast = dyn_cast<SCEVCastExpr>(S))
+      SCEVWorklist.push_back(Cast->getOperand(0));
+  }
+
+  if (!FoundAddRec) {
     LLVM_DEBUG(dbgs() << "  [IndirectAccess] Index load pointer not affine: "
                       << *IndexPtrSCEV << "\n");
     return false;
