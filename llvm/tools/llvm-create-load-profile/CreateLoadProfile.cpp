@@ -94,6 +94,9 @@ int main(int argc, const char *argv[]) {
     // Get or create FunctionSamples
     SampleContext Context(FuncId);
     FunctionSamples &FS = ProfileMap[Context];
+    // Must set context on FunctionSamples — ProfileMap operator[] doesn't do it.
+    // Without this, FS.getContext() returns EmptyKey and crashes the writer.
+    FS.setContext(Context);
     FS.addTotalSamples(Count);
     FS.addHeadSamples(Count);
 
@@ -140,6 +143,7 @@ int main(int argc, const char *argv[]) {
     // Get caller's FunctionSamples
     SampleContext CallerCtx(CallerFId);
     FunctionSamples &CallerFS = ProfileMap[CallerCtx];
+    CallerFS.setContext(CallerCtx);
 
     // Find callee's FunctionSamples (must already exist from --function)
     SampleContext CalleeCtx(CalleeFId);
