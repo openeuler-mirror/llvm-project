@@ -18,8 +18,8 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <deque>
-#include <string>
+
+
 
 using namespace llvm;
 using namespace sampleprof;
@@ -50,10 +50,15 @@ int main(int argc, const char *argv[]) {
 
   SampleProfileMap ProfileMap;
 
-  // Keep function names alive since SampleContext/FunctionSamples store
-  // StringRefs (non-owning) to the name data. Use deque to avoid
-  // reallocation when pushing back (vector may move strings on resize).
-  std::deque<std::string> NameStorage;
+  // Keep function names alive since FunctionId stores a StringRef
+  // (non-owning) to the name data. Use a set for stable storage.
+  std::set<std::string> NameStorage;
+
+  // Helper to create a persistent FunctionId from a string
+  auto makeFuncId = [&](StringRef Name) -> FunctionId {
+    auto [It, Inserted] = NameStorage.insert(Name.str());
+    return FunctionId(*It);
+  };
 
   for (const std::string &Spec : FuncSpecs) {
     // Parse spec: name:line_offset:avg_latency:count[:max_latency][:data_source]
@@ -65,8 +70,7 @@ int main(int argc, const char *argv[]) {
       return 1;
     }
 
-    NameStorage.push_back(Parts[0].str());
-    StringRef FuncName = NameStorage.back();
+    FunctionId FuncId = makeFuncId(Parts[0]);
     uint32_t LineOffset;
     uint32_t AvgLatency;
     uint64_t Count;
@@ -88,9 +92,8 @@ int main(int argc, const char *argv[]) {
       MaxLatency = AvgLatency;
 
     // Get or create FunctionSamples
-    SampleContext Context(FuncName);
+    SampleContext Context(FuncId);
     FunctionSamples &FS = ProfileMap[Context];
-    FS.setName(FuncName);
     FS.addTotalSamples(Count);
     FS.addHeadSamples(Count);
 
@@ -105,7 +108,7 @@ int main(int argc, const char *argv[]) {
     Entry.DataSource = DataSource;
     FS.addLoadProfile(LineOffset, 0, Entry);
 
-    outs() << "Added load profile for " << FuncName << " at line offset "
+    outs() << "Added load profile for " << FuncId << " at line offset "
            << LineOffset << ": latency=" << AvgLatency
            << " count=" << Count << "\n";
   }
@@ -123,10 +126,8 @@ int main(int argc, const char *argv[]) {
       return 1;
     }
 
-    NameStorage.push_back(Parts[0].str());
-    StringRef CallerName = NameStorage.back();
-    NameStorage.push_back(Parts[3].str());
-    StringRef CalleeName = NameStorage.back();
+    FunctionId CallerFId = makeFuncId(Parts[0]);
+    FunctionId CalleeFId = makeFuncId(Parts[3]);
 
     uint32_t LineOffset;
     uint32_t Discriminator;
@@ -137,30 +138,29 @@ int main(int argc, const char *argv[]) {
     }
 
     // Get caller's FunctionSamples
-    SampleContext CallerCtx(CallerName);
+    SampleContext CallerCtx(CallerFId);
     FunctionSamples &CallerFS = ProfileMap[CallerCtx];
-    CallerFS.setName(CallerName);
 
     // Find callee's FunctionSamples (must already exist from --function)
-    SampleContext CalleeCtx(CalleeName);
+    SampleContext CalleeCtx(CalleeFId);
     auto CalleeIt = ProfileMap.find(CalleeCtx);
     if (CalleeIt == ProfileMap.end()) {
-      errs() << "Warning: callee '" << CalleeName
+      errs() << "Warning: callee '" << CalleeFId
              << "' not found in profile, skipping callsite\n";
       continue;
     }
 
     // Add callee as an inlined callsite sample in the caller
     LineLocation Loc(LineOffset, Discriminator);
-    FunctionSamples &CalleeFS = CallerFS.functionSamplesAt(Loc)[CalleeName.str()];
+    FunctionSamples &CalleeFS = CallerFS.functionSamplesAt(Loc)[CalleeFId];
     CalleeFS.merge(CalleeIt->second);
 
     // Add a call target at the callsite location
     CallerFS.addBodySamples(LineOffset, Discriminator, 0);
-    CallerFS.addCalledTargetSamples(LineOffset, Discriminator, CalleeName, 1);
+    CallerFS.addCalledTargetSamples(LineOffset, Discriminator, CalleeFId, 1);
 
-    outs() << "Added callsite: " << CallerName << " at offset "
-           << LineOffset << " calls " << CalleeName << "\n";
+    outs() << "Added callsite: " << CallerFId << " at offset "
+           << LineOffset << " calls " << CalleeFId << "\n";
   }
 
   // Write the profile
