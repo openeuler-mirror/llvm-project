@@ -190,6 +190,12 @@ bool PerfDataFileReader::parseMmap2(const PerfEventHeader &Hdr) {
     Evt.InoGeneration = InoGeneration;
     Evt.Prot = Prot;
     Evt.Flags = Flags;
+    // Read filename (null-terminated string)
+    Evt.Filename = std::string(reinterpret_cast<const char *>(Cur), Remaining);
+    // Trim trailing nulls
+    size_t NullPos = Evt.Filename.find('\0');
+    if (NullPos != std::string::npos)
+      Evt.Filename.resize(NullPos);
     Mmap2Events.push_back(Evt);
 
     // Skip filename
@@ -295,7 +301,6 @@ processSPEChunks(const std::vector<SPESampleChunk> &Chunks, bool LoadsOnly) {
   for (const auto &Chunk : Chunks) {
     ArmSPEPktDecoder Decoder(Chunk.Data.data(), Chunk.Data.size());
     if (Chunk.Data.size() > 0)
-      errs() << "[SPE] First byte of chunk: 0x" << format_hex(Chunk.Data[0], 0, true) << "\n";
     while (Decoder.hasMore()) {
       auto Rec = Decoder.decodeNextRecord();
       if (!Rec)

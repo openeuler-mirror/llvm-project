@@ -20,6 +20,8 @@
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/FileSystem.h"
 
 static cl::OptionCategory ProfGenCategory("ProfGen Options");
 
@@ -50,6 +52,11 @@ static cl::alias UPA("up", cl::desc("Alias for --unsymbolized-profile"),
 static cl::opt<std::string> SampleProfFilename(
     "llvm-sample-profile", cl::value_desc("llvm sample profile"),
     cl::desc("Path of the LLVM sample profile"), cl::cat(ProfGenCategory));
+
+static cl::opt<std::string> SPEOutputFile(
+    "spe-out", cl::value_desc("spe-out"), cl::init(""),
+    cl::desc("Output profile file path"),
+    cl::cat(ProfGenCategory));
 
 static cl::opt<std::string>
     BinaryPath("binary", cl::value_desc("binary"), cl::Required,
@@ -120,9 +127,22 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
   }
 
   // 3. Load binary for symbolization
-  ProfiledBinary Binary(BinaryPath.str(), "");
+  ProfiledBinary Binary(BinaryPath, "");
+  errs() << "[SPE] Binary loaded, 0x7A4 isCode=" << Binary.addressIsCode(0x7A4) << " 0x560 isCode=" << Binary.addressIsCode(0x560) << "\n";
 
-  // 4. Aggregate samples by address
+  // 3a. Process MMAP2 events to set binary base address
+  //     This maps runtime virtual addresses to binary preferred addresses
+  for (const auto &Evt : Reader.getMmap2Events()) {
+    StringRef MmapPath(Evt.Filename);
+    // Find the MMAP2 event that matches our binary
+    if (MmapPath.contains(sys::path::filename(BinaryPath)) && (Evt.Prot & 0x4)) {
+      Binary.setBaseAddress(Evt.Addr);
+      Binary.setIsLoadedByMMap(true);
+      break;
+    }
+  }
+
+  // 4. Aggregate samples by address (convert runtime VA to binary address)
   struct AddrStats {
     uint64_t TotalCount = 0;
     uint64_t TotalLatency = 0;
@@ -131,7 +151,9 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
   };
   std::unordered_map<uint64_t, AddrStats> Stats;
   for (const auto &S : Samples) {
-    auto &Stat = Stats[S.PC];
+    // Convert runtime virtual address to binary preferred address
+    uint64_t CanonicalAddr = Binary.canonicalizeVirtualAddress(S.PC);
+    auto &Stat = Stats[CanonicalAddr];
     Stat.TotalCount++;
     Stat.TotalLatency += S.Latency;
     Stat.MaxLatency = std::max(Stat.MaxLatency, S.Latency);
@@ -163,7 +185,16 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     AddrStats &Stat = Stats[Addr];
 
     // Get frame location from binary
+    // getCachedFrameLocationStack will return empty if the address
+    // is not in the binary's code range, so we don't need a separate
+    // addressIsCode check.
+    errs() << "[SPE] Trying Addr=0x" << format_hex(Addr, 0, true) << "\n";
     auto FrameVec = Binary.getCachedFrameLocationStack(Addr);
+    if (!FrameVec.empty()) {
+      errs() << "[SPE] Symbolized: frames=" << FrameVec.size() << " func=" << FrameVec.back().Func.str() << "\n";
+    } else {
+      errs() << "[SPE] No frames for Addr=0x" << format_hex(Addr, 0, true) << "\n";
+    }
     if (FrameVec.empty())
       continue;
 
@@ -299,8 +330,8 @@ int main(int argc, const char *argv[]) {
 
   // SPE raw decode mode: decode ARM SPE packets directly from perf.data
   if (SPERawDecode) {
-    std::string Output = SampleProfFilename.getNumOccurrences()
-        ? SampleProfFilename.getValue() : "spe_profile.afdo";
+    std::string Output = SPEOutputFile.getNumOccurrences() > 0
+        ? SPEOutputFile.getValue() : "spe_profile.afdo";
     return runSPERawDecode(BinaryPath, SPEPerfDataFilename, Output);
   }
 

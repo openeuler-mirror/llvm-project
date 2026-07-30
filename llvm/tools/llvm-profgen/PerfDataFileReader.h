@@ -19,6 +19,7 @@
 #include "llvm/ADT/StringRef.h"
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace llvm {
@@ -62,7 +63,7 @@ struct PerfMmap2Event {
   uint64_t Ino;
   uint64_t InoGeneration;
   uint32_t Prot, Flags;
-  char Filename[]; // variable length
+  std::string Filename;
 };
 
 /// A chunk of SPE data with its CPU/TID context
