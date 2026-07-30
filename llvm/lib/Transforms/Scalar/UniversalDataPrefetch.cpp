@@ -111,6 +111,20 @@ static cl::opt<float> PrefetchIpcMultiplier(
     cl::desc("IPC degradation multiplier for cloned instruction overhead "
              "in cost model (default 5.0)"));
 
+static cl::opt<bool> PrefetchUseRingBuffer(
+    "prefetch-use-ring-buffer", cl::init(true), cl::Hidden,
+    cl::desc("Use ring buffer to eliminate clone load overhead for "
+             "two-level indirect prefetch (b[a[i]] pattern). "
+             "Replaces the original index load a[i] with an L1-cached "
+             "ring buffer read, using a single ahead-load a[i+n] "
+             "that the HW prefetcher can track as one stream."));
+
+static cl::opt<unsigned> PrefetchRingBufferMinLatency(
+    "prefetch-ring-buffer-min-latency", cl::init(30), cl::Hidden,
+    cl::desc("Minimum index load latency (cycles) to use ring buffer. "
+             "Below this, clone load is cheap (L1/L2) and ring buffer "
+             "overhead is not worth it. Default 30 (L3 boundary)."));
+
 // ============================================================================
 // Statistics
 // ============================================================================
@@ -123,6 +137,7 @@ STATISTIC(NumPrefetchesDirB, "Prefetches inserted (Direction B, loop-based)");
 STATISTIC(NumPrefetchesDirBIndirect, "Prefetches inserted (Direction B indirect)");
 STATISTIC(NumPrefetchesDirA, "Prefetches inserted (Direction A, call-chain)");
 STATISTIC(NumPartialInlined, "Partial inlining performed");
+STATISTIC(NumRingBuffersUsed, "Ring buffers used for two-level indirect");
 STATISTIC(NumSkippedProfit, "Candidates skipped by profitability check");
 STATISTIC(NumSkippedBudget, "Candidates skipped by budget limit");
 STATISTIC(NumSkippedSafety, "Candidates skipped by safety check");
@@ -280,6 +295,9 @@ private:
   bool generateCode(PrefetchCandidate &C, const PlacementDecision &P);
   bool generateIndirectPrefetchCode(PrefetchCandidate &C,
                                     const PlacementDecision &P);
+  bool generateIndirectPrefetchCodeWithRingBuffer(
+      PrefetchCandidate &C, const PlacementDecision &P);
+  bool canUseRingBuffer(const PlacementDecision &P);
 
   // --- Helper functions ---
   const LoadProfileEntry *getLoadProfile(const Instruction *I);
@@ -1694,6 +1712,16 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     float CloneLoadCost = 4.0f; // default L1 latency
     if (IndexProfile)
       CloneLoadCost = (float)IndexProfile->AvgLatency;
+
+    // With ring buffer, the ahead-load is a single stride-1 stream that
+    // the HW prefetcher tracks efficiently. Clone load cost drops to L1
+    // latency. Ring buffer read + write add ~2 cycles (L1 cached).
+    bool UseRingBuf = PrefetchUseRingBuffer && canUseRingBuffer(P);
+    if (UseRingBuf) {
+      CloneLoadCost = 4.0f; // L1 latency (HW prefetcher handles single stream)
+      CloneLoadCost += 2.0f; // ring buffer read + write (L1 cached)
+    }
+
     // Use TTI cost for the computation instructions
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
     ComputeCost += computeSliceCostTTI(P.Indirect.PostIndexInsts);
@@ -1747,12 +1775,428 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
 // Step 6: Code generation
 // ============================================================================
 
+// Check if the ring buffer approach is applicable for this candidate.
+// The ring buffer replaces the original index load a[iv] with an L1-cached
+// ring buffer read, using a single ahead-load a[iv+n] that the HW prefetcher
+// can track as one stride-1 stream. This requires:
+// - Two-level indirect (IndexLoad is present)
+// - Index load is not volatile
+// - No may-alias stores in the loop (ring buffer value must be correct)
+// - Loop bounds are available
+// - Data distance n >= 1
+bool UniversalDataPrefetch::canUseRingBuffer(const PlacementDecision &P) {
+  const IndirectAccessInfo &Info = P.Indirect;
+  Loop *L = P.TargetLoop;
+
+  if (!Info.IndexLoad || !Info.Valid)
+    return false;
+
+  if (P.DataDistance < 1)
+    return false;
+
+  // Reject volatile index load — can't replace it with ring buffer read
+  if (Info.IndexLoad->isVolatile())
+    return false;
+
+  // Reject if there are may-alias stores in the loop.
+  // The ring buffer replaces the original index load, so the ring buffer
+  // value must be correct. If a store may-alias with the index load,
+  // the ring buffer value could be stale.
+  MemoryLocation IndexLoc = MemoryLocation::get(Info.IndexLoad);
+  for (BasicBlock *BB : L->blocks()) {
+    for (Instruction &I : *BB) {
+      if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        MemoryLocation StoreLoc = MemoryLocation::get(SI);
+        if (AA->alias(IndexLoc, StoreLoc) != AliasResult::NoAlias) {
+          LLVM_DEBUG(dbgs() << "  [RingBuffer] Rejecting: may-alias store in "
+                            << "loop\n");
+          return false;
+        }
+      }
+    }
+  }
+
+  // Check loop bounds are available
+  auto LoopLB = L->getBounds(*SE);
+  if (!LoopLB)
+    return false;
+
+  // Only use ring buffer when the index load has high latency (L3/DRAM).
+  // For L1/L2 index loads, the clone load is cheap and the ring buffer
+  // overhead (read + write + ALU) makes it slower.
+  const LoadProfileEntry *IndexProfile = getLoadProfile(Info.IndexLoad);
+  if (!IndexProfile || IndexProfile->AvgLatency < PrefetchRingBufferMinLatency) {
+    LLVM_DEBUG({
+      dbgs() << "  [RingBuffer] Rejecting: index latency too low (";
+      if (IndexProfile)
+        dbgs() << IndexProfile->AvgLatency;
+      else
+        dbgs() << "no profile";
+      dbgs() << " < " << PrefetchRingBufferMinLatency << ")\n";
+    });
+    return false;
+  }
+
+  return true;
+}
+
+// Generate prefetch code using a ring buffer for two-level indirect (b[a[i]]).
+//
+// The ring buffer eliminates the clone load overhead by:
+// 1. Replacing the original index load a[iv] with an L1-cached ring buffer read
+// 2. Using a single ahead-load a[iv+n] to fill the ring buffer
+// 3. The HW prefetcher tracks the single ahead-load stream efficiently
+//
+// Generated code structure:
+//
+// Preheader:
+//   ring = alloca [n x elem_ty]   // ring buffer on stack
+//   // Initialize: load a[0..n-1] sequentially (HW prefetcher friendly)
+//   ring[0] = load &a[start]
+//   ring[1] = load &a[start+step]
+//   ...
+//   ring[n-1] = load &a[start+(n-1)*step]
+//
+// Loop header (inserted before original index load):
+//   cached_idx = ring[iv % n]        // = a[iv], L1-cached read
+//   safe_iv = clamp(iv + n*step, bound)  // boundary check
+//   future_idx = load &a[safe_iv]    // = a[iv+n], the only memory load for a[]
+//   ring[iv % n] = future_idx        // store for future use
+//   // Clone post-index instructions with future_idx → &b[future_idx]
+//   prefetch &b[future_idx]          // data prefetch
+//   // Replace original index load a[iv] with cached_idx
+bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
+    PrefetchCandidate &C, const PlacementDecision &P) {
+  Loop *L = P.TargetLoop;
+  const IndirectAccessInfo &Info = P.Indirect;
+  unsigned n = P.DataDistance;
+
+  LLVM_DEBUG({
+    dbgs() << "[UniversalPrefetch] === Step 6: Ring Buffer Code Gen ===\n";
+    dbgs() << "  Direction: B-Indirect (ring buffer)\n";
+    dbgs() << "  TargetLoop: " << L->getHeader()->getName() << "\n";
+    dbgs() << "  RingBuffer size: " << n << "\n";
+  });
+
+  BasicBlock *Preheader = L->getLoopPreheader();
+  BasicBlock *Header = L->getHeader();
+  Module *M = F.getParent();
+
+  if (!Preheader) {
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  // Get loop bounds
+  auto LoopLB = L->getBounds(*SE);
+  if (!LoopLB) {
+    ++NumSkippedSafety;
+    return false;
+  }
+  Value *StartVal = &LoopLB->getInitialIVValue();
+  Value *EndVal = &LoopLB->getFinalIVValue();
+
+  // Get index load's pointer SCEV (must be AddRec — checked in analysis)
+  Value *IndexLoadPtr = Info.IndexLoad->getPointerOperand();
+  const SCEV *IndexPtrSCEV = SE->getSCEV(IndexLoadPtr);
+  const SCEVAddRecExpr *IndexAddRec = dyn_cast<SCEVAddRecExpr>(IndexPtrSCEV);
+  if (!IndexAddRec || !IndexAddRec->isAffine()) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: index ptr not affine AddRec\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  const SCEV *StrideSCEV = IndexAddRec->getStepRecurrence(*SE);
+  const SCEV *BaseSCEV = IndexAddRec->getStart();
+
+  SCEVExpander Expander(*SE, M->getDataLayout(), "ring");
+  if (!Expander.isSafeToExpand(BaseSCEV) || !Expander.isSafeToExpand(StrideSCEV)) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: SCEV not safe to expand\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  // ========================================================================
+  // Part 0: Allocate ring buffer in function entry block
+  // ========================================================================
+  Type *ElemTy = Info.IndexLoad->getType();
+  Type *RingTy = ArrayType::get(ElemTy, n);
+
+  BasicBlock &EntryBlock = F.getEntryBlock();
+  IRBuilder<> EntryBuilder(&EntryBlock, EntryBlock.getFirstInsertionPt());
+  AllocaInst *RingBuf = EntryBuilder.CreateAlloca(
+      RingTy, nullptr, "prefetch_ring");
+  RingBuf->setAlignment(Align(M->getDataLayout().getTypeAllocSize(ElemTy)));
+
+  // ========================================================================
+  // Part 1: Initialize ring buffer in preheader
+  // Sequentially load a[start], a[start+step], ..., a[start+(n-1)*step]
+  // These are sequential loads — HW prefetcher handles them efficiently.
+  // ========================================================================
+  IRBuilder<> PreBuilder(Preheader->getTerminator());
+
+  // Expand base address: &a[StartVal]
+  Value *BasePtr = Expander.expandCodeFor(
+      BaseSCEV, PreBuilder.getPtrTy(), Preheader->getTerminator());
+
+  // Expand stride value (bytes per iteration)
+  Value *StrideVal = Expander.expandCodeFor(
+      StrideSCEV, PreBuilder.getInt64Ty(), Preheader->getTerminator());
+
+  // Initialize: for j = 0 to n-1, ring[j] = load a[StartVal + j*step]
+  Value *CurPtr = BasePtr;
+  for (unsigned j = 0; j < n; ++j) {
+    // Load from current position
+    Value *Val = PreBuilder.CreateLoad(
+        ElemTy, CurPtr, "ring_init." + Twine(j));
+
+    // Store into ring[j]
+    Value *SlotPtr = PreBuilder.CreateGEP(
+        RingTy, RingBuf,
+        {PreBuilder.getInt32(0), PreBuilder.getInt32(j)},
+        "ring_slot." + Twine(j));
+    PreBuilder.CreateStore(Val, SlotPtr);
+
+    // Advance pointer by stride (byte-level GEP)
+    if (j + 1 < n) {
+      CurPtr = PreBuilder.CreateGEP(
+          PreBuilder.getInt8Ty(), CurPtr, StrideVal,
+          "ring_ptr.next." + Twine(j));
+    }
+  }
+
+  LLVM_DEBUG(dbgs() << "  Ring buffer initialized with " << n
+                    << " elements\n");
+
+  // ========================================================================
+  // Part 2: Ring buffer read + ahead-load + data prefetch in loop header
+  // ========================================================================
+  // Insert at the first insertion point (after PHI nodes).
+  // This is before the original index load, so CachedIdx dominates all
+  // uses of the original index load.
+  Instruction *InsertPt = &*Header->getFirstInsertionPt();
+  IRBuilder<> Builder(InsertPt);
+
+  Function *PrefetchFunc = Intrinsic::getDeclaration(
+      M, Intrinsic::prefetch, Builder.getPtrTy());
+
+  PHINode *IV = Info.IV;
+  Type *IVTy = IV->getType();
+  if (!IVTy->isIntegerTy()) {
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  // Compute ring buffer index: ((iv - start) / |step|) % n
+  // The IV may have a non-unit step (e.g., unrolled loop with step=2),
+  // so we must compute the iteration number, not use IV directly.
+  Value *RingIdx;
+  {
+    // offset = (iv - start) for positive step, (start - iv) for negative
+    Value *Offset;
+    if (Info.PositiveStep)
+      Offset = Builder.CreateSub(IV, StartVal, "ring_offset");
+    else
+      Offset = Builder.CreateSub(StartVal, IV, "ring_offset");
+
+    // iter = offset / |step| (exact unsigned division)
+    Constant *AbsStepC = ConstantInt::get(IVTy, Info.Step);
+    Value *Iter = Builder.CreateUDiv(Offset, AbsStepC, "ring_iter");
+
+    // ring_idx = iter % n (or iter & (n-1) for power-of-2)
+    if (isPowerOf2_64(n)) {
+      RingIdx = Builder.CreateAnd(
+          Iter, ConstantInt::get(IVTy, n - 1), "ring_idx");
+    } else {
+      RingIdx = Builder.CreateURem(
+          Iter, ConstantInt::get(IVTy, n), "ring_idx");
+    }
+  }
+
+  // Read ring[iv % n] → cached_idx (= a[iv], loaded n iterations ago)
+  Value *ReadSlot = Builder.CreateGEP(
+      RingTy, RingBuf, {Builder.getInt32(0), RingIdx}, "ring_read");
+  LoadInst *CachedIdx = Builder.CreateLoad(
+      ElemTy, ReadSlot, "cached_idx");
+
+  LLVM_DEBUG(dbgs() << "  Ring buffer read: " << *CachedIdx << "\n");
+
+  // Compute safe_iv = clamp(iv + n*step, bound) for boundary check
+  Constant *OffsetVal = ConstantInt::getSigned(
+      IVTy, Info.PositiveStep ? (int64_t)n * Info.Step
+                               : -(int64_t)n * Info.Step);
+  Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
+
+  Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+  Value *Bound;
+  if (Info.PositiveStep) {
+    Bound = Builder.CreateSub(EndVal, StepC, "loop_bound");
+  } else {
+    Bound = Builder.CreateAdd(EndVal, StepC, "loop_bound");
+  }
+
+  Value *Cmp = Builder.CreateICmp(
+      Info.PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
+      AdvancedIV, Bound, "bound_check");
+  Value *SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+
+  LLVM_DEBUG(dbgs() << "  SafeIV: " << *SafeIV << "\n");
+
+  // Clone PreIndexInsts with SafeIV → compute &a[safe_iv]
+  DenseMap<Value *, Value *> VMap;
+  VMap[IV] = SafeIV;
+
+  for (Instruction *I : Info.PreIndexInsts) {
+    Instruction *Clone = I->clone();
+    Clone->setDebugLoc(DebugLoc());
+    Clone->setName(I->getName() + ".rb");
+    Builder.Insert(Clone);
+    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+      Value *Op = Clone->getOperand(OpIdx);
+      auto It = VMap.find(Op);
+      if (It != VMap.end())
+        Clone->setOperand(OpIdx, It->second);
+    }
+    VMap[I] = Clone;
+    LLVM_DEBUG(dbgs() << "  Cloned pre-index: " << *Clone << "\n");
+  }
+
+  // Ahead-load: load a[safe_iv] — the ONLY memory load for array a[]
+  // This is a stride-1 stream that the HW prefetcher tracks efficiently.
+  Value *OrigIndexPtr = Info.IndexLoad->getPointerOperand();
+  Value *NewIndexPtr = VMap.lookup(OrigIndexPtr);
+  if (!NewIndexPtr) {
+    Value *Stripped = OrigIndexPtr->stripPointerCasts();
+    if (auto *StrippedInst = dyn_cast<Instruction>(Stripped))
+      NewIndexPtr = VMap.lookup(StrippedInst);
+  }
+  if (!NewIndexPtr || NewIndexPtr == OrigIndexPtr) {
+    LLVM_DEBUG(dbgs() << "  Cannot find transformed index ptr\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  LoadInst *AheadLoad = cast<LoadInst>(Info.IndexLoad->clone());
+  AheadLoad->setDebugLoc(DebugLoc());
+  AheadLoad->setName(Info.IndexLoad->getName() + ".ahead");
+  AheadLoad->setOperand(0, NewIndexPtr);
+  Builder.Insert(AheadLoad);
+  VMap[Info.IndexLoad] = AheadLoad;
+
+  LLVM_DEBUG(dbgs() << "  Ahead-load: " << *AheadLoad << "\n");
+
+  // Store ahead-load into ring[iv % n] for future use (n iterations later)
+  Builder.CreateStore(AheadLoad, ReadSlot);
+
+  // Clone PostIndexInsts with AheadLoad → compute &b[ahead_load]
+  for (Instruction *I : Info.PostIndexInsts) {
+    Instruction *Clone = I->clone();
+    Clone->setDebugLoc(DebugLoc());
+    Clone->setName(I->getName() + ".rb");
+    Builder.Insert(Clone);
+    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+      Value *Op = Clone->getOperand(OpIdx);
+      auto It = VMap.find(Op);
+      if (It != VMap.end())
+        Clone->setOperand(OpIdx, It->second);
+    }
+    VMap[I] = Clone;
+    LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
+  }
+
+  // Compute data prefetch address
+  Value *DataPrefetchAddr = nullptr;
+  if (!Info.PostIndexInsts.empty())
+    DataPrefetchAddr = VMap.lookup(Info.PostIndexInsts.back());
+  if (!DataPrefetchAddr) {
+    Value *TargetPtr = C.Load->getPointerOperand()->stripPointerCasts();
+    DataPrefetchAddr = VMap.lookup(TargetPtr);
+  }
+  if (!DataPrefetchAddr) {
+    LLVM_DEBUG(dbgs() << "  Cannot determine data prefetch address\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  Value *DataPrefetchPtr = Builder.CreateBitOrPointerCast(
+      DataPrefetchAddr, Builder.getPtrTy());
+
+  // Insert data prefetch: prefetch b[a[iv+n]]
+  CallInst *DataPrefetch = Builder.CreateCall(
+      PrefetchFunc,
+      {DataPrefetchPtr, Builder.getInt32(0),  // read
+       Builder.getInt32(3),                     // high locality
+       Builder.getInt32(1)});                   // data cache
+
+  LLVM_DEBUG(dbgs() << "  Inserted data prefetch: " << *DataPrefetch << "\n");
+
+  // ========================================================================
+  // Part 3: Index prefetch (if index load is delinquent)
+  // With ring buffer, the ahead-load a[iv+n] is the only memory load for
+  // array a[]. If the index array is large (L3/DRAM), prefetch ahead for
+  // the ahead-load: prefetch &a[iv + 2n] to cover future ahead-loads.
+  // ========================================================================
+  if (P.IndexDistance > 0) {
+    // Index prefetch at distance 2n: covers the ahead-load n iterations ahead
+    unsigned k = 2 * n;
+    unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
+    if (k <= MaxAhead) {
+      const SCEV *kSCEV = SE->getConstant(APInt(64, k));
+      const SCEV *IndexOffsetSCEV = SE->getMulExpr(StrideSCEV, kSCEV);
+      const SCEV *IndexPrefetchAddrSCEV =
+          SE->getAddExpr(IndexPtrSCEV, IndexOffsetSCEV);
+
+      if (Expander.isSafeToExpand(IndexPrefetchAddrSCEV)) {
+        Value *IndexPrefetchAddr = Expander.expandCodeFor(
+            IndexPrefetchAddrSCEV, Builder.getPtrTy(), InsertPt);
+        CallInst *IndexPrefetch = Builder.CreateCall(
+            PrefetchFunc,
+            {IndexPrefetchAddr, Builder.getInt32(0),  // read
+             Builder.getInt32(3),                      // high locality
+             Builder.getInt32(1)});                    // data cache
+        LLVM_DEBUG(dbgs() << "  Inserted index prefetch: "
+                          << *IndexPrefetch << "\n");
+        --Budget;
+      }
+    }
+  }
+
+  // ========================================================================
+  // Part 4: Replace original index load with ring buffer read
+  // CachedIdx (in header) dominates all uses of Info.IndexLoad (in loop body).
+  // After replacement, the original index load becomes dead → DCE removes it.
+  // ========================================================================
+  Info.IndexLoad->replaceAllUsesWith(CachedIdx);
+  LLVM_DEBUG(dbgs() << "  Replaced index load " << *Info.IndexLoad
+                    << " with " << *CachedIdx << "\n");
+
+  // Update statistics and budget
+  Budget -= 1; // One data prefetch (index prefetch already decremented above)
+  NumPrefetchesDirBIndirect += P.IndexDistance > 0 ? 2 : 1;
+  ++NumRingBuffersUsed;
+
+  ORE->emit(OptimizationRemark(DEBUG_TYPE, "RingBufferPrefetchInserted", C.Load)
+            << "Inserted ring buffer indirect prefetch (size="
+            << ore::NV("RingSize", n)
+            << ", data distance=" << ore::NV("n", n) << ")");
+
+  return true;
+}
+
 bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     PrefetchCandidate &C, const PlacementDecision &P) {
   Loop *L = P.TargetLoop;
   const IndirectAccessInfo &Info = P.Indirect;
   unsigned k = P.IndexDistance;
   unsigned n = P.DataDistance;
+
+  // Try ring buffer approach first for two-level indirect (b[a[i]] pattern)
+  if (PrefetchUseRingBuffer && Info.IndexLoad && canUseRingBuffer(P)) {
+    if (generateIndirectPrefetchCodeWithRingBuffer(C, P))
+      return true;
+    LLVM_DEBUG(dbgs() << "  Ring buffer generation failed, falling back "
+                      << "to clone-load approach\n");
+  }
 
   LLVM_DEBUG({
     dbgs() << "[UniversalPrefetch] === Step 6: Indirect Code Generation ===\n";
