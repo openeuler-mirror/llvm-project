@@ -72,12 +72,153 @@ extern cl::opt<bool> ShowSourceLocations;
 extern cl::opt<bool> SkipSymbolization;
 
 using namespace llvm;
+// === ARM SPE raw decode support ===
+#include "PerfDataFileReader.h"
+
+static cl::opt<std::string> SPEPerfDataFilename(
+    "spe-perfdata", cl::value_desc("spe-perfdata"),
+    cl::desc("Path of raw perf.data with ARM SPE data. "
+             "Use --spe-raw-decode to decode SPE packets directly."),
+    cl::cat(ProfGenCategory));
+
+static cl::opt<bool> SPERawDecode(
+    "spe-raw-decode", cl::init(false),
+    cl::desc("Decode ARM SPE packets directly from perf.data "
+             "to generate load latency profile (SecLoadProfile)"),
+    cl::cat(ProfGenCategory));
+
+static cl::opt<unsigned> SPETopN(
+    "spe-top-n", cl::init(0),
+    cl::desc("Only keep the top N hottest load addresses (0=all)"),
+    cl::cat(ProfGenCategory));
+
+static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
+                           StringRef OutputFile) {
+  using namespace llvm;
+  using namespace sampleprof;
+
+  errs() << "[SPE] Binary: " << BinaryPath << "\n";
+  errs() << "[SPE] Perf data: " << PerfDataPath << "\n";
+
+  // 1. Parse perf.data
+  PerfDataFileReader Reader(PerfDataPath);
+  if (!Reader.parse()) {
+    errs() << "[SPE] Failed to parse perf.data\n";
+    return 1;
+  }
+
+  if (!Reader.isARMSPE()) {
+    errs() << "[SPE] perf.data does not contain ARM SPE data\n";
+    return 1;
+  }
+
+  // 2. Process SPE chunks → load samples
+  auto Samples = processSPEChunks(Reader.getSPEChunks());
+  if (Samples.empty()) {
+    errs() << "[SPE] No load samples found\n";
+    return 1;
+  }
+
+  // 3. Load binary for symbolization
+  ProfiledBinary Binary(BinaryPath.str(), "");
+
+  // 4. Aggregate samples by address
+  struct AddrStats {
+    uint64_t TotalCount = 0;
+    uint64_t TotalLatency = 0;
+    uint16_t MaxLatency = 0;
+    uint8_t DataSource = 0;
+  };
+  std::unordered_map<uint64_t, AddrStats> Stats;
+  for (const auto &S : Samples) {
+    auto &Stat = Stats[S.PC];
+    Stat.TotalCount++;
+    Stat.TotalLatency += S.Latency;
+    Stat.MaxLatency = std::max(Stat.MaxLatency, S.Latency);
+    Stat.DataSource = S.DataSource;
+  }
+
+  // 5. Sort by hotness (count * avg_latency)
+  std::vector<std::pair<uint64_t, AddrStats>> Sorted;
+  for (const auto &KV : Stats) {
+    uint64_t Hotness = KV.second.TotalCount *
+                       (KV.second.TotalLatency / KV.second.TotalCount);
+    Sorted.emplace_back(KV.first, KV.second);
+    Sorted.back().second.TotalCount = Hotness; // reuse for sorting
+  }
+  std::sort(Sorted.begin(), Sorted.end(),
+            [](const auto &A, const auto &B) {
+              return A.second.TotalCount > B.second.TotalCount;
+            });
+
+  // 6. Generate SampleProfileMap with SecLoadProfile
+  SampleProfileMap ProfileMap;
+  std::set<std::string> NameStorage;
+
+  unsigned NumToProcess = SPETopN > 0 ? std::min((size_t)SPETopN, Sorted.size())
+                                      : Sorted.size();
+
+  for (unsigned i = 0; i < NumToProcess; i++) {
+    uint64_t Addr = Sorted[i].first;
+    AddrStats &Stat = Stats[Addr];
+
+    // Get frame location from binary
+    auto FrameVec = Binary.getCachedFrameLocationStack(Addr);
+    if (FrameVec.empty())
+      continue;
+
+    // Get function name and line offset
+    FunctionId FuncId = FrameVec.back().Func;
+    NameStorage.insert(FuncId.str());
+
+    uint32_t LineOffset = FrameVec.back().Location.LineOffset;
+    uint32_t Discriminator = FrameVec.back().Location.Discriminator;
+
+    // Create or get FunctionSamples
+    SampleContext Context(FuncId);
+    FunctionSamples &FS = ProfileMap[Context];
+    FS.setContext(Context);
+    FS.addTotalSamples(Stat.TotalCount);
+    FS.addHeadSamples(Stat.TotalCount);
+    FS.addBodySamples(LineOffset, Discriminator, Stat.TotalCount);
+
+    // Add LoadProfileEntry
+    LoadProfileEntry Entry;
+    Entry.Count = Stat.TotalCount;
+    Entry.AvgLatency = Stat.TotalLatency / Stat.TotalCount;
+    Entry.MaxLatency = Stat.MaxLatency;
+    Entry.DataSource = Stat.DataSource;
+    FS.addLoadProfile(LineOffset, Discriminator, Entry);
+
+    errs() << "[SPE] " << FuncId << " off=" << LineOffset
+           << " lat=" << Entry.AvgLatency
+           << " count=" << Entry.Count
+           << " src=" << (unsigned)Entry.DataSource << "\n";
+  }
+
+  // 7. Write profile
+  auto WriterOrErr = SampleProfileWriter::create(OutputFile, SPF_Ext_Binary);
+  if (auto EC = WriterOrErr.getError()) {
+    errs() << "[SPE] Error creating writer: " << EC.message() << "\n";
+    return 1;
+  }
+  auto Writer = std::move(WriterOrErr.get());
+  if (auto EC = Writer->write(ProfileMap)) {
+    errs() << "[SPE] Error writing profile: " << EC.message() << "\n";
+    return 1;
+  }
+
+  errs() << "[SPE] Profile written to " << OutputFile << "\n";
+  errs() << "[SPE] Total functions: " << ProfileMap.size() << "\n";
+  errs() << "[SPE] Total load samples: " << Samples.size() << "\n";
+  return 0;
+}
 using namespace sampleprof;
 
 // Validate the command line input.
 static void validateCommandLine() {
   // Allow the missing perfscript if we only use to show binary disassembly.
-  if (!ShowDisassemblyOnly) {
+  if (!ShowDisassemblyOnly && !SPERawDecode) {
     // Validate input profile is provided only once
     bool HasPerfData = PerfDataFilename.getNumOccurrences() > 0;
     bool HasPerfScript = PerfScriptFilename.getNumOccurrences() > 0;
@@ -155,6 +296,13 @@ int main(int argc, const char *argv[]) {
       std::make_unique<ProfiledBinary>(BinaryPath, DebugBinPath);
   if (ShowDisassemblyOnly)
     return EXIT_SUCCESS;
+
+  // SPE raw decode mode: decode ARM SPE packets directly from perf.data
+  if (SPERawDecode) {
+    std::string Output = SampleProfFilename.getNumOccurrences()
+        ? SampleProfFilename.getValue() : "spe_profile.afdo";
+    return runSPERawDecode(BinaryPath, SPEPerfDataFilename, Output);
+  }
 
   if (SampleProfFilename.getNumOccurrences()) {
     LLVMContext Context;
