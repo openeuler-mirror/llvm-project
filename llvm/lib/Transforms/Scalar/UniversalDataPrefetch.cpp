@@ -210,6 +210,7 @@ struct PlacementDecision {
   // For DirectionBIndirect: two-level prefetch distances
   unsigned IndexDistance = 0;  // k: index prefetch distance
   unsigned DataDistance = 0;   // k+n: data prefetch distance
+  bool CanBoundCheck = true;   // Whether boundary check is possible
   IndirectAccessInfo Indirect;
 
   // For DirectionA and Layer 2 partial inlining: callee address slice info
@@ -448,7 +449,21 @@ const LoadProfileEntry *UniversalDataPrefetch::getLoadProfile(
 
   uint32_t Off = FunctionSamples::getOffset(DL);
   uint32_t Dis = DL->getBaseDiscriminator();
-  return FS->findLoadProfile(Off, Dis);
+  const LoadProfileEntry *LPE = FS->findLoadProfile(Off, Dis);
+
+  // Fallback: if the inline-tree FunctionSamples doesn't have the LoadProfile
+  // (because the writer only serializes top-level LoadProfiles), try looking
+  // up the top-level FunctionSamples for the same function name.
+  if (!LPE) {
+    FunctionId FId = FS->getFunction();
+    if (!FId.empty()) {
+      auto It = SampleReader->getProfiles().find(FId);
+      if (It != SampleReader->getProfiles().end() && &It->second != FS)
+        LPE = It->second.findLoadProfile(Off, Dis);
+    }
+  }
+
+  return LPE;
 }
 
 bool UniversalDataPrefetch::isDelinquentLoad(const Instruction *I) {
@@ -1217,10 +1232,6 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       continue;
     }
 
-    // Stop at loop-invariant values (only on first visit)
-    if (!Expanded && L->isLoopInvariant(I))
-      continue;
-
     // Stop at arguments, constants, globals
     if (isa<Argument>(I) || isa<Constant>(I) || isa<GlobalValue>(I))
       continue;
@@ -1278,10 +1289,32 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       if (LI == TargetLoad)
         continue; // Skip the target load itself
 
+      // Skip loop-invariant loads (e.g., loading a loop-invariant pointer
+      // like prob_table or hash_values.data()). These are not index loads.
+      // Check if the pointer SCEV contains an AddRec for this loop — if not,
+      // the load value doesn't change across iterations.
+      const SCEV *PtrSCEV = SE->getSCEV(LI->getPointerOperand());
+      SmallVector<const SCEV *, 8> SCEVWL;
+      SCEVWL.push_back(PtrSCEV);
+      bool HasAddRec = false;
+      while (!SCEVWL.empty()) {
+        const SCEV *S = SCEVWL.pop_back_val();
+        if (auto *AR = dyn_cast<SCEVAddRecExpr>(S)) {
+          if (AR->getLoop() == L) { HasAddRec = true; break; }
+        }
+        if (auto *NA = dyn_cast<SCEVNAryExpr>(S))
+          for (const SCEV *Op : NA->operands()) SCEVWL.push_back(Op);
+        if (auto *Cast = dyn_cast<SCEVCastExpr>(S))
+          SCEVWL.push_back(Cast->getOperand(0));
+      }
+      if (!HasAddRec)
+        continue;
+
       if (Info.IndexLoad) {
         // Already have an index load - this is 3+ level indirection
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Multiple intermediate loads, "
-                             "not supported\n");
+                             "not supported (first=" << *Info.IndexLoad
+                          << ", second=" << *LI << ")\n");
         return false;
       }
 
@@ -1323,7 +1356,11 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   }
 
   if (!FoundIV) {
-    LLVM_DEBUG(dbgs() << "  [IndirectAccess] No IV found\n");
+    LLVM_DEBUG({
+      dbgs() << "  [IndirectAccess] No IV found. PostOrder (" << PostOrder.size() << "):\n";
+      for (Instruction *I : PostOrder)
+        dbgs() << "    " << *I << "\n";
+    });
     return false;
   }
 
@@ -1539,10 +1576,31 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
           return P;
         }
 
+        // Check that loop bounds values dominate the preheader.
+        // After unrolling/optimization, EndVal might be computed inside
+        // the loop body. Try to hoist it to the preheader.
+        // If hoisting fails, we skip the boundary check — llvm.prefetch
+        // is non-faulting, so out-of-bounds prefetches are harmless.
+        auto LoopLB = C.L->getBounds(*SE);
+        if (!LoopLB) {
+          ++NumSkippedSafety;
+          return P;
+        }
+        Value *EndVal = &LoopLB->getFinalIVValue();
+        bool CanBoundCheck = true;
+        if (auto *EndInst = dyn_cast<Instruction>(EndVal)) {
+          if (!DT->dominates(EndInst, Preheader->getTerminator())) {
+            bool Changed = false;
+            if (!C.L->makeLoopInvariant(EndInst, Changed))
+              CanBoundCheck = false;
+          }
+        }
+
         P.Dir = PrefetchDirection::DirectionBIndirect;
         P.TargetLoop = C.L;
         P.IndexDistance = k;
         P.DataDistance = n;
+        P.CanBoundCheck = CanBoundCheck;
 
         LLVM_DEBUG({
           dbgs() << "  [DirectionBIndirect] k=" << k << " n=" << n
@@ -2365,30 +2423,34 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
 
   // Boundary check: clamp to bound
   // bound = EndVal - Step (for positive step) or EndVal + Step (for negative)
-  // Actually, the last valid index is EndVal - Step (exclusive upper bound)
-  // So we clamp: select(AdvancedIV < bound, AdvancedIV, bound)
-  Value *Bound = nullptr;
-  if (Info.PositiveStep) {
-    // bound = EndVal - Step
-    Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
-    Bound = Builder.CreateSub(EndVal, StepC, "loop_bound");
+  // If CanBoundCheck is false (EndVal not available), skip clamping —
+  // llvm.prefetch is non-faulting, so out-of-bounds prefetches are harmless.
+  Value *SafeIV = AdvancedIV;
+  if (P.CanBoundCheck) {
+    Value *Bound = nullptr;
+    {
+      IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
+      if (Info.PositiveStep) {
+        Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+        Bound = PreBuilder.CreateSub(EndVal, StepC, "loop_bound");
+      } else {
+        Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+        Bound = PreBuilder.CreateAdd(EndVal, StepC, "loop_bound");
+      }
+    }
+
+    Value *Cmp = Builder.CreateICmp(
+        Info.PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
+        AdvancedIV, Bound, "bound_check");
+    SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+
+    LLVM_DEBUG(dbgs() << "  AdvancedIV: " << *AdvancedIV << "\n"
+                      << "  Bound: " << *Bound << "\n"
+                      << "  SafeIV: " << *SafeIV << "\n");
   } else {
-    // For negative step: bound = EndVal + Step (which is StartVal for simple loops)
-    Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
-    Bound = Builder.CreateAdd(EndVal, StepC, "loop_bound");
+    LLVM_DEBUG(dbgs() << "  Skipping boundary check (EndVal not available)\n"
+                      << "  SafeIV (no clamp): " << *SafeIV << "\n");
   }
-
-  // Clamp: select(AdvancedIV cmp Bound, AdvancedIV, Bound)
-  // For positive step: icmp slt (AdvancedIV < Bound)
-  // For negative step: icmp sgt (AdvancedIV > Bound)
-  Value *Cmp = Builder.CreateICmp(
-      Info.PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
-      AdvancedIV, Bound, "bound_check");
-  Value *SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
-
-  LLVM_DEBUG(dbgs() << "  AdvancedIV: " << *AdvancedIV << "\n"
-                    << "  Bound: " << *Bound << "\n"
-                    << "  SafeIV: " << *SafeIV << "\n");
 
   // Clone PreIndexInsts: replace IV with SafeIV
   DenseMap<Value *, Value *> VMap;
