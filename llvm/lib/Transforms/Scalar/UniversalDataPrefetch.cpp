@@ -125,6 +125,12 @@ static cl::opt<unsigned> PrefetchRingBufferMinLatency(
              "Below this, clone load is cheap (L1/L2) and ring buffer "
              "overhead is not worth it. Default 30 (L3 boundary)."));
 
+static cl::opt<unsigned> PrefetchMaxIterationsAhead(
+    "prefetch-max-iterations-ahead", cl::init(0), cl::Hidden,
+    cl::desc("Maximum prefetch iterations ahead (0 = use TTI default). "
+             "When > 0, overrides the target's MaxPrefetchIterationsAhead "
+             "to allow larger prefetch distances for high-latency loads."));
+
 // ============================================================================
 // Statistics
 // ============================================================================
@@ -244,6 +250,9 @@ public:
 
   bool run();
 
+  // Module-level profile reader cache (loaded once per compilation)
+  static SampleProfileReader *getOrCreateProfileReader(LLVMContext &Ctx);
+
 private:
   Function &F;
   AliasAnalysis *AA;
@@ -257,6 +266,8 @@ private:
 
   // Module-level cached info
   static DelinquentInfo CachedInfo;
+  static std::unique_ptr<SampleProfileReader> CachedProfileReader;
+  static std::string CachedProfileFileName;
 
   // Budget tracking
   unsigned Budget = 0;
@@ -309,6 +320,40 @@ private:
 };
 
 DelinquentInfo UniversalDataPrefetch::CachedInfo;
+std::unique_ptr<SampleProfileReader> UniversalDataPrefetch::CachedProfileReader;
+std::string UniversalDataPrefetch::CachedProfileFileName;
+
+SampleProfileReader *
+UniversalDataPrefetch::getOrCreateProfileReader(LLVMContext &Ctx) {
+  if (PrefetchProfileFile.empty())
+    return nullptr;
+
+  // Return cached reader if the same file was already loaded
+  if (CachedProfileReader && CachedProfileFileName == PrefetchProfileFile)
+    return CachedProfileReader.get();
+
+  // Load the profile file
+  auto FS = vfs::getRealFileSystem();
+  auto ReaderOrErr =
+      SampleProfileReader::create(PrefetchProfileFile, Ctx, *FS);
+  if (std::error_code EC = ReaderOrErr.getError()) {
+    LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to load profile: "
+                      << EC.message() << "\n");
+    return nullptr;
+  }
+  CachedProfileReader = std::move(ReaderOrErr.get());
+  CachedProfileFileName = PrefetchProfileFile;
+  if (std::error_code EC = CachedProfileReader->read()) {
+    LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to read profile: "
+                      << EC.message() << "\n");
+    CachedProfileReader.reset();
+    CachedProfileFileName.clear();
+    return nullptr;
+  }
+  LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Loaded profile from "
+                    << PrefetchProfileFile << "\n");
+  return CachedProfileReader.get();
+}
 
 // ============================================================================
 // Phase 0: Precompute module-level delinquent load info
@@ -1469,7 +1514,9 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
           if (n < 1) n = 1;
         }
 
-        unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
+        unsigned MaxAhead = PrefetchMaxIterationsAhead > 0
+                                ? PrefetchMaxIterationsAhead
+                                : TTI->getMaxPrefetchIterationsAhead();
         if (n > MaxAhead) {
           LLVM_DEBUG(dbgs() << "  Data distance " << n << " > max "
                             << MaxAhead << ", skipping\n");
@@ -1558,7 +1605,9 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       return P;
     }
 
-    unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
+    unsigned MaxAhead = PrefetchMaxIterationsAhead > 0
+                            ? PrefetchMaxIterationsAhead
+                            : TTI->getMaxPrefetchIterationsAhead();
     LLVM_DEBUG(dbgs() << "  [findPlacement] MaxAhead=" << MaxAhead << "\n");
     if (Distance > MaxAhead) {
       LLVM_DEBUG(dbgs() << "    Distance " << Distance << " > max "
@@ -1694,6 +1743,34 @@ unsigned UniversalDataPrefetch::computeSliceCostTTI(
 bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
                                           unsigned SliceSize,
                                           const PlacementDecision &P) {
+  // Coverage check: if the prefetch distance cannot cover the load latency,
+  // the prefetch will arrive too late to be useful. This adds overhead
+  // without benefit, so skip it.
+  // coverage = distance_iterations * iteration_time (cycles)
+  // The PrefetchDistanceFactor already scales the distance, so we compare
+  // coverage against latency * factor (not raw latency) to avoid being
+  // too aggressive — the factor includes a safety margin by design.
+  if (P.TargetLoop && C.Profile.AvgLatency > 0) {
+    unsigned IterTime = estimateIterationTime(P.TargetLoop);
+    if (IterTime > 0) {
+      unsigned Dist = P.Distance;
+      if (P.Dir == PrefetchDirection::DirectionBIndirect)
+        Dist = P.DataDistance;
+      unsigned Coverage = Dist * IterTime;
+      // Allow coverage >= 50% of latency (prefetch still partially useful
+      // even if it doesn't fully cover the latency — it reduces miss penalty)
+      unsigned NeededLatency = (unsigned)(C.Profile.AvgLatency * 0.5f);
+      if (Coverage < NeededLatency) {
+        LLVM_DEBUG(dbgs() << "  [Profitability] Coverage " << Coverage
+                          << " < 50% latency " << NeededLatency
+                          << " (dist=" << Dist << " iterTime=" << IterTime
+                          << "), skipping\n");
+        ++NumSkippedDistance;
+        return false;
+      }
+    }
+  }
+
   // Benefit: latency saved per occurrence * execution count
   float Benefit = (float)C.Profile.AvgLatency * C.Profile.Count;
 
@@ -2139,7 +2216,9 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   if (P.IndexDistance > 0) {
     // Index prefetch at distance 2n: covers the ahead-load n iterations ahead
     unsigned k = 2 * n;
-    unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
+    unsigned MaxAhead = PrefetchMaxIterationsAhead > 0
+                            ? PrefetchMaxIterationsAhead
+                            : TTI->getMaxPrefetchIterationsAhead();
     if (k <= MaxAhead) {
       const SCEV *kSCEV = SE->getConstant(APInt(64, k));
       const SCEV *IndexOffsetSCEV = SE->getMulExpr(StrideSCEV, kSCEV);
@@ -2579,7 +2658,9 @@ bool UniversalDataPrefetch::run() {
         ++NumSkippedDistance;
         continue;
       }
-      unsigned MaxAhead = TTI->getMaxPrefetchIterationsAhead();
+      unsigned MaxAhead = PrefetchMaxIterationsAhead > 0
+                              ? PrefetchMaxIterationsAhead
+                              : TTI->getMaxPrefetchIterationsAhead();
       if (Distance > MaxAhead) {
         LLVM_DEBUG(dbgs() << "  Layer 2: distance " << Distance << " > max "
                           << MaxAhead << ", skipping\n");
@@ -2661,7 +2742,10 @@ bool UniversalDataPrefetch::run() {
 class UniversalDataPrefetchLegacyPass : public FunctionPass {
 public:
   static char ID;
-  UniversalDataPrefetchLegacyPass() : FunctionPass(ID) {
+  std::string ProfileFileFromTM;
+
+  UniversalDataPrefetchLegacyPass(StringRef ProfileFile = "")
+      : FunctionPass(ID), ProfileFileFromTM(ProfileFile) {
     initializeUniversalDataPrefetchLegacyPassPass(
         *PassRegistry::getPassRegistry());
   }
@@ -2689,33 +2773,16 @@ public:
     auto *TTI = &getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
     auto *ORE = &getAnalysis<OptimizationRemarkEmitterWrapperPass>().getORE();
 
-    // Load the sample profile reader if a profile file is specified.
-    // The profile should contain SecLoadProfile entries with load latency
-    // information collected by ARM SPE.
-    std::unique_ptr<SampleProfileReader> ProfileReader;
-    if (!PrefetchProfileFile.empty()) {
-      LLVMContext &Ctx = F.getContext();
-      auto FS = vfs::getRealFileSystem();
-      auto ReaderOrErr =
-          SampleProfileReader::create(PrefetchProfileFile, Ctx, *FS);
-      if (std::error_code EC = ReaderOrErr.getError()) {
-        LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to load profile: "
-                          << EC.message() << "\n");
-      } else {
-        ProfileReader = std::move(ReaderOrErr.get());
-        if (std::error_code EC = ProfileReader->read()) {
-          LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to read profile: "
-                            << EC.message() << "\n");
-          ProfileReader.reset();
-        } else {
-          LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Loaded profile from "
-                            << PrefetchProfileFile << "\n");
-        }
-      }
-    }
+    // If --prefetch-profile-file is not set but the TM provided a profile
+    // file (from -fprofile-sample-use), use that as fallback.
+    if (PrefetchProfileFile.empty() && !ProfileFileFromTM.empty())
+      PrefetchProfileFile = ProfileFileFromTM;
 
-    UniversalDataPrefetch Impl(F, AA, AC, DT, LI, SE, TTI, ORE,
-                               ProfileReader.get());
+    // Use module-level cached profile reader (loaded once per compilation)
+    SampleProfileReader *Reader =
+        UniversalDataPrefetch::getOrCreateProfileReader(F.getContext());
+
+    UniversalDataPrefetch Impl(F, AA, AC, DT, LI, SE, TTI, ORE, Reader);
     return Impl.run();
   }
 };
@@ -2738,8 +2805,8 @@ INITIALIZE_PASS_END(UniversalDataPrefetchLegacyPass,
                     "universal-data-prefetch",
                     "Universal Data Prefetch", false, false)
 
-FunctionPass *llvm::createUniversalDataPrefetchPass() {
-  return new UniversalDataPrefetchLegacyPass();
+FunctionPass *llvm::createUniversalDataPrefetchPass(StringRef ProfileFile) {
+  return new UniversalDataPrefetchLegacyPass(ProfileFile);
 }
 
 // ============================================================================
@@ -2756,21 +2823,11 @@ UniversalDataPrefetchPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto &TTI = AM.getResult<TargetIRAnalysis>(F);
   auto &ORE = AM.getResult<OptimizationRemarkEmitterAnalysis>(F);
 
-  std::unique_ptr<SampleProfileReader> ProfileReader;
-  if (!PrefetchProfileFile.empty()) {
-    LLVMContext &Ctx = F.getContext();
-    auto FS = vfs::getRealFileSystem();
-    auto ReaderOrErr =
-        SampleProfileReader::create(PrefetchProfileFile, Ctx, *FS);
-    if (!ReaderOrErr.getError()) {
-      ProfileReader = std::move(ReaderOrErr.get());
-      if (ProfileReader->read())
-        ProfileReader.reset();
-    }
-  }
+  // Use module-level cached profile reader (loaded once per compilation)
+  SampleProfileReader *Reader =
+      UniversalDataPrefetch::getOrCreateProfileReader(F.getContext());
 
-  UniversalDataPrefetch Impl(F, &AA, &AC, &DT, &LI, &SE, &TTI, &ORE,
-                             ProfileReader.get());
+  UniversalDataPrefetch Impl(F, &AA, &AC, &DT, &LI, &SE, &TTI, &ORE, Reader);
   bool Changed = Impl.run();
 
   if (!Changed)

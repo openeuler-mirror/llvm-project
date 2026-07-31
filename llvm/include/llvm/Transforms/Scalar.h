@@ -194,7 +194,7 @@ FunctionPass *createNaryReassociatePass();
 //
 FunctionPass *createLoopDataPrefetchPass();
 
-FunctionPass *createUniversalDataPrefetchPass();
+FunctionPass *createUniversalDataPrefetchPass(StringRef ProfileFile = "");
 
 //===----------------------------------------------------------------------===//
 //

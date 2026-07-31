@@ -622,9 +622,16 @@ void AArch64PassConfig::addIRPasses() {
   // Run this before LSR to remove the multiplies involved in computing the
   // pointer values N iterations ahead.
   if (TM->getOptLevel() != CodeGenOptLevel::None) {
-    if (EnableUniversalPrefetcher)
-      addPass(createUniversalDataPrefetchPass());
-    else if (EnableLoopDataPrefetch)
+    if (EnableUniversalPrefetcher) {
+      // Pass the sample profile file from -fprofile-sample-use to the
+      // universal prefetcher if --prefetch-profile-file is not explicitly set.
+      StringRef ProfileFile = "";
+      const auto &PGOOpt = TM->getPGOOption();
+      if (PGOOpt && PGOOpt->Action == PGOOptions::SampleUse &&
+          !PGOOpt->ProfileFile.empty())
+        ProfileFile = PGOOpt->ProfileFile;
+      addPass(createUniversalDataPrefetchPass(ProfileFile));
+    } else if (EnableLoopDataPrefetch)
       addPass(createLoopDataPrefetchPass());
     if (EnableFalkorHWPFFix)
       addPass(createFalkorMarkStridedAccessesPass());
