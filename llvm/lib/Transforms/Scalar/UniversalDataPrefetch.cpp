@@ -171,6 +171,16 @@ static cl::opt<unsigned> PrefetchMaxIterationsAhead(
              "being evicted before use, so it is also the best distance still "
              "available."));
 
+static cl::opt<unsigned> PrefetchPreLoopCount(
+    "prefetch-preloop-count", cl::init(8), cl::Hidden,
+    cl::desc("How many prefetches the preheader may issue to cover the "
+             "iterations the in-loop prefetch starts too late for. They are "
+             "issued back to back and so are outstanding together, which is "
+             "where the gain is; past the number of misses the machine can "
+             "keep in flight there is no more overlap to be had. A gap wider "
+             "than this many prefetches is left uncovered rather than "
+             "partly covered."));
+
 static cl::opt<unsigned> PrefetchMinShortLoopDistance(
     "prefetch-min-short-loop-distance", cl::init(2), cl::Hidden,
     cl::desc("When a loop's trip count is too small for the computed prefetch "
@@ -197,6 +207,7 @@ STATISTIC(NumSkippedSafety, "Candidates skipped by safety check");
 STATISTIC(NumSkippedDistance, "Candidates skipped by distance check");
 STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
 STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
+STATISTIC(NumPreLoopPrefetches, "Prefetches inserted in a loop preheader");
 STATISTIC(NumSkippedSameCacheLine, "Candidates already covered by another's line");
 
 // ============================================================================
@@ -413,6 +424,8 @@ private:
   unsigned estimateIterationTime(Loop *L);
   unsigned estimateTripCount(Loop *L);
   bool fitDistanceToTripCount(Loop *L, unsigned &Distance);
+  unsigned emitPreLoopPrefetches(Loop *L, const SCEVAddRecExpr *AddRec,
+                                 unsigned Distance);
   unsigned countInsnsBefore(Instruction *I);
   std::vector<LoadInst *> getDelinquentLoadsIn(Function *Callee);
 };
@@ -943,6 +956,86 @@ bool UniversalDataPrefetch::fitDistanceToTripCount(Loop *L,
                     << "\n");
   Distance = Reduced;
   return true;
+}
+
+/// Cover the head of the loop, which the in-loop prefetch starts too late for.
+///
+/// A prefetch issued from the body D iterations ahead first covers iteration D.
+/// Iterations 0 through D-1 are left to the hardware, which on a first pass
+/// over an array has nothing to go on until its stride predictor has locked on,
+/// so they miss one after another, each waiting out the full latency before the
+/// next one starts. Issuing them from the preheader instead puts all of them in
+/// flight at once and the loop waits out one latency rather than D of them.
+///
+/// That gain is in the overlap, so it is there only if the whole head is
+/// covered: half the head prefetched still leaves the other half to be missed
+/// one at a time, and the prefetches spent on the first half have bought
+/// nothing. Either the head fits in the number of misses the machine can hold
+/// open, in which case it is worth issuing, or it does not and nothing is
+/// issued.
+///
+/// \returns the number of prefetches emitted.
+unsigned UniversalDataPrefetch::emitPreLoopPrefetches(
+    Loop *L, const SCEVAddRecExpr *AddRec, unsigned Distance) {
+  if (!PrefetchPreLoopCount || Distance < 2)
+    return 0;
+
+  BasicBlock *Preheader = L->getLoopPreheader();
+  if (!Preheader)
+    return 0;
+
+  // A non-constant step gives no way to tell which iterations land on the same
+  // line, and hence no way to tell how many prefetches the head needs.
+  const auto *Step = dyn_cast<SCEVConstant>(AddRec->getStepRecurrence(*SE));
+  if (!Step)
+    return 0;
+  int64_t StepBytes = Step->getAPInt().getSExtValue();
+  if (!StepBytes)
+    return 0;
+
+  // Iterations landing on one line need one prefetch between them.
+  unsigned LineSize = TTI->getCacheLineSize();
+  uint64_t ItersPerLine =
+      LineSize ? std::max<uint64_t>(1, LineSize / (uint64_t)std::abs(StepBytes))
+               : 1;
+  uint64_t Needed = ((uint64_t)Distance + ItersPerLine - 1) / ItersPerLine;
+  if (Needed > PrefetchPreLoopCount) {
+    LLVM_DEBUG(dbgs() << "  [PreLoop] head of " << Distance
+                      << " iterations needs " << Needed
+                      << " prefetches, over the " << PrefetchPreLoopCount
+                      << " that stay outstanding together; leaving it\n");
+    return 0;
+  }
+
+  Instruction *InsertPt = Preheader->getTerminator();
+  IRBuilder<> Builder(InsertPt);
+  SCEVExpander Expander(*SE, F.getDataLayout(), "preloop_addr");
+  Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
+      F.getParent(), Intrinsic::prefetch, Builder.getPtrTy());
+
+  const SCEV *Start = AddRec->getStart();
+  unsigned Emitted = 0;
+  for (uint64_t Iter = 0; Iter < Distance; Iter += ItersPerLine) {
+    const SCEV *Addr = SE->getAddExpr(
+        Start, SE->getMulExpr(Step, SE->getConstant(Step->getType(), Iter)));
+    // The last iterations of the head run off the end of the array when the
+    // loop turns out shorter than the distance. A prefetch of an address it
+    // has no business reading is dropped by the hardware rather than faulting,
+    // which is why the head needs no bound check where the ring buffer's
+    // spin-up, which loads for real, does.
+    Value *AddrVal =
+        Expander.expandCodeFor(Addr, Builder.getPtrTy(), InsertPt);
+    Builder.CreateCall(PrefetchFunc,
+                       {AddrVal, Builder.getInt32(0), Builder.getInt32(3),
+                        Builder.getInt32(1)});
+    ++Emitted;
+  }
+
+  LLVM_DEBUG(dbgs() << "  [PreLoop] " << Emitted
+                    << " prefetches in " << Preheader->getName()
+                    << " covering iterations 0.." << (Distance - 1) << "\n");
+  NumPreLoopPrefetches += Emitted;
+  return Emitted;
 }
 
 std::vector<LoadInst *>
@@ -3610,6 +3703,8 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 
     --Budget;
     ++NumPrefetchesDirB;
+
+    emitPreLoopPrefetches(L, AddRec, Distance);
 
     LLVM_DEBUG(dbgs() << "  Inserted prefetch: " << *PrefetchCI << "\n"
                       << "  Prefetch addr: " << *PrefetchAddr << "\n");
