@@ -103,6 +103,11 @@ static cl::opt<std::string> PrefetchProfileFile(
     cl::desc("Path to sample profile file with SecLoadProfile for "
              "universal prefetcher"));
 
+static cl::opt<bool> PrefetchMatchDriftedProfiles(
+    "prefetch-match-drifted-profiles", cl::init(true), cl::Hidden,
+    cl::desc("Attribute a load profile whose source location matches no load "
+             "to the only loop-varying load of the loop it names"));
+
 static cl::opt<unsigned> PrefetchTopN(
     "prefetch-top-n", cl::init(0), cl::Hidden,
     cl::desc("Only prefetch the top N hottest cache miss loads (0=all)"));
@@ -350,6 +355,9 @@ private:
   bool canUseRingBuffer(const PlacementDecision &P);
 
   // --- Helper functions ---
+  void matchDriftedProfiles();
+  void reportUnmatchedProfile();
+  DenseMap<const Instruction *, const LoadProfileEntry *> DriftedProfiles;
   bool canUseLoopEndValue(Loop *L, Value *EndVal);
   Value *cloneCallerChain(PHINode *IV, Value *SafeIV, Value *V,
                           IRBuilder<> &Builder);
@@ -462,6 +470,9 @@ const LoadProfileEntry *UniversalDataPrefetch::getLoadProfile(
   if (!SampleReader)
     return nullptr;
 
+  if (const LoadProfileEntry *Drifted = DriftedProfiles.lookup(I))
+    return Drifted;
+
   const DebugLoc &DL = I->getDebugLoc();
   if (!DL)
     return nullptr;
@@ -495,6 +506,116 @@ const LoadProfileEntry *UniversalDataPrefetch::getLoadProfile(
   }
 
   return LPE;
+}
+
+// A load profile is keyed on the source location of the load, but what the
+// profiler saw was a program counter, and the line the binary's line table
+// gives for that program counter need not be the line the IR load carries.
+// Address arithmetic and the load itself are separate machine instructions and
+// are routinely attributed to different lines -- a load spelled in the body of
+// a loop commonly comes out on the `for` line -- and the vectorizer and
+// unroller move locations around further. When that happens every key lookup
+// in the function misses and the pass silently does nothing, on a profile that
+// is describing a real and hot miss.
+//
+// The drift stays inside the loop, though, because that is as far as the
+// instructions it came from move. So an entry landing on any line of a loop
+// names a miss in that loop, and if the loop reads exactly one address that
+// changes from iteration to iteration there is no question which load it
+// means. Two such loads and there is a question, so leave the loop alone
+// rather than move a hot profile onto an arbitrary one of them.
+void UniversalDataPrefetch::matchDriftedProfiles() {
+  if (!SampleReader || !PrefetchMatchDriftedProfiles)
+    return;
+  const FunctionSamples *Samples = SampleReader->getSamplesFor(F);
+  if (!Samples || Samples->getLoadProfiles().empty())
+    return;
+
+  // An entry a load in this function already answers for did not drift.
+  DenseSet<uint64_t> Claimed;
+  for (BasicBlock &BB : F)
+    for (Instruction &I : BB)
+      if (isa<LoadInst>(&I))
+        if (const DebugLoc &DL = I.getDebugLoc())
+          Claimed.insert(LineLocation(FunctionSamples::getOffset(DL),
+                                      DL->getBaseDiscriminator())
+                             .getHashCode());
+
+  for (Loop *TopLoop : LI->getTopLevelLoops()) {
+    for (Loop *L : depth_first(TopLoop)) {
+      LoadInst *Only = nullptr;
+      bool Ambiguous = false;
+      DenseSet<uint32_t> Offsets;
+      for (BasicBlock *BB : L->blocks()) {
+        if (LI->getLoopFor(BB) != L)
+          continue;
+        for (Instruction &I : *BB) {
+          if (const DebugLoc &DL = I.getDebugLoc())
+            Offsets.insert(FunctionSamples::getOffset(DL));
+          auto *Load = dyn_cast<LoadInst>(&I);
+          if (!Load || L->isLoopInvariant(Load->getPointerOperand()))
+            continue;
+          Ambiguous |= Only != nullptr;
+          Only = Load;
+        }
+      }
+      if (!Only || Ambiguous || getLoadProfile(Only))
+        continue;
+
+      const LineLocation *BestLoc = nullptr;
+      const LoadProfileEntry *Best = nullptr;
+      for (const auto &KV : Samples->getLoadProfiles()) {
+        if (!Offsets.count(KV.first.LineOffset) ||
+            Claimed.count(KV.first.getHashCode()))
+          continue;
+        if (!Best || KV.second.Count > Best->Count) {
+          BestLoc = &KV.first;
+          Best = &KV.second;
+        }
+      }
+      if (!Best)
+        continue;
+
+      LLVM_DEBUG(dbgs() << "  [Drift] Profile at " << *BestLoc
+                        << " matches no load; attributing to the only "
+                           "loop-varying load in "
+                        << L->getHeader()->getName() << ": " << *Only << "\n");
+      DriftedProfiles[Only] = Best;
+    }
+  }
+}
+
+// Producing nothing is the normal outcome for a function the profile has
+// nothing to say about, so the pass cannot be loud about it. A function the
+// profile does have entries for, none of which reached a load, is a different
+// thing: the profile and the IR disagree about where the code is, and no
+// amount of tuning the heuristics will help until that is fixed. Say so, under
+// -Rpass-analysis=universal-prefetch, so the disagreement is visible rather
+// than looking like an unprofitable loop.
+void UniversalDataPrefetch::reportUnmatchedProfile() {
+  if (!SampleReader)
+    return;
+  const FunctionSamples *Samples = SampleReader->getSamplesFor(F);
+  if (!Samples || Samples->getLoadProfiles().empty())
+    return;
+
+  for (BasicBlock &BB : F)
+    for (Instruction &I : BB)
+      if (isa<LoadInst>(&I) && getLoadProfile(&I))
+        return;
+
+  ORE->emit([&]() {
+    OptimizationRemarkAnalysis R(DEBUG_TYPE, "UnmatchedLoadProfile", &F);
+    R << "load profile has " << ore::NV("Entries",
+                                        Samples->getLoadProfiles().size())
+      << " entries for this function but none of them names a load in it; "
+         "the profile's source locations and the IR's debug locations "
+         "disagree";
+    return R;
+  });
+  LLVM_DEBUG(dbgs() << "  [Drift] " << Samples->getLoadProfiles().size()
+                    << " profile entries, none matched a load in "
+                    << F.getName() << "\n");
 }
 
 // Every clamped-IV computation reads the loop's final IV value from a point
@@ -3152,10 +3273,13 @@ bool UniversalDataPrefetch::run() {
   // Phase 0: Precompute module-level info
   precomputeDelinquentInfo();
 
+  matchDriftedProfiles();
+
   // Step 1: Identify candidates
   std::vector<PrefetchCandidate> Candidates = identifyCandidates();
   if (Candidates.empty()) {
     LLVM_DEBUG(dbgs() << "  No candidates found.\n");
+    reportUnmatchedProfile();
     return false;
   }
 
