@@ -125,17 +125,20 @@ static cl::opt<float> PrefetchIpcMultiplier(
 
 static cl::opt<bool> PrefetchUseRingBuffer(
     "prefetch-use-ring-buffer", cl::init(true), cl::Hidden,
-    cl::desc("Use ring buffer to eliminate clone load overhead for "
-             "two-level indirect prefetch (b[a[i]] pattern). "
-             "Replaces the original index load a[i] with an L1-cached "
-             "ring buffer read, using a single ahead-load a[i+n] "
-             "that the HW prefetcher can track as one stream."));
+    cl::desc("Whether the ring buffer is available as a way of getting a[i+n] "
+             "in hand for b[a[i]]. It is picked over cloning the index read "
+             "when reading a[] costs more than the ring's own accesses; this "
+             "switch takes it off the table entirely."));
 
-static cl::opt<unsigned> PrefetchRingBufferMinLatency(
-    "prefetch-ring-buffer-min-latency", cl::init(30), cl::Hidden,
-    cl::desc("Minimum index load latency (cycles) to use ring buffer. "
-             "Below this, clone load is cheap (L1/L2) and ring buffer "
-             "overhead is not worth it. Default 30 (L3 boundary)."));
+/// What a load costs when it hits in the first-level cache. It is the floor for
+/// an index load the profile says nothing about, and it is what an access to a
+/// ring slot costs, the ring being a handful of stack words.
+static constexpr float L1LatencyCycles = 4.0f;
+
+/// What the ring charges besides the slot read that stands in for the demand
+/// load: writing the next value into the slot, and the mask that wraps the
+/// index.
+static constexpr float RingAccessCycles = 3.0f;
 
 static cl::opt<float> PrefetchMinPathFrequency(
     "prefetch-min-path-frequency", cl::init(0.1f), cl::Hidden,
@@ -303,6 +306,11 @@ struct PlacementDecision {
   bool CanBoundCheck = true;   // Whether boundary check is possible
   IndirectAccessInfo Indirect;
 
+  // Whether a[i+n] is to be carried to the demand load in a ring buffer rather
+  // than read a second time. Decided once, where the distance is picked, since
+  // the ring's size and the distance are the same number.
+  bool UseRingBuffer = false;
+
   unsigned numIndexPrefetches() const {
     return count_if(IndexDistances, [](unsigned D) { return D > 0; });
   }
@@ -418,6 +426,8 @@ private:
   bool generateIndirectPrefetchCodeWithRingBuffer(
       PrefetchCandidate &C, const PlacementDecision &P);
   bool canUseRingBuffer(const PlacementDecision &P);
+  float indexReadCost(const IndirectAccessInfo &Info, ArrayRef<unsigned> Covered);
+  bool shouldUseRingBuffer(const PlacementDecision &P);
 
   // --- Helper functions ---
   void matchDriftedProfiles();
@@ -2579,11 +2589,12 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
         // then rewritten in the same iteration, so the value it yields was
         // stored exactly n iterations earlier. Rounding the ring means rounding
         // the distance.
-        if (PrefetchUseRingBuffer) {
+        {
           PlacementDecision RingProbe = P;
           RingProbe.TargetLoop = C.L;
           RingProbe.DataDistance = n;
-          if (canUseRingBuffer(RingProbe)) {
+          P.UseRingBuffer = shouldUseRingBuffer(RingProbe);
+          if (P.UseRingBuffer) {
             unsigned Up = (unsigned)PowerOf2Ceil(n);
             // Growing must not push the candidate past the distance limit, nor
             // past what the trip count leaves covered. Shrinking instead only
@@ -2882,33 +2893,18 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
 
   if (P.Dir == PrefetchDirection::DirectionBIndirect &&
       !P.Indirect.IndexLoads.empty()) {
-    // Two-level indirect: clone loads access the index arrays (e.g. a[iv+n]).
-    // Their cost depends on those arrays' cache behavior. Use each load's
-    // profile latency if available (even if not "delinquent" — L2 latency is
-    // still significant overhead), defaulting to L1 latency (4 cycles).
-    // Sibling index loads are independent of each other and issue together, so
-    // what they cost the loop is the longest of them rather than their sum.
-    float CloneLoadCost = 4.0f; // default L1 latency
-    for (auto [Idx, IndexLoad] : enumerate(P.Indirect.IndexLoads)) {
-      // An index load scheduled a prefetch of its own is read ahead exactly as
-      // far ahead of that prefetch as its latency, which is how the distance
-      // was picked. Charging the clone its profiled miss latency here would
-      // count a miss the schedule has already covered.
-      if (Idx < P.IndexDistances.size() && P.IndexDistances[Idx] > 0)
-        continue;
-      const LoadProfileEntry *IndexProfile = getLoadProfile(IndexLoad);
-      if (IndexProfile)
-        CloneLoadCost = std::max(CloneLoadCost, (float)IndexProfile->AvgLatency);
-    }
+    // Two-level indirect: either mechanism adds an ahead read of the index
+    // array, a[iv+n], and what that costs depends on the array's cache
+    // behaviour -- unless it was scheduled a prefetch of its own, which is the
+    // read that prefetch was placed to cover.
+    float CloneLoadCost = indexReadCost(P.Indirect, P.IndexDistances);
 
-    // With ring buffer, the ahead-load is a single stride-1 stream that
-    // the HW prefetcher tracks efficiently. Clone load cost drops to L1
-    // latency. Ring buffer read + write add ~2 cycles (L1 cached).
-    bool UseRingBuf = PrefetchUseRingBuffer && canUseRingBuffer(P);
-    if (UseRingBuf) {
-      CloneLoadCost = 4.0f; // L1 latency (HW prefetcher handles single stream)
-      CloneLoadCost += 2.0f; // ring buffer read + write (L1 cached)
-    }
+    // What the ring adds on top of that read is the slot it reads, the slot it
+    // writes and the wrap. What it takes away -- the demand read of a[] -- is
+    // not credited back here, since this is an accounting of what the transform
+    // adds to a loop that already had that read in it.
+    if (P.UseRingBuffer)
+      CloneLoadCost += L1LatencyCycles + RingAccessCycles;
 
     // Use TTI cost for the computation instructions
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
@@ -3066,23 +3062,53 @@ bool UniversalDataPrefetch::canUseRingBuffer(const PlacementDecision &P) {
   if (!LoopLB)
     return false;
 
-  // Only use ring buffer when the index load has high latency (L3/DRAM).
-  // For L1/L2 index loads, the clone load is cheap and the ring buffer
-  // overhead (read + write + ALU) makes it slower.
-  const LoadProfileEntry *IndexProfile = getLoadProfile(IndexLoad);
-  if (!IndexProfile || IndexProfile->AvgLatency < PrefetchRingBufferMinLatency) {
-    LLVM_DEBUG({
-      dbgs() << "  [RingBuffer] Rejecting: index latency too low (";
-      if (IndexProfile)
-        dbgs() << IndexProfile->AvgLatency;
-      else
-        dbgs() << "no profile";
-      dbgs() << " < " << PrefetchRingBufferMinLatency << ")\n";
-    });
-    return false;
-  }
-
   return true;
+}
+
+/// What a read of the index array costs the loop, per iteration.
+///
+/// \p Covered says which of the index loads have a prefetch of their own, one
+/// entry per index load and zero where none was scheduled. A read that a
+/// prefetch covers is charged nothing beyond the floor, since the line is on
+/// its way by the time it runs; an uncovered one is charged what the profile
+/// measured. Sibling index loads issue together, so what the loop waits for is
+/// the slowest of them rather than their sum.
+float UniversalDataPrefetch::indexReadCost(const IndirectAccessInfo &Info,
+                                           ArrayRef<unsigned> Covered) {
+  float Cost = L1LatencyCycles;
+  for (auto [Idx, IndexLoad] : enumerate(Info.IndexLoads)) {
+    if (Idx < Covered.size() && Covered[Idx] > 0)
+      continue;
+    if (const LoadProfileEntry *IndexProfile = getLoadProfile(IndexLoad))
+      Cost = std::max(Cost, (float)IndexProfile->AvgLatency);
+  }
+  return Cost;
+}
+
+/// Whether to carry a[i+n] to the demand load in a ring buffer rather than read
+/// a[] a second time.
+///
+/// Both mechanisms add the same ahead read of a[]. What separates them is the
+/// demand read: cloning leaves it in the loop body, while the ring replaces it
+/// with a read of a stack slot, a write of the next value into that slot, and
+/// the mask that wraps the index.
+///
+/// So what the ring costs is those three accesses, and what it saves is the
+/// demand read. That read is the furthest consumer of its line -- the ahead
+/// read touched it n iterations earlier and any prefetch for it earlier still
+/// -- so whether it finds the line still there is exactly the question the
+/// profiled latency answers: a load the profile puts at DRAM is one whose lines
+/// do not survive that long, which is why it misses at all. It is therefore
+/// charged what the profile says regardless of what was scheduled for it.
+bool UniversalDataPrefetch::shouldUseRingBuffer(const PlacementDecision &P) {
+  if (!PrefetchUseRingBuffer || !canUseRingBuffer(P))
+    return false;
+
+  float DemandCost = indexReadCost(P.Indirect, {});
+  float RingCost = L1LatencyCycles + RingAccessCycles;
+  LLVM_DEBUG(dbgs() << "  [RingBuffer] demand read of the index array costs "
+                    << DemandCost << " cycles, the ring " << RingCost << "\n");
+  return DemandCost > RingCost;
 }
 
 // Generate prefetch code using a ring buffer for two-level indirect (b[a[i]]).
@@ -3447,8 +3473,10 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   const IndirectAccessInfo &Info = P.Indirect;
   unsigned n = P.DataDistance;
 
-  // Try ring buffer approach first for two-level indirect (b[a[i]] pattern)
-  if (PrefetchUseRingBuffer && canUseRingBuffer(P)) {
+  // The ring buffer, where the distance was picked on the understanding that it
+  // would be used. Its generation can still fail on something codegen finds,
+  // and cloning is then the fallback.
+  if (P.UseRingBuffer) {
     if (generateIndirectPrefetchCodeWithRingBuffer(C, P))
       return true;
     LLVM_DEBUG(dbgs() << "  Ring buffer generation failed, falling back "
