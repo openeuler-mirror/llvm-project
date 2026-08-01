@@ -333,6 +333,8 @@ private:
 
   // --- Helper functions ---
   bool canUseLoopEndValue(Loop *L, Value *EndVal);
+  Value *cloneCallerChain(PHINode *IV, Value *SafeIV, Value *V,
+                          IRBuilder<> &Builder);
   bool isMissThroughputSaturated(Loop *L);
   const LoadProfileEntry *getLoadProfile(const Instruction *I);
   unsigned estimateIterationTime(Loop *L);
@@ -1225,6 +1227,87 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
 // Generate partial inline prefetch: clone callee slice into caller
 // ============================================================================
 
+// Rebuild, at the loop header, the caller's computation of \p V from the
+// induction variable, with \p SafeIV standing in for the IV. Returns the
+// rebuilt value, \p V itself when it is already available at the header, or
+// null when the computation cannot be reproduced there.
+//
+// Instructions already dominating the insertion point are reused rather than
+// cloned. Anything else is cloned, which means it runs on an IV that is ahead
+// of the current iteration, so the clone must not be able to change the
+// program's state or fault: calls, stores, non-simple loads and PHIs (which
+// would need their predecessors rewritten) are all refused. A load in the chain
+// is fine because SafeIV is clamped to the loop bound, but a load whose address
+// came out of another cloned load is not -- that address is a speculatively
+// read value with no bound on it at all.
+Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
+                                               Value *V,
+                                               IRBuilder<> &Builder) {
+  Instruction *InsertPt = &*Builder.GetInsertPoint();
+  DenseMap<Value *, Value *> Cloned;
+  SmallPtrSet<Value *, 16> DerivedFromClonedLoad;
+  SmallVector<Instruction *, 8> Inserted;
+  Cloned[IV] = SafeIV;
+  bool Failed = false;
+
+  std::function<Value *(Value *)> Rebuild = [&](Value *Cur) -> Value * {
+    if (Failed)
+      return nullptr;
+    if (Value *Known = Cloned.lookup(Cur))
+      return Known;
+    auto *I = dyn_cast<Instruction>(Cur);
+    if (!I || DT->dominates(I, InsertPt))
+      return Cur;
+    auto *LI = dyn_cast<LoadInst>(I);
+    if (isa<PHINode>(I) || isa<CallBase>(I) || I->mayHaveSideEffects() ||
+        I->mayWriteToMemory() || (LI && !LI->isSimple()) ||
+        Inserted.size() >= PrefetchPartialInlineThreshold) {
+      LLVM_DEBUG(dbgs() << "  [PartialInline] Cannot rebuild caller chain at: "
+                        << *I << "\n");
+      Failed = true;
+      return nullptr;
+    }
+
+    Instruction *Clone = I->clone();
+    bool Tainted = false;
+    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+      Value *Op = I->getOperand(OpIdx);
+      Value *New = Rebuild(Op);
+      if (Failed) {
+        Clone->deleteValue();
+        return nullptr;
+      }
+      Tainted |= DerivedFromClonedLoad.contains(Op);
+      Clone->setOperand(OpIdx, New);
+    }
+    if (LI && Tainted) {
+      LLVM_DEBUG(dbgs() << "  [PartialInline] Second-level load in caller "
+                           "chain: " << *I << "\n");
+      Failed = true;
+      Clone->deleteValue();
+      return nullptr;
+    }
+    if (LI || Tainted)
+      DerivedFromClonedLoad.insert(I);
+
+    Clone->setDebugLoc(DebugLoc());
+    Clone->setName(I->getName() + ".pref");
+    Builder.Insert(Clone);
+    Inserted.push_back(Clone);
+    Cloned[I] = Clone;
+    LLVM_DEBUG(dbgs() << "  Cloned caller chain: " << *Clone << "\n");
+    return Clone;
+  };
+
+  Value *Result = Rebuild(V);
+  if (Failed) {
+    for (Instruction *Clone : reverse(Inserted))
+      Clone->eraseFromParent();
+    return nullptr;
+  }
+  return Result;
+}
+
 bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     PrefetchCandidate &C,
     const PlacementDecision::CalleeSliceData &Info,
@@ -1306,11 +1389,17 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     Value *ActualArg = C.CallSite->getArgOperand(ArgNo);
 
     if (Info.IVArg && Arg == Info.IVArg && L && Distance > 0) {
-      // Layer 2: offset the IV argument by Distance iterations.
-      // Every bail-out below has to abandon the candidate rather than fall back
-      // to passing the unmodified argument: the clone would then compute the
-      // exact address the demand load is about to use, i.e. a zero-distance
-      // prefetch that costs instructions and hides nothing.
+      // Layer 2: the callee reads an address derived from the caller's
+      // induction variable, either because the argument is the IV itself or
+      // because the caller computes it from the IV (pos = a[iv] & mask). The
+      // clone has to be driven from an IV advanced by the prefetch distance,
+      // and whatever the caller does to turn the IV into the argument has to be
+      // redone on top of the advanced value.
+      //
+      // Every bail-out below abandons the candidate rather than falling back to
+      // passing the unmodified argument: the clone would then compute the exact
+      // address the demand load is about to use, i.e. a zero-distance prefetch
+      // that costs instructions and hides nothing.
       PHINode *IV = L->getInductionVariable(*SE);
       if (!IV)
         return false;
@@ -1322,7 +1411,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       Value *EndVal = &LoopLB->getFinalIVValue();
       Value *StepVal = LoopLB->getStepValue();
 
-      // The cloned slice may contain loads, so the clamp is mandatory and the
+      // The cloned code may contain loads, so the clamp is mandatory and the
       // end value must be usable from the preheader.
       if (!canUseLoopEndValue(L, EndVal))
         return false;
@@ -1346,142 +1435,37 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
                               : -(int64_t)Distance * Step);
       Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
 
-      // Boundary check: clamp to bound (skip if EndVal doesn't dominate)
-      Value *SafeIV = AdvancedIV;
       Instruction *HeaderPt = &*Builder.GetInsertPoint();
-      if (DT->dominates(EndVal, HeaderPt)) {
-        Constant *StepC = ConstantInt::getSigned(IVTy, Step);
-        Value *Bound = PositiveStep
-            ? Builder.CreateSub(EndVal, StepC, "loop_bound")
-            : Builder.CreateAdd(EndVal, StepC, "loop_bound");
-        Value *Cmp = Builder.CreateICmp(
-            PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
-            AdvancedIV, Bound, "bound_check");
-        SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
-      }
+      if (!DT->dominates(EndVal, HeaderPt))
+        return false;
+      Constant *StepC = ConstantInt::getSigned(IVTy, Step);
+      Value *Bound = PositiveStep
+          ? Builder.CreateSub(EndVal, StepC, "loop_bound")
+          : Builder.CreateAdd(EndVal, StepC, "loop_bound");
+      Value *Cmp = Builder.CreateICmp(
+          PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
+          AdvancedIV, Bound, "bound_check");
+      Value *SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+
+      Value *MappedVal = cloneCallerChain(IV, SafeIV, ActualArg, Builder);
+      if (!MappedVal || MappedVal == ActualArg)
+        return false;
 
       // If the original call argument was a truncation of the IV,
       // apply the same truncation to the offset IV
-      Value *MappedVal = SafeIV;
       Type *ArgTy = Arg->getType();
-      if (ArgTy != IVTy) {
-        if (ArgTy->isIntegerTy() && IVTy->isIntegerTy()) {
-          unsigned ArgBits = ArgTy->getIntegerBitWidth();
-          unsigned IVBits = IVTy->getIntegerBitWidth();
-          if (ArgBits < IVBits)
-            MappedVal = Builder.CreateTrunc(SafeIV, ArgTy, "iv_trunc");
-          else if (ArgBits > IVBits)
-            MappedVal = Builder.CreateZExt(SafeIV, ArgTy, "iv_zext");
-        }
+      if (ArgTy != MappedVal->getType() && ArgTy->isIntegerTy() &&
+          MappedVal->getType()->isIntegerTy()) {
+        unsigned ArgBits = ArgTy->getIntegerBitWidth();
+        unsigned ValBits = MappedVal->getType()->getIntegerBitWidth();
+        if (ArgBits < ValBits)
+          MappedVal = Builder.CreateTrunc(MappedVal, ArgTy, "iv_trunc");
+        else if (ArgBits > ValBits)
+          MappedVal = Builder.CreateZExt(MappedVal, ArgTy, "iv_zext");
       }
 
       VMap[Arg] = MappedVal;
       LLVM_DEBUG(dbgs() << "  IV offset: " << *MappedVal << "\n");
-    } else if (Info.IVArg && Arg == Info.IVArg && L && Distance > 0) {
-      // IV-dependent arg: the argument depends on IV through a computation
-      // chain in the caller (e.g., pbpos = hash_values[iv] & mask).
-      // Clone the caller's computation chain with offset IV.
-      PHINode *IV = L->getInductionVariable(*SE);
-      if (!IV) {
-        VMap[Arg] = ActualArg;
-        continue;
-      }
-      Type *IVTy = IV->getType();
-      if (!IVTy->isIntegerTy()) {
-        VMap[Arg] = ActualArg;
-        continue;
-      }
-      // Compute advanced IV: iv + Distance * step
-      auto LoopLB = L->getBounds(*SE);
-      if (!LoopLB) {
-        VMap[Arg] = ActualArg;
-        continue;
-      }
-      Value *StepVal = LoopLB->getStepValue();
-      const SCEV *StepSCEV = SE->getSCEV(StepVal);
-      const auto *ConstStep = dyn_cast<SCEVConstant>(StepSCEV);
-      if (!ConstStep) {
-        VMap[Arg] = ActualArg;
-        continue;
-      }
-      int64_t Step = ConstStep->getAPInt().getSExtValue();
-      bool PositiveStep = Step > 0;
-      if (!PositiveStep) Step = -Step;
-      Constant *OffsetVal = ConstantInt::getSigned(
-          IVTy, PositiveStep ? (int64_t)Distance * Step
-                              : -(int64_t)Distance * Step);
-      Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
-
-      // Skip boundary check if EndVal doesn't dominate (prefetch is non-faulting)
-      Value *SafeIV = AdvancedIV;
-      Value *EndVal = &LoopLB->getFinalIVValue();
-      Instruction *HeaderInsertPt = &*Builder.GetInsertPoint();
-      if (DT->dominates(EndVal, HeaderInsertPt)) {
-        Constant *StepC = ConstantInt::getSigned(IVTy, Step);
-        Value *Bound = PositiveStep
-            ? Builder.CreateSub(EndVal, StepC, "loop_bound")
-            : Builder.CreateAdd(EndVal, StepC, "loop_bound");
-        Value *Cmp = Builder.CreateICmp(
-            PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
-            AdvancedIV, Bound, "bound_check");
-        SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
-      }
-
-      // Clone the caller's computation chain from IV to ActualArg,
-      // replacing IV with SafeIV
-      DenseMap<Value *, Value *> CallerVMap;
-      CallerVMap[IV] = SafeIV;
-      // Trace dependencies from IV to ActualArg
-      SmallVector<Instruction *, 8> CallerChain;
-      SmallPtrSet<Instruction *, 16> CallerVisited;
-      SmallVector<Instruction *, 16> CallerWorklist;
-      if (auto *ArgInst = dyn_cast<Instruction>(ActualArg))
-        CallerWorklist.push_back(ArgInst);
-      // Get the insertion point for domination checking
-      Instruction *InsertPt = &*Builder.GetInsertPoint();
-      while (!CallerWorklist.empty()) {
-        Instruction *CI = CallerWorklist.pop_back_val();
-        if (CallerVisited.count(CI))
-          continue;
-        CallerVisited.insert(CI);
-        if (CI == IV)
-          continue;
-        // Stop at loop-invariant instructions
-        if (L->isLoopInvariant(CI))
-          continue;
-        // Skip instructions that don't dominate the insertion point
-        // (e.g., instructions in if-then blocks). These can't be safely
-        // cloned into the loop header.
-        if (!DT->dominates(CI, InsertPt))
-          continue;
-        CallerChain.push_back(CI);
-        for (Use &U : CI->operands()) {
-          if (auto *OpInst = dyn_cast<Instruction>(U.get()))
-            if (!CallerVisited.count(OpInst) && !L->isLoopInvariant(OpInst))
-              CallerWorklist.push_back(OpInst);
-        }
-      }
-      // Reverse to get topological order (defs before uses)
-      std::reverse(CallerChain.begin(), CallerChain.end());
-      for (Instruction *CI : CallerChain) {
-        Instruction *Clone = CI->clone();
-        Clone->setDebugLoc(DebugLoc());
-        Clone->setName(CI->getName() + ".pref");
-        for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-          Value *Op = Clone->getOperand(OpIdx);
-          auto It = CallerVMap.find(Op);
-          if (It != CallerVMap.end())
-            Clone->setOperand(OpIdx, It->second);
-        }
-        Builder.Insert(Clone);
-        CallerVMap[CI] = Clone;
-        LLVM_DEBUG(dbgs() << "  Cloned caller chain: " << *Clone << "\n");
-      }
-      Value *MappedVal = CallerVMap.lookup(ActualArg);
-      if (!MappedVal)
-        MappedVal = ActualArg;
-      VMap[Arg] = MappedVal;
-      LLVM_DEBUG(dbgs() << "  IV-dependent arg offset: " << *MappedVal << "\n");
     } else {
       VMap[Arg] = ActualArg;
     }
