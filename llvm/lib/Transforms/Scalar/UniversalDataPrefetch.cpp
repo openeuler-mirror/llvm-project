@@ -2316,6 +2316,17 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
         bool CanBoundCheck =
             canUseLoopEndValue(C.L, &LoopLB->getFinalIVValue());
 
+        // Running the slice unclamped is harmless for the prefetch itself,
+        // which does not fault, but not for a cloned index load: that is a
+        // real dereference, at an address built from an induction variable
+        // the loop may never reach.
+        if (!CanBoundCheck && !P.Indirect.IndexLoads.empty()) {
+          LLVM_DEBUG(dbgs() << "  No loop bound to clamp the index load's "
+                               "address to, skipping\n");
+          ++NumSkippedSafety;
+          return P;
+        }
+
         P.Dir = PrefetchDirection::DirectionBIndirect;
         P.TargetLoop = C.L;
         P.DataDistance = n;
@@ -3150,10 +3161,19 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
 
   // Boundary check: clamp to bound
   // bound = EndVal - Step (for positive step) or EndVal + Step (for negative)
-  // If CanBoundCheck is false (EndVal not available), skip clamping —
-  // llvm.prefetch is non-faulting, so out-of-bounds prefetches are harmless.
+  // Without a bound there is no clamp, which the prefetch itself survives --
+  // it does not fault -- but a cloned index load does not, being a real
+  // dereference of an address the loop may never reach. findPlacement rejects
+  // that combination; this is the second line of defence.
+  bool HasBound = P.CanBoundCheck && canUseLoopEndValue(L, EndVal);
+  if (!HasBound && !Info.IndexLoads.empty()) {
+    LLVM_DEBUG(dbgs() << "  No bound to clamp the index load's address to\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
   Value *SafeIV = AdvancedIV;
-  if (P.CanBoundCheck && canUseLoopEndValue(L, EndVal)) {
+  if (HasBound) {
     Value *Bound = nullptr;
     {
       IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
