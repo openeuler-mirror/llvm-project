@@ -40,6 +40,7 @@
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -234,6 +235,15 @@ struct IndirectAccessInfo {
   /// E.g. [mul idx 16, gep b, ...]
   SmallVector<Instruction *, 8> PostIndexInsts;
 
+  /// A PHI in the address slice that merges the two arms of a diamond, and the
+  /// select that reproduces it in the single block the slice is cloned into.
+  struct SelectRecipe {
+    Value *Cond;
+    Value *TrueVal;
+    Value *FalseVal;
+  };
+  DenseMap<const PHINode *, SelectRecipe> PhiSelects;
+
   /// Whether the analysis succeeded.
   bool Valid = false;
 };
@@ -341,6 +351,11 @@ private:
   // --- Step 4: Placement decision ---
   PlacementDecision findPlacement(PrefetchCandidate &C);
   bool analyzeIndirectAccess(PrefetchCandidate &C, IndirectAccessInfo &Info);
+  bool buildPhiSelectRecipe(PHINode *PN, Loop *L,
+                            IndirectAccessInfo::SelectRecipe &R);
+  Value *cloneSliceInst(Instruction *I, const IndirectAccessInfo &Info,
+                        DenseMap<Value *, Value *> &VMap, IRBuilder<> &Builder,
+                        StringRef Suffix);
 
   // --- Step 5: Profitability ---
   bool isProfitable(const PrefetchCandidate &C, const PlacementDecision &P);
@@ -1696,6 +1711,88 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
 // Indirect access analysis: analyze use-def chain for b[a[i]] patterns
 // ============================================================================
 
+// The address slice is cloned into a single block, so a PHI in it has nowhere
+// to put its incoming edges. That is not a reason to give up on the load: a PHI
+// merging the two arms of a diamond is a value the arms' condition selects
+// between, and a select computes the same value in one block. SimplifyCFG
+// leaves these behind whenever an arm costs more than an instruction or two, so
+// an index computed under an `if` reaches this pass as a PHI rather than as the
+// select it is equivalent to.
+//
+// The rewrite is only sound for a genuine diamond, where the branch that
+// decides which arm ran is the one immediately dominating the join. Anything
+// else -- a merge of two paths from different branches, a loop-carried PHI --
+// would need the paths' conditions reconstructed, which is a different problem.
+bool UniversalDataPrefetch::buildPhiSelectRecipe(
+    PHINode *PN, Loop *L, IndirectAccessInfo::SelectRecipe &R) {
+  if (PN->getNumIncomingValues() != 2)
+    return false;
+  if (L->getHeader() == PN->getParent())
+    return false;
+
+  DomTreeNode *Node = DT->getNode(PN->getParent());
+  if (!Node || !Node->getIDom())
+    return false;
+  BasicBlock *IDom = Node->getIDom()->getBlock();
+  auto *BI = dyn_cast<BranchInst>(IDom->getTerminator());
+  if (!BI || !BI->isConditional() || !L->contains(IDom))
+    return false;
+
+  BasicBlockEdge TrueEdge(IDom, BI->getSuccessor(0));
+  BasicBlockEdge FalseEdge(IDom, BI->getSuccessor(1));
+  Value *TrueVal = nullptr, *FalseVal = nullptr;
+  for (unsigned I = 0; I != 2; ++I) {
+    BasicBlock *Pred = PN->getIncomingBlock(I);
+    Value *Val = PN->getIncomingValue(I);
+    if (DT->dominates(TrueEdge, Pred) && !TrueVal)
+      TrueVal = Val;
+    else if (DT->dominates(FalseEdge, Pred) && !FalseVal)
+      FalseVal = Val;
+    else
+      return false;
+  }
+  if (!TrueVal || !FalseVal)
+    return false;
+
+  R = {BI->getCondition(), TrueVal, FalseVal};
+  return true;
+}
+
+// Clone one instruction of the address slice into the block the prefetch is
+// being built in, substituting the values already rebuilt there. A PHI becomes
+// the select its diamond is equivalent to.
+Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
+                                             const IndirectAccessInfo &Info,
+                                             DenseMap<Value *, Value *> &VMap,
+                                             IRBuilder<> &Builder,
+                                             StringRef Suffix) {
+  auto Remap = [&](Value *V) {
+    auto It = VMap.find(V);
+    return It == VMap.end() ? V : It->second;
+  };
+
+  if (auto *PN = dyn_cast<PHINode>(I)) {
+    auto It = Info.PhiSelects.find(PN);
+    if (It == Info.PhiSelects.end())
+      return nullptr;
+    const auto &R = It->second;
+    Value *Sel = Builder.CreateSelect(Remap(R.Cond), Remap(R.TrueVal),
+                                      Remap(R.FalseVal), PN->getName() + Suffix);
+    VMap[I] = Sel;
+    LLVM_DEBUG(dbgs() << "  Flattened slice PHI to: " << *Sel << "\n");
+    return Sel;
+  }
+
+  Instruction *Clone = I->clone();
+  Clone->setDebugLoc(DebugLoc());
+  Clone->setName(I->getName() + Suffix);
+  Builder.Insert(Clone);
+  for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx)
+    Clone->setOperand(OpIdx, Remap(Clone->getOperand(OpIdx)));
+  VMap[I] = Clone;
+  return Clone;
+}
+
 bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
                                                    IndirectAccessInfo &Info) {
   // DFS post-order traversal from the target load's pointer operand
@@ -1732,6 +1829,14 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     for (Instruction &I : *BB)
       if (auto *SI = dyn_cast<StoreInst>(&I))
         LoopStores.push_back(SI);
+
+  auto isLoopIV = [&](PHINode *PN) {
+    if (!SE->isSCEVable(PN->getType()))
+      return false;
+    const auto *AddRec = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(PN));
+    return AddRec && AddRec->getLoop() == L &&
+           isa<SCEVConstant>(AddRec->getStepRecurrence(*SE));
+  };
 
   // DFS post-order worklist: (instruction, expanded)
   SmallVector<std::pair<Instruction *, bool>, 32> Worklist;
@@ -1776,6 +1881,27 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       // First visit: push back with Expanded=true, then push operands
       Worklist.push_back({I, true});
 
+      if (auto *PN = dyn_cast<PHINode>(I)) {
+        // The induction variable is substituted wholesale, so its incoming
+        // values -- the increment, and through it the IV again -- are no part
+        // of the address computation and would only be cloned dead.
+        if (isLoopIV(PN))
+          continue;
+        // Any other PHI merges the two arms of a diamond. The condition
+        // deciding between them is not one of its operands but is needed to
+        // rebuild it as a select, so pull it into the slice too.
+        IndirectAccessInfo::SelectRecipe R;
+        if (!buildPhiSelectRecipe(PN, L, R)) {
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] PHI is not a diamond join: "
+                            << *PN << "\n");
+          return false;
+        }
+        Info.PhiSelects[PN] = R;
+        if (auto *CondInst = dyn_cast<Instruction>(R.Cond))
+          if (!Visited.count(CondInst))
+            Worklist.push_back({CondInst, false});
+      }
+
       for (Use &U : I->operands()) {
         Value *Op = U.get();
         if (auto *OpInst = dyn_cast<Instruction>(Op)) {
@@ -1812,7 +1938,10 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
           continue;
         }
       }
-      // Non-induction PHI or non-constant step
+      // Not an induction variable. It stays in the slice only if the DFS
+      // recognised it as a diamond join and recorded how to rebuild it.
+      if (Info.PhiSelects.count(PN))
+        continue;
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I
                         << " SCEV: " << *PHISCEV << "\n");
       return false;
@@ -1893,6 +2022,26 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       }
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Pure call allowed: " << *I
                         << "\n");
+    }
+  }
+
+  // Flattening a diamond runs both arms. The slice is speculative to begin
+  // with, but its safety rests on every address in it being an affine function
+  // of the clamped induction variable -- an address the loop itself visits. An
+  // arm's instructions carry no such guarantee: the branch is there precisely
+  // because one side is not always valid, so a load or a division under it may
+  // fault when the other side was taken. Only arms that cannot fault may be
+  // flattened. Everything on the path to the load dominates its block; the arms
+  // are exactly what does not.
+  if (!Info.PhiSelects.empty()) {
+    for (Instruction *I : PostOrder) {
+      if (DT->dominates(I->getParent(), TargetLoad->getParent()))
+        continue;
+      if (isSafeToSpeculativelyExecute(I))
+        continue;
+      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Diamond arm may fault: " << *I
+                        << "\n");
+      return false;
     }
   }
 
@@ -2769,17 +2918,11 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   VMap[IV] = SafeIV;
 
   for (Instruction *I : Info.PreIndexInsts) {
-    Instruction *Clone = I->clone();
-    Clone->setDebugLoc(DebugLoc());
-    Clone->setName(I->getName() + ".rb");
-    Builder.Insert(Clone);
-    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-      Value *Op = Clone->getOperand(OpIdx);
-      auto It = VMap.find(Op);
-      if (It != VMap.end())
-        Clone->setOperand(OpIdx, It->second);
+    Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".rb");
+    if (!Clone) {
+      ++NumSkippedSafety;
+      return false;
     }
-    VMap[I] = Clone;
     LLVM_DEBUG(dbgs() << "  Cloned pre-index: " << *Clone << "\n");
   }
 
@@ -2812,17 +2955,11 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   // Clone PostIndexInsts with AheadLoad → compute &b[ahead_load]
   for (Instruction *I : Info.PostIndexInsts) {
-    Instruction *Clone = I->clone();
-    Clone->setDebugLoc(DebugLoc());
-    Clone->setName(I->getName() + ".rb");
-    Builder.Insert(Clone);
-    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-      Value *Op = Clone->getOperand(OpIdx);
-      auto It = VMap.find(Op);
-      if (It != VMap.end())
-        Clone->setOperand(OpIdx, It->second);
+    Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".rb");
+    if (!Clone) {
+      ++NumSkippedSafety;
+      return false;
     }
-    VMap[I] = Clone;
     LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
   }
 
@@ -3051,19 +3188,11 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   VMap[IV] = SafeIV;
 
   for (Instruction *I : Info.PreIndexInsts) {
-    Instruction *Clone = I->clone();
-    Clone->setDebugLoc(DebugLoc());
-    Clone->setName(I->getName() + ".pref");
-    Builder.Insert(Clone);
-
-    // Remap operands
-    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-      Value *Op = Clone->getOperand(OpIdx);
-      auto It = VMap.find(Op);
-      if (It != VMap.end())
-        Clone->setOperand(OpIdx, It->second);
+    Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".pref");
+    if (!Clone) {
+      ++NumSkippedSafety;
+      return false;
     }
-    VMap[I] = Clone;
     LLVM_DEBUG(dbgs() << "  Cloned pre-index: " << *Clone << "\n");
   }
 
@@ -3094,17 +3223,11 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
 
     // Clone PostIndexInsts: replace IndexLoad with ClonedIndexLoad
     for (Instruction *I : Info.PostIndexInsts) {
-      Instruction *Clone = I->clone();
-      Clone->setDebugLoc(DebugLoc());
-      Clone->setName(I->getName() + ".pref");
-      Builder.Insert(Clone);
-      for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-        Value *Op = Clone->getOperand(OpIdx);
-        auto It = VMap.find(Op);
-        if (It != VMap.end())
-          Clone->setOperand(OpIdx, It->second);
+      Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".pref");
+      if (!Clone) {
+        ++NumSkippedSafety;
+        return false;
       }
-      VMap[I] = Clone;
       LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
     }
   }
