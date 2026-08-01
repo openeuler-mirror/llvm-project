@@ -245,6 +245,10 @@ struct IndirectAccessInfo {
   };
   DenseMap<const PHINode *, SelectRecipe> PhiSelects;
 
+  /// Slice divisions whose divisor the clone has to force off the values that
+  /// trap before running them.
+  SmallPtrSet<const Instruction *, 2> SanitizeDivisor;
+
   /// Whether the analysis succeeded.
   bool Valid = false;
 };
@@ -1784,6 +1788,40 @@ bool UniversalDataPrefetch::buildPhiSelectRecipe(
   return true;
 }
 
+/// Whether \p I is a division the clone can be made to run without trapping by
+/// substituting its divisor. Integer division traps on a zero divisor, and
+/// signed division traps a second time on the most negative dividend over -1;
+/// both are ruled out by one select. A division already known not to trap --
+/// one whose divisor is a safe constant -- is left as it is.
+static bool isSanitizableDivision(const Instruction *I) {
+  switch (I->getOpcode()) {
+  case Instruction::SDiv:
+  case Instruction::UDiv:
+  case Instruction::SRem:
+  case Instruction::URem:
+    return !isSafeToSpeculativelyExecute(I);
+  default:
+    return false;
+  }
+}
+
+/// Build a divisor that cannot trap: 1 where \p D is one of the values that
+/// would, \p D everywhere else.
+static Value *sanitizeDivisor(Value *D, unsigned Opcode, IRBuilder<> &Builder) {
+  Type *Ty = D->getType();
+  Value *One = ConstantInt::get(Ty, 1);
+  Value *Traps;
+  if (Opcode == Instruction::SDiv || Opcode == Instruction::SRem) {
+    // Signed division traps on 0 and, for the most negative dividend, on -1.
+    // Adding one maps that pair onto 0 and 1, which one unsigned compare covers.
+    Traps = Builder.CreateICmpULT(Builder.CreateAdd(D, One),
+                                  ConstantInt::get(Ty, 2), "div.trap");
+  } else {
+    Traps = Builder.CreateICmpEQ(D, Constant::getNullValue(Ty), "div.trap");
+  }
+  return Builder.CreateSelect(Traps, One, D, "div.safe");
+}
+
 // Clone one instruction of the address slice into the block the prefetch is
 // being built in, substituting the values already rebuilt there. A PHI becomes
 // the select its diamond is equivalent to.
@@ -1811,9 +1849,16 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
 
   Instruction *Clone = I->clone();
   Clone->setDebugLoc(DebugLoc());
-  Builder.Insert(Clone, I->getName() + Suffix);
   for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx)
     Clone->setOperand(OpIdx, Remap(Clone->getOperand(OpIdx)));
+
+  // The guard has to be built before the clone is inserted, so that it lands
+  // ahead of the division that reads it.
+  if (Info.SanitizeDivisor.count(I))
+    Clone->setOperand(1, sanitizeDivisor(Clone->getOperand(1),
+                                         Clone->getOpcode(), Builder));
+
+  Builder.Insert(Clone, I->getName() + Suffix);
   VMap[I] = Clone;
   return Clone;
 }
@@ -2036,19 +2081,33 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     }
   }
 
+  // A division in the slice runs on values from an iteration the loop has not
+  // reached, and on the near side of any store the loop would have made before
+  // getting there, so a divisor the original only ever saw as nonzero can
+  // arrive here as zero. Forcing it off the values that trap costs one compare
+  // and one select and no branch; on the iterations where the original would
+  // have faulted the clone computes a wrong address, which is a wasted prefetch
+  // and nothing more.
+  for (Instruction *I : PostOrder)
+    if (isSanitizableDivision(I)) {
+      Info.SanitizeDivisor.insert(I);
+      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will sanitize divisor of: " << *I
+                        << "\n");
+    }
+
   // Flattening a diamond runs both arms. The slice is speculative to begin
   // with, but its safety rests on every address in it being an affine function
   // of the clamped induction variable -- an address the loop itself visits. An
   // arm's instructions carry no such guarantee: the branch is there precisely
-  // because one side is not always valid, so a load or a division under it may
-  // fault when the other side was taken. Only arms that cannot fault may be
-  // flattened. Everything on the path to the load dominates its block; the arms
-  // are exactly what does not.
+  // because one side is not always valid, so a load under it may fault when the
+  // other side was taken, and no clamp here can bound where it reads. Only arms
+  // that cannot fault may be flattened. Everything on the path to the load
+  // dominates its block; the arms are exactly what does not.
   if (!Info.PhiSelects.empty()) {
     for (Instruction *I : PostOrder) {
       if (DT->dominates(I->getParent(), TargetLoad->getParent()))
         continue;
-      if (isSafeToSpeculativelyExecute(I))
+      if (isSafeToSpeculativelyExecute(I) || Info.SanitizeDivisor.count(I))
         continue;
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Diamond arm may fault: " << *I
                         << "\n");
@@ -2449,6 +2508,18 @@ unsigned UniversalDataPrefetch::computeSliceCostTTI(
   return TotalCost;
 }
 
+/// What the divisor guards add to the slice: a compare and a select each, plus
+/// the add that folds signed division's second trapping value onto the first.
+static unsigned sanitizeDivisorCost(const IndirectAccessInfo &Info) {
+  unsigned Cost = 0;
+  for (const Instruction *I : Info.SanitizeDivisor)
+    Cost += (I->getOpcode() == Instruction::SDiv ||
+             I->getOpcode() == Instruction::SRem)
+                ? 3
+                : 2;
+  return Cost;
+}
+
 bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
                                          const PlacementDecision &P) {
   // Coverage check: if the prefetch distance cannot cover the load latency,
@@ -2518,6 +2589,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // Use TTI cost for the computation instructions
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
     ComputeCost += computeSliceCostTTI(P.Indirect.PostIndexInsts);
+    ComputeCost += sanitizeDivisorCost(P.Indirect);
     // Clone load doesn't cause IPC degradation (it's a memory op, not ALU).
     // For two-level indirect, the clone load is the main overhead.
     // Use a lower IPC multiplier (3x) for ALU instructions since the
@@ -2531,6 +2603,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // TTI RecipThroughput returns 1 for most ALU ops, but real cost includes
     // pipeline stalls, instruction cache pressure, register pressure, etc.
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
+    ComputeCost += sanitizeDivisorCost(P.Indirect);
     Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     // Partial inlining (Layer 2 or Direction A): TTI-based cost
