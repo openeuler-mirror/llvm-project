@@ -401,6 +401,7 @@ private:
   const LoadProfileEntry *getLoadProfile(const Instruction *I);
   unsigned estimateIterationTime(Loop *L);
   unsigned estimateDistance(const PrefetchCandidate &C, unsigned IterTime);
+  unsigned estimateTripCount(Loop *L);
   bool fitDistanceToTripCount(Loop *L, unsigned &Distance);
   unsigned countInsnsBefore(Instruction *I);
   std::vector<LoadInst *> getDelinquentLoadsIn(Function *Callee);
@@ -820,9 +821,35 @@ unsigned UniversalDataPrefetch::estimateDistance(
   return Distance;
 }
 
+unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
+  unsigned Known = SE->getSmallConstantMaxTripCount(L);
+
+  // SCEV answers only for a loop counting to a constant, which leaves out the
+  // loop counting to a value it was handed -- most of them. The branch profile
+  // has the number for those: the header runs once per iteration and the
+  // preheader once per entry, so their frequencies stand in the ratio of the
+  // average trip count. A ratio derived from static heuristics instead is a
+  // fixed guess at how often a back edge is taken, the same for every loop, so
+  // it is only consulted where the function carries a real profile.
+  BasicBlock *Preheader = L->getLoopPreheader();
+  if (!Preheader || !L->getHeader()->getParent()->hasProfileData())
+    return Known;
+
+  uint64_t Entries = BFI->getBlockFreq(Preheader).getFrequency();
+  uint64_t Iterations = BFI->getBlockFreq(L->getHeader()).getFrequency();
+  if (!Entries || Iterations < Entries)
+    return Known;
+
+  unsigned Average =
+      (unsigned)std::min<uint64_t>(Iterations / Entries, UINT_MAX);
+  // Where both are available the loop cannot run past the maximum, and on
+  // average does not reach it.
+  return Known ? std::min(Known, Average) : Average;
+}
+
 bool UniversalDataPrefetch::fitDistanceToTripCount(Loop *L,
                                                    unsigned &Distance) {
-  unsigned TripCount = SE->getSmallConstantMaxTripCount(L);
+  unsigned TripCount = estimateTripCount(L);
   if (!TripCount || TripCount > Distance)
     return true;
 
@@ -2386,7 +2413,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
             // Growing must not push the candidate past the distance limit, nor
             // past what the trip count leaves covered. Shrinking instead only
             // costs coverage, which isProfitable rechecks.
-            unsigned TripCount = SE->getSmallConstantMaxTripCount(C.L);
+            unsigned TripCount = estimateTripCount(C.L);
             bool GrowthFits = Up <= MaxAhead && (!TripCount || Up < TripCount);
             unsigned Before = n;
             n = GrowthFits ? Up : (1u << Log2_32(n));
@@ -2516,7 +2543,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     }
 
     LLVM_DEBUG(dbgs() << "  [findPlacement] TripCount="
-                      << SE->getSmallConstantMaxTripCount(C.L) << "\n");
+                      << estimateTripCount(C.L) << "\n");
     if (!fitDistanceToTripCount(C.L, Distance))
       return P;
 
