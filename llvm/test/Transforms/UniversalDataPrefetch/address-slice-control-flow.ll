@@ -72,12 +72,14 @@ exit:
 ; Both arms and the condition are rebuilt on the index read ahead of the loop,
 ; and the prefetch goes to &b[select], not to either arm's value.
 ; CHECK-LABEL: define i32 @branchy
-; CHECK: %[[KV:[0-9]+]] = load i32, ptr %{{[0-9]+}}, align 4
-; CHECK: %[[COND:[0-9]+]] = icmp sgt i32 %[[KV]], 0
-; CHECK: %idx.pref = select i1 %[[COND]], i32 %{{[0-9]+}}, i32 %{{[0-9]+}}
-; CHECK: %[[EXT:[0-9]+]] = sext i32 %idx.pref to i64
-; CHECK: %[[ADDR:[0-9]+]] = getelementptr inbounds i32, ptr %b, i64 %[[EXT]]
-; CHECK: call void @llvm.prefetch.p0(ptr %[[ADDR]],
+; CHECK: %kv.pref = load i32, ptr %k.gep.pref, align 4
+; CHECK-DAG: %l3.pref = mul i32 %l2.pref, 2
+; CHECK-DAG: %h3.pref = mul i32 %h2.pref, 5
+; CHECK: %pos.pref = icmp sgt i32 %kv.pref, 0
+; CHECK: %idx.pref = select i1 %pos.pref, i32 %h3.pref, i32 %l3.pref
+; CHECK: %idx.ext.pref = sext i32 %idx.pref to i64
+; CHECK: %b.gep.pref = getelementptr inbounds i32, ptr %b, i64 %idx.ext.pref
+; CHECK: call void @llvm.prefetch.p0(ptr %b.gep.pref,
 
 ; The same loop with an arm the branch is protecting.
 define i32 @guarded_div(ptr noundef %k, ptr noundef %b, i64 noundef %n) !dbg !10 {

@@ -59,8 +59,8 @@ exit:
 ; CLONE-LABEL: define i32 @gather
 ; CLONE: %[[IDXOFF:.*]] = add i64 %{{.*}}, 272
 ; CLONE: %[[IDXPTR:.*]] = getelementptr i8, ptr %a, i64 %[[IDXOFF]]
-; CLONE: call void @llvm.prefetch.p0(ptr %[[IDXPTR]],
 ; CLONE: %iv_advanced = add i64 %iv, 45
+; CLONE: call void @llvm.prefetch.p0(ptr %[[IDXPTR]],
 
 ; The ring buffer rounds the ahead-read to 64 iterations, and the index prefetch
 ; follows it: 348 bytes is 87 elements, 64 + the same 23. The distance is not a
