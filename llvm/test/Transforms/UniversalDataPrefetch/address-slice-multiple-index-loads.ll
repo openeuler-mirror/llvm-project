@@ -57,14 +57,14 @@ exit:
 ; Both index arrays are read ahead at the clamped induction variable and the
 ; address is rebuilt from the two values they return.
 ; CHECK: %safe_iv = select
-; CHECK: %c.gep.pref = getelementptr inbounds i32, ptr %c, i64 %safe_iv
-; CHECK: %r.gep.pref = getelementptr inbounds i32, ptr %r, i64 %safe_iv
+; CHECK: %c.gep.pref = getelementptr i32, ptr %c, i64 %safe_iv
+; CHECK: %r.gep.pref = getelementptr i32, ptr %r, i64 %safe_iv
 ; CHECK: %cv.pref = load i32, ptr %c.gep.pref
 ; CHECK: %rv.pref = load i32, ptr %r.gep.pref
-; CHECK: %row.pref = mul nsw i32 %rv.pref, 4096
-; CHECK: %idx.pref = add nsw i32 %row.pref, %cv.pref
+; CHECK: %row.pref = mul i32 %rv.pref, 4096
+; CHECK: %idx.pref = add i32 %row.pref, %cv.pref
 ; CHECK: %idx.ext.pref = sext i32 %idx.pref to i64
-; CHECK: %m.gep.pref = getelementptr inbounds i32, ptr %m, i64 %idx.ext.pref
+; CHECK: %m.gep.pref = getelementptr i32, ptr %m, i64 %idx.ext.pref
 
 ; All three lines get a prefetch and no more than three.
 ; CHECK: call void @llvm.prefetch.p0(ptr %m.gep.pref,

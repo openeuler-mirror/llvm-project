@@ -48,7 +48,7 @@ exit:
 ; A prefetch must be emitted, and its operand must be a GEP into %b -- never a
 ; raw integer converted with inttoptr.
 ; CHECK-LABEL: define i32 @indirect
-; CHECK: [[ADDR:%.*]] = getelementptr inbounds i32, ptr %b, i64
+; CHECK: [[ADDR:%.*]] = getelementptr i32, ptr %b, i64
 ; CHECK: call void @llvm.prefetch.p0(ptr [[ADDR]],
 ; CHECK-NOT: inttoptr
 

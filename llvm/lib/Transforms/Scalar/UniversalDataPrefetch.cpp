@@ -249,6 +249,16 @@ struct IndirectAccessInfo {
   /// trap before running them.
   SmallPtrSet<const Instruction *, 2> SanitizeDivisor;
 
+  /// Slice loads whose address is not bounded by the induction variable, and
+  /// the object the clone has to hold that address inside of. The object's
+  /// extent is what makes the load safe to run early; without one the load is
+  /// rejected instead.
+  struct PointerBound {
+    Value *Base;
+    uint64_t MaxOffset;
+  };
+  DenseMap<const Instruction *, PointerBound> SanitizePointer;
+
   /// Whether the analysis succeeded.
   bool Valid = false;
 };
@@ -1805,6 +1815,59 @@ static bool isSanitizableDivision(const Instruction *I) {
   }
 }
 
+/// Find an object \p LI's address can be held inside of. A load run ahead of
+/// the loop is safe if its address cannot leave an object that is mapped for
+/// its whole extent whatever the loop does, which a global definition and an
+/// alloca both are; a heap pointer is not, since nothing here rules out its
+/// having been freed. Returns the highest offset from the base at which a load
+/// of this size still fits.
+static bool findPointerBound(const LoadInst *LI, const DataLayout &DL,
+                             IndirectAccessInfo::PointerBound &B) {
+  if (LI->isVolatile() || LI->isAtomic())
+    return false;
+  Value *Ptr = const_cast<Value *>(LI->getPointerOperand());
+  Value *Base = getUnderlyingObject(Ptr);
+  if (Base->getType()->getPointerAddressSpace() !=
+      Ptr->getType()->getPointerAddressSpace())
+    return false;
+
+  uint64_t ObjSize;
+  if (auto *GV = dyn_cast<GlobalVariable>(Base)) {
+    if (!GV->hasDefinitiveInitializer() || GV->isThreadLocal())
+      return false;
+    ObjSize = DL.getTypeAllocSize(GV->getValueType());
+  } else if (auto *AI = dyn_cast<AllocaInst>(Base)) {
+    std::optional<TypeSize> Sz = AI->getAllocationSize(DL);
+    if (!Sz || Sz->isScalable())
+      return false;
+    ObjSize = Sz->getFixedValue();
+  } else {
+    return false;
+  }
+
+  TypeSize LoadSize = DL.getTypeStoreSize(LI->getType());
+  if (LoadSize.isScalable() || LoadSize.getFixedValue() > ObjSize)
+    return false;
+
+  B = {Base, ObjSize - LoadSize.getFixedValue()};
+  return true;
+}
+
+/// Build an address that stays inside \p B: \p P where it already does, the
+/// object's base where it does not.
+static Value *sanitizePointer(Value *P,
+                              const IndirectAccessInfo::PointerBound &B,
+                              IRBuilder<> &Builder, const DataLayout &DL) {
+  Type *IntPtrTy = DL.getIntPtrType(P->getType());
+  Value *Off = Builder.CreateSub(Builder.CreatePtrToInt(P, IntPtrTy),
+                                 Builder.CreatePtrToInt(B.Base, IntPtrTy));
+  // An address below the base wraps to a large unsigned offset, so one compare
+  // catches both ends.
+  Value *InRange = Builder.CreateICmpULE(
+      Off, ConstantInt::get(IntPtrTy, B.MaxOffset), "ptr.inrange");
+  return Builder.CreateSelect(InRange, P, B.Base, "ptr.safe");
+}
+
 /// Build a divisor that cannot trap: 1 where \p D is one of the values that
 /// would, \p D everywhere else.
 static Value *sanitizeDivisor(Value *D, unsigned Opcode, IRBuilder<> &Builder) {
@@ -1849,14 +1912,31 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
 
   Instruction *Clone = I->clone();
   Clone->setDebugLoc(DebugLoc());
+  // The clone runs on values from an iteration the loop has not reached, so
+  // what the original could assume about its operands no longer holds: a range
+  // the loaded value stayed inside, an overflow that never happened. Keeping
+  // either would let the address be folded to poison.
+  Clone->dropUBImplyingAttrsAndMetadata();
+  Clone->dropPoisonGeneratingFlags();
   for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx)
     Clone->setOperand(OpIdx, Remap(Clone->getOperand(OpIdx)));
 
-  // The guard has to be built before the clone is inserted, so that it lands
-  // ahead of the division that reads it.
+  // The guards have to be built before the clone is inserted, so that they land
+  // ahead of the instruction that reads them.
   if (Info.SanitizeDivisor.count(I))
     Clone->setOperand(1, sanitizeDivisor(Clone->getOperand(1),
                                          Clone->getOpcode(), Builder));
+
+  if (auto It = Info.SanitizePointer.find(I); It != Info.SanitizePointer.end()) {
+    auto *LoadClone = cast<LoadInst>(Clone);
+    const DataLayout &DL = Builder.GetInsertBlock()->getDataLayout();
+    LoadClone->setOperand(LoadInst::getPointerOperandIndex(),
+                          sanitizePointer(LoadClone->getPointerOperand(),
+                                          It->second, Builder, DL));
+    // Holding the address inside the object says nothing about where in it the
+    // address lands, so the clone cannot keep the original's alignment.
+    LoadClone->setAlignment(Align(1));
+  }
 
   Builder.Insert(Clone, I->getName() + Suffix);
   VMap[I] = Clone;
@@ -2031,17 +2111,27 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         continue;
 
       // Every other load in the slice is read ahead of where the loop has got
-      // to, and the only thing that makes that safe is its address being an
-      // affine function of the clamped induction variable: an address this loop
-      // does visit. A load addressed by another load's result carries no such
-      // guarantee -- its index is unvalidated data read from memory ahead of
-      // time, and nothing here can bound it. The chain therefore stops at the
-      // loads the induction variable alone reaches.
+      // to, and what makes that safe is its address being an affine function of
+      // the clamped induction variable: an address this loop does visit. A load
+      // addressed by another load's result carries no such guarantee -- its
+      // index is unvalidated data read from memory ahead of time. The clone can
+      // still run it if the address is held inside an object that is mapped
+      // whatever the loop does, which costs a subtract, a compare and a select
+      // and yields a wrong index rather than a fault. Such a load is not affine
+      // and so gets no prefetch of its own; it is cloned on the index loads'
+      // values like the rest of the post-index slice.
       if (!dependsOnLoopRecurrence(PtrSCEV, L)) {
-        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Load addressed by another "
-                             "load, cannot speculate through it: " << *LI
-                          << "\n");
-        return false;
+        IndirectAccessInfo::PointerBound B;
+        if (!findPointerBound(LI, LI->getDataLayout(), B)) {
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Load addressed by another "
+                               "load, and no object to hold its address in: "
+                            << *LI << "\n");
+          return false;
+        }
+        Info.SanitizePointer[LI] = B;
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will hold address inside "
+                          << B.Base->getName() << " for: " << *LI << "\n");
+        continue;
       }
 
       // Check alias safety: only reject if the store DEFINITELY aliases
@@ -2107,8 +2197,16 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     for (Instruction *I : PostOrder) {
       if (DT->dominates(I->getParent(), TargetLoad->getParent()))
         continue;
-      if (isSafeToSpeculativelyExecute(I) || Info.SanitizeDivisor.count(I))
+      if (isSafeToSpeculativelyExecute(I) || Info.SanitizeDivisor.count(I) ||
+          Info.SanitizePointer.count(I))
         continue;
+      if (auto *AL = dyn_cast<LoadInst>(I)) {
+        IndirectAccessInfo::PointerBound B;
+        if (findPointerBound(AL, AL->getDataLayout(), B)) {
+          Info.SanitizePointer[AL] = B;
+          continue;
+        }
+      }
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Diamond arm may fault: " << *I
                         << "\n");
       return false;
@@ -2519,10 +2617,11 @@ unsigned UniversalDataPrefetch::computeSliceCostTTI(
   return TotalCost;
 }
 
-/// What the divisor guards add to the slice: a compare and a select each, plus
-/// the add that folds signed division's second trapping value onto the first.
-static unsigned sanitizeDivisorCost(const IndirectAccessInfo &Info) {
-  unsigned Cost = 0;
+/// What the operand guards add to the slice: for a divisor, a compare and a
+/// select, plus the add that folds signed division's second trapping value onto
+/// the first; for an address, a subtract, a compare and a select.
+static unsigned sanitizeCost(const IndirectAccessInfo &Info) {
+  unsigned Cost = 3 * Info.SanitizePointer.size();
   for (const Instruction *I : Info.SanitizeDivisor)
     Cost += (I->getOpcode() == Instruction::SDiv ||
              I->getOpcode() == Instruction::SRem)
@@ -2600,7 +2699,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // Use TTI cost for the computation instructions
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
     ComputeCost += computeSliceCostTTI(P.Indirect.PostIndexInsts);
-    ComputeCost += sanitizeDivisorCost(P.Indirect);
+    ComputeCost += sanitizeCost(P.Indirect);
     // Clone load doesn't cause IPC degradation (it's a memory op, not ALU).
     // For two-level indirect, the clone load is the main overhead.
     // Use a lower IPC multiplier (3x) for ALU instructions since the
@@ -2614,7 +2713,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // TTI RecipThroughput returns 1 for most ALU ops, but real cost includes
     // pipeline stalls, instruction cache pressure, register pressure, etc.
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
-    ComputeCost += sanitizeDivisorCost(P.Indirect);
+    ComputeCost += sanitizeCost(P.Indirect);
     Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     // Partial inlining (Layer 2 or Direction A): TTI-based cost

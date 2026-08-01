@@ -79,7 +79,7 @@ exit:
 ; CHECK: %pos.pref = icmp sgt i32 %kv.pref, 0
 ; CHECK: %idx.pref = select i1 %pos.pref, i32 %h3.pref, i32 %l3.pref
 ; CHECK: %idx.ext.pref = sext i32 %idx.pref to i64
-; CHECK: %b.gep.pref = getelementptr inbounds i32, ptr %b, i64 %idx.ext.pref
+; CHECK: %b.gep.pref = getelementptr i32, ptr %b, i64 %idx.ext.pref
 ; CHECK: call void @llvm.prefetch.p0(ptr %b.gep.pref,
 
 ; The same loop with an arm the branch is protecting.

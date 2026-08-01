@@ -70,7 +70,7 @@ exit:
 
 ; CHECK-LABEL: define i32 @invariant_bound
 ; CHECK: %safe_iv = select
-; CHECK: %a.gep.pref = getelementptr inbounds i32, ptr %a, i64 %safe_iv
+; CHECK: %a.gep.pref = getelementptr i32, ptr %a, i64 %safe_iv
 ; CHECK: %idx.pref = load i32, ptr %a.gep.pref
 ; CHECK: call void @llvm.prefetch.p0(ptr %b.gep.pref,
 

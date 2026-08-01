@@ -53,7 +53,7 @@ exit:
 ; CHECK: %div.trap = icmp ult i32 %[[BUMP]], 2
 ; CHECK: %div.safe = select i1 %div.trap, i32 1, i32 %av.pref
 ; CHECK: %q.pref = sdiv i32 100000, %div.safe
-; CHECK: %b.gep.pref = getelementptr inbounds i32, ptr %b, i64 %q.ext.pref
+; CHECK: %b.gep.pref = getelementptr i32, ptr %b, i64 %q.ext.pref
 ; CHECK: call void @llvm.prefetch.p0(ptr %b.gep.pref,
 ; CHECK: %q = sdiv i32 100000, %av{{$}}
 
