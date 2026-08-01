@@ -53,21 +53,21 @@ exit:
   ret i32 %res
 }
 
-; Cloning the address computation reads a[] 65 iterations ahead. The prefetch
-; that covers that read is 392 bytes, i.e. 98 elements, ahead -- the same 65,
-; plus the 33 iterations that the index array's own 200-cycle latency costs.
+; Cloning the address computation reads a[] 104 iterations ahead. The prefetch
+; that covers that read is 624 bytes, i.e. 156 elements, ahead -- the same 104,
+; plus the 52 iterations that the index array's own 200-cycle latency costs.
 ; CLONE-LABEL: define i32 @gather
-; CLONE: %[[IDXOFF:.*]] = add i64 %{{.*}}, 392
+; CLONE: %[[IDXOFF:.*]] = add i64 %{{.*}}, 624
 ; CLONE: %[[IDXPTR:.*]] = getelementptr i8, ptr %a, i64 %[[IDXOFF]]
-; CLONE: %iv_advanced = add i64 %iv, 65
+; CLONE: %iv_advanced = add i64 %iv, 104
 ; CLONE: call void @llvm.prefetch.p0(ptr %[[IDXPTR]],
 
 ; The ring buffer rounds the ahead-read up to 128 iterations, and the index
-; prefetch follows it: 644 bytes is 161 elements, 128 + the same 33. The
+; prefetch follows it: 720 bytes is 180 elements, 128 + the same 52. The
 ; distance is not a multiple of the ring size -- it is the ring's distance plus
 ; a latency.
 ; RING-LABEL: define i32 @gather
-; RING: %[[ROFF:.*]] = add i64 %{{.*}}, 644
+; RING: %[[ROFF:.*]] = add i64 %{{.*}}, 720
 ; RING: getelementptr i8, ptr %a, i64 %[[ROFF]]
 ; RING: %iv_advanced = add i64 %iv, 128
 

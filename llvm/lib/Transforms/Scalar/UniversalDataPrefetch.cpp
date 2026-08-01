@@ -1264,25 +1264,27 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   // candidate's line already covers before spending the budget on them.
   dedupCacheLines(Candidates);
 
-  // Top-N filtering: only keep the N hottest candidates by Count * AvgLatency
-  if (PrefetchTopN > 0 && Candidates.size() > PrefetchTopN) {
-    // Sort by "hotness" = Count * AvgLatency (descending)
-    std::sort(Candidates.begin(), Candidates.end(),
+  // The allowance runs out partway down this list, so what the list is ordered
+  // by is what decides who gets the last of it. Order it by what the misses cost
+  // the function -- how often the load runs, times what it waits -- rather than
+  // by where the walk over the loops happened to reach it.
+  stable_sort(Candidates,
               [](const PrefetchCandidate &A, const PrefetchCandidate &B) {
                 uint64_t HotA = (uint64_t)A.Profile.Count * A.Profile.AvgLatency;
                 uint64_t HotB = (uint64_t)B.Profile.Count * B.Profile.AvgLatency;
                 return HotA > HotB;
               });
-    LLVM_DEBUG({
-      dbgs() << "  Top-N filtering: keeping top " << PrefetchTopN
-             << " of " << Candidates.size() << " candidates\n";
-      for (unsigned i = 0; i < Candidates.size(); ++i) {
-        uint64_t hot = (uint64_t)Candidates[i].Profile.Count *
-                       Candidates[i].Profile.AvgLatency;
-        dbgs() << "    #" << i << " hot=" << hot
-               << (i < PrefetchTopN ? " [KEEP]" : " [DROP]") << "\n";
-      }
-    });
+  LLVM_DEBUG({
+    dbgs() << "  Candidates by cost:\n";
+    for (auto [Idx, C] : enumerate(Candidates))
+      dbgs() << "    #" << Idx << " cost="
+             << (uint64_t)C.Profile.Count * C.Profile.AvgLatency << " "
+             << *C.Load << "\n";
+  });
+
+  if (PrefetchTopN > 0 && Candidates.size() > PrefetchTopN) {
+    LLVM_DEBUG(dbgs() << "  Keeping the first " << PrefetchTopN << " of "
+                      << Candidates.size() << "\n");
     Candidates.resize(PrefetchTopN);
   }
 
@@ -3982,6 +3984,18 @@ bool UniversalDataPrefetch::run() {
     if (P.Dir == PrefetchDirection::Skip) {
       LLVM_DEBUG(dbgs() << "  Skipped: no valid placement\n");
       continue;
+    }
+
+    // A schedule that is more than what is left of the allowance is not simply
+    // turned away. The index prefetches sit further ahead and are the larger
+    // part of what the candidate costs, and giving them up leaves the data
+    // prefetch, which is where most of the benefit was; so ask again without
+    // them before giving up on the candidate.
+    if (estimateHotPathCost(P) > Budget && P.numIndexPrefetches() > 0) {
+      LLVM_DEBUG(dbgs() << "  Does not fit in " << Budget
+                        << " instructions; retrying without the index "
+                           "prefetches\n");
+      P.IndexDistances.assign(P.IndexDistances.size(), 0);
     }
 
     // Step 5: Check profitability
