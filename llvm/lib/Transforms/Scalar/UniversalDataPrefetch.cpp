@@ -400,7 +400,6 @@ private:
   bool isMissThroughputSaturated(Loop *L);
   const LoadProfileEntry *getLoadProfile(const Instruction *I);
   unsigned estimateIterationTime(Loop *L);
-  unsigned estimateDistance(const PrefetchCandidate &C, unsigned IterTime);
   unsigned estimateTripCount(Loop *L);
   bool fitDistanceToTripCount(Loop *L, unsigned &Distance);
   unsigned countInsnsBefore(Instruction *I);
@@ -800,25 +799,45 @@ static bool dependsOnLoopRecurrence(const SCEV *S, const Loop *L) {
   return false;
 }
 
-/// How far ahead a fetch has to start for its result to be there when needed:
-/// the latency, in iterations, scaled by the usual safety factor. At least one
-/// iteration, since a prefetch issued in the same iteration as its use hides
-/// nothing.
-static unsigned latencyInIterations(unsigned Latency, unsigned IterTime) {
-  assert(IterTime && "caller rejects a loop with no estimated cost");
-  unsigned D = (unsigned)std::ceil(PrefetchDistanceFactor * Latency / IterTime);
-  return std::max(D, 1u);
+/// The K in `distance = K * latency / iteration_time`, for a load served from
+/// \p DataSource.
+///
+/// The formula divides an average, and an average leaves half the accesses
+/// late. How much later they are depends on the spread of the distribution
+/// around it, and that widens with the depth of the level answering the load: a
+/// last-level cache hit comes back from a fixed pipeline within a few cycles of
+/// its mean every time, while an access that reaches memory queues behind a
+/// controller whose depth follows whatever else the machine is doing, and one
+/// that leaves the socket adds a fabric to that. Scheduling the deeper load
+/// only as far ahead as its mean asks leaves the tail of it uncovered.
+///
+/// The profile records one dominant level rather than a distribution, so the
+/// correction is as coarse as that: a single factor per level.
+static float distanceFactorFor(uint8_t DataSource) {
+  switch (DataSource) {
+  case LoadProfileEntry::DS_L3:
+    return PrefetchDistanceFactor * 1.15f;
+  case LoadProfileEntry::DS_DRAM:
+    return PrefetchDistanceFactor * 1.3f;
+  case LoadProfileEntry::DS_REMOTE:
+    return PrefetchDistanceFactor * 1.5f;
+  // L1 and L2 are not levels a delinquent load is usually served from, and an
+  // unknown level says nothing about the spread. Take the mean at face value.
+  default:
+    return PrefetchDistanceFactor;
+  }
 }
 
-unsigned UniversalDataPrefetch::estimateDistance(
-    const PrefetchCandidate &C, unsigned IterTime) {
-  if (IterTime == 0)
-    return 0;
-  // distance = K * latency / iteration_time
-  float Latency = C.Profile.AvgLatency;
-  unsigned Distance =
-      (unsigned)std::ceil(PrefetchDistanceFactor * Latency / IterTime);
-  return Distance;
+/// How far ahead a fetch has to start for its result to be there when needed:
+/// the latency, in iterations, scaled by the safety factor its level asks for.
+/// At least one iteration, since a prefetch issued in the same iteration as its
+/// use hides nothing.
+static unsigned latencyInIterations(const LoadProfileEntry &P,
+                                    unsigned IterTime) {
+  assert(IterTime && "caller rejects a loop with no estimated cost");
+  unsigned D = (unsigned)std::ceil(distanceFactorFor(P.DataSource) *
+                                   P.AvgLatency / IterTime);
+  return std::max(D, 1u);
 }
 
 unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
@@ -2358,7 +2377,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
         // out as one addition per index load -- but it is per index load, not
         // one number for all of them: two index arrays with different miss
         // behaviour want their prefetches at different distances.
-        unsigned n = latencyInIterations(TargetProfile->AvgLatency, IterTime);
+        unsigned n = latencyInIterations(*TargetProfile, IterTime);
 
         // The data prefetch is always worth issuing: reaching &b[...] means
         // reading a[iv+n], which both codegen paths do ahead of time. Whether
@@ -2373,8 +2392,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
             // Issuing its prefetch at n would fetch the very line that read is
             // about to touch, in the same iteration: no lead time at all. It
             // has to run a further indexLatency's worth of iterations ahead.
-            IndexLeads[Idx] =
-                latencyInIterations(IndexProfile->AvgLatency, IterTime);
+            IndexLeads[Idx] = latencyInIterations(*IndexProfile, IterTime);
           } else {
             LLVM_DEBUG(dbgs() << "  Index load in cache (L1/L2), "
                               << "skipping its prefetch: " << *IndexLoad
@@ -2529,12 +2547,8 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       return P;
     }
 
-    unsigned Distance = estimateDistance(C, IterTime);
+    unsigned Distance = latencyInIterations(C.Profile, IterTime);
     LLVM_DEBUG(dbgs() << "  [findPlacement] Distance=" << Distance << "\n");
-    if (Distance < 1) {
-      ++NumSkippedDistance;
-      return P;
-    }
 
     if (Distance > PrefetchMaxIterationsAhead) {
       LLVM_DEBUG(dbgs() << "  [findPlacement] Distance " << Distance
@@ -3635,11 +3649,7 @@ bool UniversalDataPrefetch::run() {
         ++NumSkippedDistance;
         continue;
       }
-      unsigned Distance = estimateDistance(C, IterTime);
-      if (Distance < 1) {
-        ++NumSkippedDistance;
-        continue;
-      }
+      unsigned Distance = latencyInIterations(C.Profile, IterTime);
       if (Distance > PrefetchMaxIterationsAhead) {
         LLVM_DEBUG(dbgs() << "  Layer 2: distance " << Distance << " capped at "
                           << PrefetchMaxIterationsAhead << "\n");

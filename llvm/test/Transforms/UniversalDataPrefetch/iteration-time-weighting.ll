@@ -51,9 +51,9 @@ exit:
   ret i64 %acc.next
 }
 
-; The stride is 512 bytes, so this is 43 iterations ahead.
+; The stride is 512 bytes, so this is 56 iterations ahead.
 ; CHECK-LABEL: define i64 @flat
-; CHECK: add i64 %{{.*}}, 22016
+; CHECK: add i64 %{{.*}}, 28672
 ; CHECK: call void @llvm.prefetch
 
 ; The same outer loop wrapped around an inner loop. One outer iteration now
@@ -99,10 +99,10 @@ exit:
   ret i64 %acc.next
 }
 
-; 3 iterations ahead, not 43. Counting the inner block once per outer iteration
+; 4 iterations ahead, not 56. Counting the inner block once per outer iteration
 ; instead of once per inner one is what produced the larger figure.
 ; CHECK-LABEL: define i64 @nested
-; CHECK: add i64 %{{.*}}, 1536
+; CHECK: add i64 %{{.*}}, 2048
 ; CHECK: call void @llvm.prefetch
 
 !llvm.dbg.cu = !{!0}

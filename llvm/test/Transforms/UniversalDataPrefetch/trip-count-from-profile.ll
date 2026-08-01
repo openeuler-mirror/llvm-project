@@ -48,13 +48,13 @@ exit:
   ret i64 %acc.next
 }
 
-; 43 iterations ahead at a 512 byte stride.
+; 56 iterations ahead at a 512 byte stride.
 ; CHECK-LABEL: define i64 @unprofiled
-; CHECK: add i64 %{{.*}}, 22016
+; CHECK: add i64 %{{.*}}, 28672
 ; CHECK: call void @llvm.prefetch
 
 ; The same loop, taking its back edge thirty-one times out of thirty-two: an
-; average of thirty-two iterations, which forty-three overruns.
+; average of thirty-two iterations, which fifty-six overruns.
 define i64 @profiled_short(ptr noundef %a, i64 noundef %n) !dbg !10 !prof !20 {
 entry:
   br label %loop

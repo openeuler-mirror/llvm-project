@@ -57,14 +57,14 @@ exit:
 
 ; CHECK-LABEL: define i32 @ring
 ; The ring is a power of two, so the alloca size and the mask agree on n-1.
-; CHECK: %prefetch_ring = alloca [32 x i32]
+; CHECK: %prefetch_ring = alloca [64 x i32]
 ; CHECK: %ring_counter = phi i64 [ 0, %loop.ph ], [ %ring_counter_next, %loop ]
 ; The wrap is the only arithmetic between the counter and the slot address. The
 ; previous version divided the IV offset by the step here and then took a urem.
 ; CHECK-NOT: udiv
 ; CHECK-NOT: urem
-; CHECK: %ring_idx = and i64 %ring_counter, 31
-; CHECK: %ring_read = getelementptr [32 x i32], ptr %prefetch_ring
+; CHECK: %ring_idx = and i64 %ring_counter, 63
+; CHECK: %ring_read = getelementptr [64 x i32], ptr %prefetch_ring
 ; CHECK: call void @llvm.prefetch
 ; CHECK: %ring_counter_next = add i64 %ring_counter, 1
 

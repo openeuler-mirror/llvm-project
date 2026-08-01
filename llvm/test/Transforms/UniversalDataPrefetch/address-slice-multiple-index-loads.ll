@@ -49,9 +49,9 @@ exit:
 
 ; r[] misses for 300 cycles and c[] for 100, so their prefetches are scheduled
 ; at different distances rather than at one number standing in for both.
-; CHECK: %[[ROFF:[0-9]+]] = add i64 %{{[0-9]+}}, 468
+; CHECK: %[[ROFF:[0-9]+]] = add i64 %{{[0-9]+}}, 608
 ; CHECK: %[[RADDR:scevgep[0-9]*]] = getelementptr i8, ptr %r, i64 %[[ROFF]]
-; CHECK: %[[COFF:[0-9]+]] = add i64 %{{[0-9]+}}, 336
+; CHECK: %[[COFF:[0-9]+]] = add i64 %{{[0-9]+}}, 436
 ; CHECK: %[[CADDR:scevgep[0-9]*]] = getelementptr i8, ptr %c, i64 %[[COFF]]
 
 ; Both index arrays are read ahead at the clamped induction variable and the
