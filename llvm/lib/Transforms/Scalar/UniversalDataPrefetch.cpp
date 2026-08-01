@@ -317,6 +317,7 @@ private:
   // --- Step 1: Candidate identification ---
   std::vector<PrefetchCandidate> identifyCandidates();
   void dedupCacheLines(std::vector<PrefetchCandidate> &Candidates);
+  bool sharesCacheLine(Value *A, Value *B);
 
   // --- Step 2: Partial inlining for Layer 2 candidates ---
   bool shouldPartialInline(Function *Callee, CallBase *CB);
@@ -532,7 +533,7 @@ bool UniversalDataPrefetch::isMissThroughputSaturated(Loop *L) {
 
   SmallPtrSet<const Value *, 16> EphValues;
   CodeMetrics Metrics;
-  unsigned Misses = 0;
+  SmallVector<Value *, 8> MissedLines;
   for (BasicBlock *BB : L->blocks()) {
     // Sub-loop blocks execute on their own trip count, so they belong to the
     // density of that loop, not this one.
@@ -544,11 +545,20 @@ bool UniversalDataPrefetch::isMissThroughputSaturated(Loop *L) {
       if (!Load)
         continue;
       const LoadProfileEntry *LPE = getLoadProfile(Load);
-      if (LPE && LPE->isDelinquent(PrefetchMinLatency))
-        ++Misses;
+      if (!LPE || !LPE->isDelinquent(PrefetchMinLatency))
+        continue;
+      // What saturates the memory system is lines requested, and two delinquent
+      // loads on one line request one between them. Counting them separately
+      // inflates the density of exactly the loops -- several fields of one
+      // record -- where the second miss is not a miss at all.
+      Value *Addr = Load->getPointerOperand();
+      if (none_of(MissedLines,
+                  [&](Value *Seen) { return sharesCacheLine(Addr, Seen); }))
+        MissedLines.push_back(Addr);
     }
   }
 
+  unsigned Misses = MissedLines.size();
   if (!Misses || !Metrics.NumInsts.isValid())
     return false;
   unsigned Insns = *Metrics.NumInsts.getValue();
@@ -879,10 +889,24 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   return Candidates;
 }
 
-void UniversalDataPrefetch::dedupCacheLines(
-    std::vector<PrefetchCandidate> &Candidates) {
+// A difference that is constant rather than merely small on this iteration is
+// the same on every one, so the two addresses never drift apart and one line
+// holds both throughout. Whether that line is the same one depends on an
+// alignment nothing here knows, but the two are separated by a boundary only
+// Diff/LineSize of the time.
+bool UniversalDataPrefetch::sharesCacheLine(Value *A, Value *B) {
   unsigned LineSize = TTI->getCacheLineSize();
   if (!LineSize)
+    return false;
+  auto *Diff =
+      dyn_cast<SCEVConstant>(SE->getMinusSCEV(SE->getSCEV(A), SE->getSCEV(B)));
+  return Diff &&
+         (uint64_t)std::abs(Diff->getValue()->getSExtValue()) < LineSize;
+}
+
+void UniversalDataPrefetch::dedupCacheLines(
+    std::vector<PrefetchCandidate> &Candidates) {
+  if (!TTI->getCacheLineSize())
     return;
 
   std::vector<PrefetchCandidate> Kept;
@@ -896,21 +920,12 @@ void UniversalDataPrefetch::dedupCacheLines(
       continue;
     }
 
-    const SCEV *Addr = SE->getSCEV(C.Load->getPointerOperand());
-
     PrefetchCandidate *Covered = nullptr;
     for (PrefetchCandidate &K : Kept) {
       if (K.Layer != CandidateLayer::LoopLocal || K.L != C.L)
         continue;
-      const SCEV *KAddr = SE->getSCEV(K.Load->getPointerOperand());
-      auto *Diff = dyn_cast<SCEVConstant>(SE->getMinusSCEV(Addr, KAddr));
-      // A difference that is constant rather than merely small on this
-      // iteration is the same on every one, so the two addresses never drift
-      // apart and one line holds both throughout. Whether that line is the
-      // same one depends on an alignment nothing here knows, but the two are
-      // separated by a boundary only Diff/LineSize of the time.
-      if (Diff && (uint64_t)std::abs(Diff->getValue()->getSExtValue()) <
-                      LineSize) {
+      if (sharesCacheLine(C.Load->getPointerOperand(),
+                          K.Load->getPointerOperand())) {
         Covered = &K;
         break;
       }
