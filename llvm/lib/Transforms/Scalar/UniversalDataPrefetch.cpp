@@ -132,6 +132,15 @@ static cl::opt<unsigned> PrefetchRingBufferMinLatency(
              "Below this, clone load is cheap (L1/L2) and ring buffer "
              "overhead is not worth it. Default 30 (L3 boundary)."));
 
+static cl::opt<float> PrefetchMinPathFrequency(
+    "prefetch-min-path-frequency", cl::init(0.1f), cl::Hidden,
+    cl::desc("Skip a load whose block runs on a smaller fraction of the loop's "
+             "iterations than this. The prefetch is issued from the header on "
+             "every iteration while the load it covers runs only on the ones "
+             "reaching its block, and below some fraction that trade stops "
+             "paying however slow the load is. Only consulted where the "
+             "function carries a branch profile."));
+
 static cl::opt<float> PrefetchMaxMissDensity(
     "prefetch-max-miss-density", cl::init(0.09f), cl::Hidden,
     cl::desc("Skip a loop when its delinquent loads per instruction exceed "
@@ -187,6 +196,7 @@ STATISTIC(NumSkippedBudget, "Candidates skipped by budget limit");
 STATISTIC(NumSkippedSafety, "Candidates skipped by safety check");
 STATISTIC(NumSkippedDistance, "Candidates skipped by distance check");
 STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
+STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
 STATISTIC(NumSkippedSameCacheLine, "Candidates already covered by another's line");
 
 // ============================================================================
@@ -398,6 +408,7 @@ private:
   Value *cloneCallerChain(PHINode *IV, Value *SafeIV, Value *V,
                           IRBuilder<> &Builder);
   bool isMissThroughputSaturated(Loop *L);
+  bool isOnColdPath(const Instruction *I, Loop *L);
   const LoadProfileEntry *getLoadProfile(const Instruction *I);
   unsigned estimateIterationTime(Loop *L);
   unsigned estimateTripCount(Loop *L);
@@ -840,6 +851,35 @@ static unsigned latencyInIterations(const LoadProfileEntry &P,
   return std::max(D, 1u);
 }
 
+bool UniversalDataPrefetch::isOnColdPath(const Instruction *I, Loop *L) {
+  if (PrefetchMinPathFrequency <= 0.0f)
+    return false;
+
+  // A branch probability the static heuristics invented is a guess at the shape
+  // of the source, not a measurement of this loop, and dropping a candidate on
+  // it would lose loads that are hot in every run.
+  if (!L->getHeader()->getParent()->hasProfileData())
+    return false;
+
+  uint64_t HeaderFreq = BFI->getBlockFreq(L->getHeader()).getFrequency();
+  if (!HeaderFreq)
+    return false;
+
+  // The header runs once per iteration and so does the prefetch; the load runs
+  // once per iteration that reaches its block. Their ratio is how many
+  // prefetches the body issues per miss it hides.
+  double Fraction =
+      (double)BFI->getBlockFreq(I->getParent()).getFrequency() / HeaderFreq;
+  if (Fraction >= PrefetchMinPathFrequency)
+    return false;
+
+  LLVM_DEBUG(dbgs() << "  [ColdPath] " << *I << " runs on " << Fraction
+                    << " of the iterations of "
+                    << L->getHeader()->getName() << ", skipping\n");
+  ++NumSkippedColdPath;
+  return true;
+}
+
 unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
   unsigned Known = SE->getSmallConstantMaxTripCount(L);
 
@@ -956,7 +996,8 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
         for (Instruction &I : *BB) {
           if (auto *LI = dyn_cast<LoadInst>(&I)) {
             const LoadProfileEntry *LPE = getLoadProfile(LI);
-            if (LPE && LPE->isDelinquent(PrefetchMinLatency)) {
+            if (LPE && LPE->isDelinquent(PrefetchMinLatency) &&
+                !isOnColdPath(LI, L)) {
               PrefetchCandidate C;
               C.Layer = CandidateLayer::LoopLocal;
               C.Load = LI;
@@ -996,6 +1037,11 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
               continue;
             // Check if callee has delinquent loads (O(1) lookup)
             if (!CachedInfo.FuncsWithDelinquentLoads.count(Callee))
+              continue;
+            // The load lives in the callee, but it runs as often as the call
+            // does, so the call site's block is what the prefetch is traded
+            // against.
+            if (isOnColdPath(CB, L))
               continue;
 
             LLVM_DEBUG(dbgs() << "  [Layer2] Call to delinquent callee: "
