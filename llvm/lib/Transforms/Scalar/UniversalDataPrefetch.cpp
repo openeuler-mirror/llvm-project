@@ -87,8 +87,13 @@ static cl::opt<unsigned> PrefetchPartialInlineThreshold(
     cl::desc("Max callee instruction count for partial inlining"));
 
 static cl::opt<unsigned> PrefetchBudgetPerFunction(
-    "prefetch-budget-per-function", cl::init(10), cl::Hidden,
-    cl::desc("Maximum number of prefetch instructions per function"));
+    "prefetch-budget-per-function", cl::init(40), cl::Hidden,
+    cl::desc("How many instructions the pass may add to the loop bodies of one "
+             "function. Prefetches are not all the same size -- a strided one "
+             "is an address and a call, an indirect one carries its whole "
+             "address computation -- so the limit is spent in instructions "
+             "rather than in prefetches. Code left in a preheader runs once "
+             "and is not charged."));
 
 static cl::opt<unsigned> PrefetchCallChainMinInsns(
     "prefetch-call-chain-min-insns", cl::init(0), cl::Hidden,
@@ -401,6 +406,9 @@ private:
 
   // --- Step 5: Profitability ---
   bool isProfitable(const PrefetchCandidate &C, const PlacementDecision &P);
+  unsigned estimateHotPathCost(const PlacementDecision &P);
+  unsigned countHotPathInsts(Loop *L) const;
+  void chargeBudget(unsigned Insts) { Budget -= std::min(Budget, Insts); }
   unsigned computeSliceCostTTI(const SmallVectorImpl<Instruction *> &Slice);
 
   // --- Step 6: Code generation ---
@@ -1940,7 +1948,6 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
        Builder.getInt32(3),                 // high locality
        Builder.getInt32(1)});               // data cache
 
-  --Budget;
   if (L) {
     ++NumPrefetchesDirB;
   } else {
@@ -2946,12 +2953,64 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     return false;
   }
 
-  if (Budget == 0) {
+  unsigned Cost = estimateHotPathCost(P);
+  if (Budget < Cost) {
+    LLVM_DEBUG(dbgs() << "  [Budget] needs at least " << Cost
+                      << " instructions, " << Budget << " left\n");
     ++NumSkippedBudget;
     return false;
   }
 
   return true;
+}
+
+/// The fewest instructions this candidate can add to the loop body.
+///
+/// The per-function budget is spent on what the transform leaves in the body,
+/// and the transforms differ by more than a constant factor: a strided
+/// prefetch is an address and a call, while an indirect one carries its whole
+/// address computation ahead of the load -- the ahead-loads, the arithmetic on
+/// what they read, and the address that arithmetic feeds.
+///
+/// This is a floor rather than the real figure, because how many instructions
+/// an address takes to recompute is up to SCEV expansion and the clamps that
+/// keep the speculative loads in bounds, neither of which is known until the
+/// code is there. It is used only to turn a candidate away that plainly does
+/// not fit; what a candidate is charged is what it actually added.
+unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) {
+  // The address and the call.
+  unsigned Cost = 2;
+
+  if (P.Dir == PrefetchDirection::DirectionBIndirect) {
+    const IndirectAccessInfo &Info = P.Indirect;
+    Cost += Info.PreIndexInsts.size() + Info.PostIndexInsts.size() +
+            Info.IndexLoads.size();
+    // Each index prefetch is an address and a call of its own.
+    Cost += 2 * P.numIndexPrefetches();
+  } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
+    Cost += P.CalleeSlice->Slice.size();
+  }
+
+  return Cost;
+}
+
+/// How many instructions sit on the path a prefetch would be added to.
+///
+/// The loop body when there is a loop, since that is what runs as often as the
+/// prefetch does. A preheader is deliberately not part of it: the spin-up of a
+/// ring buffer and the prefetches covering the head of the loop run once
+/// however long the loop turns out to be, so they are not what the budget is
+/// holding back.
+unsigned UniversalDataPrefetch::countHotPathInsts(Loop *L) const {
+  unsigned N = 0;
+  if (L) {
+    for (BasicBlock *BB : L->blocks())
+      N += BB->size();
+  } else {
+    for (const BasicBlock &BB : F)
+      N += BB.size();
+  }
+  return N;
 }
 
 // ============================================================================
@@ -3073,15 +3132,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   if (!Preheader) {
     ++NumSkippedSafety;
-    return false;
-  }
-
-  // Reserve budget for the most prefetches this path can emit: one data
-  // prefetch, plus one index prefetch when an index distance was scheduled.
-  // Budget is unsigned, so decrementing past zero would wrap to UINT_MAX and
-  // silently disable the per-function limit for every later candidate.
-  if (Budget < (k > 0 ? 2u : 1u)) {
-    ++NumSkippedBudget;
     return false;
   }
 
@@ -3368,7 +3418,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
            Builder.getInt32(1)});                    // data cache
       LLVM_DEBUG(dbgs() << "  Inserted index prefetch: " << *IndexPrefetch
                         << "\n");
-      --Budget;
     }
   }
 
@@ -3381,8 +3430,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   LLVM_DEBUG(dbgs() << "  Replaced index load " << *IndexLoad
                     << " with " << *CachedIdx << "\n");
 
-  // Update statistics and budget
-  Budget -= 1; // One data prefetch (index prefetch already decremented above)
   NumPrefetchesDirBIndirect += k > 0 ? 2 : 1;
   ++NumRingBuffersUsed;
 
@@ -3408,13 +3455,10 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
                       << "to clone-load approach\n");
   }
 
-  // Budget is unsigned, so decrementing past zero would wrap to UINT_MAX and
-  // disable the per-function limit for the rest of the function.
+  // The data prefetch, plus one per index load that was scheduled a lead of
+  // its own. An index prefetch whose address will not expand is dropped from
+  // the count below.
   unsigned Needed = 1 + P.numIndexPrefetches();
-  if (Budget < Needed) {
-    ++NumSkippedBudget;
-    return false;
-  }
 
   LLVM_DEBUG({
     dbgs() << "[UniversalPrefetch] === Step 6: Indirect Code Generation ===\n";
@@ -3630,7 +3674,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
                       << "): " << *IndexPrefetch << "\n");
   }
 
-  Budget -= Needed;
   NumPrefetchesDirBIndirect += Needed;
 
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "IndirectPrefetchInserted", C.Load)
@@ -3701,7 +3744,6 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
          Builder.getInt32(3),                 // high locality
          Builder.getInt32(1)});               // data cache
 
-    --Budget;
     ++NumPrefetchesDirB;
 
     emitPreLoopPrefetches(L, AddRec, Distance);
@@ -3819,7 +3861,9 @@ bool UniversalDataPrefetch::run() {
         continue;
 
       // Generate code
+      unsigned Before = countHotPathInsts(C.L);
       if (generatePartialInlinePrefetch(C, *P.CalleeSlice, C.L, Distance)) {
+        chargeBudget(countHotPathInsts(C.L) - Before);
         Changed = true;
       }
       continue;
@@ -3838,8 +3882,12 @@ bool UniversalDataPrefetch::run() {
       continue;
     }
 
-    // Step 6: Generate code
+    // Step 6: Generate code. What the candidate costs is only known once its
+    // code is there, so what is charged is what was actually added rather than
+    // the floor the check above admitted it on.
+    unsigned Before = countHotPathInsts(P.TargetLoop);
     if (generateCode(C, P)) {
+      chargeBudget(countHotPathInsts(P.TargetLoop) - Before);
       Changed = true;
     }
   }
