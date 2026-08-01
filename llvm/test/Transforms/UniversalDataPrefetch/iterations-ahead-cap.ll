@@ -6,7 +6,7 @@
 ; over-long distance is reduced to half the trip count, rather than the load
 ; being dropped.
 ;
-; The same loop is compiled twice. Uncapped it uses the 56 iterations its 400
+; The same loop is compiled twice. Uncapped it uses the 60 iterations its 400
 ; cycle latency asks for; capped at 16 it prefetches 16 ahead instead of not at
 ; all. Whether 16 iterations of lead time is enough to be worth the instruction
 ; remains the profitability model's call, made on the reduced distance.
@@ -47,9 +47,9 @@ exit:
   ret i64 %acc.next
 }
 
-; 56 iterations at a 512 byte stride.
+; 60 iterations at a 512 byte stride.
 ; FULL-LABEL: define i64 @stride
-; FULL: add i64 %{{.*}}, 28672
+; FULL: add i64 %{{.*}}, 30720
 ; FULL: call void @llvm.prefetch
 
 ; 16 iterations at the same stride, still issued.

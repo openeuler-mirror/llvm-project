@@ -47,9 +47,9 @@ exit:
   ret i64 %acc.next
 }
 
-; 25 iterations ahead at a 512 byte stride.
+; 27 iterations ahead at a 512 byte stride.
 ; CHECK-LABEL: define i64 @from_l3
-; CHECK: add i64 %{{.*}}, 12800
+; CHECK: add i64 %{{.*}}, 13824
 ; CHECK: call void @llvm.prefetch
 
 define i64 @from_dram(ptr noundef %a, i64 noundef %n) !dbg !10 {
@@ -79,9 +79,9 @@ exit:
   ret i64 %acc.next
 }
 
-; 28 iterations.
+; 30 iterations.
 ; CHECK-LABEL: define i64 @from_dram
-; CHECK: add i64 %{{.*}}, 14336
+; CHECK: add i64 %{{.*}}, 15360
 ; CHECK: call void @llvm.prefetch
 
 define i64 @from_remote(ptr noundef %a, i64 noundef %n) !dbg !12 {
@@ -111,9 +111,9 @@ exit:
   ret i64 %acc.next
 }
 
-; 33 iterations.
+; 35 iterations.
 ; CHECK-LABEL: define i64 @from_remote
-; CHECK: add i64 %{{.*}}, 16896
+; CHECK: add i64 %{{.*}}, 17920
 ; CHECK: call void @llvm.prefetch
 
 !llvm.dbg.cu = !{!0}

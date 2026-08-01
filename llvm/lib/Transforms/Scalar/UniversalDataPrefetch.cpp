@@ -748,26 +748,37 @@ bool UniversalDataPrefetch::isMissThroughputSaturated(Loop *L) {
 }
 
 unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
-  // How many instructions one iteration of L runs, which the distance formula
-  // divides the latency by: distance = K * latency / iteration_time, with K
+  // What one iteration of L costs to issue, which the distance formula divides
+  // the latency by: distance = K * latency / iteration_time, with K
   // (PrefetchDistanceFactor) standing in for IPC.
   //
-  // Two things separate this from the static size of L->blocks(). A block
-  // behind a cold branch does not run every iteration, and a block in a nested
-  // loop runs once per *inner* iteration rather than once per iteration of L --
-  // L->blocks() includes the nested blocks and counting them flat understates
-  // an outer loop by the inner trip count, which then asks for a prefetch far
-  // further ahead than the loop can use. Both are the same quantity: the
-  // block's execution frequency relative to the header's.
-  SmallPtrSet<const Value *, 16> EphValues;
+  // The cost is asked of the target per instruction rather than counted,
+  // because instructions of different classes do not issue at the same rate: a
+  // double-precision multiply and an integer add are one instruction each and
+  // take different amounts of time, while an address computation folded into a
+  // load's addressing mode takes none at all. Which classes are how fast is a
+  // property of the target, so it is the target that is asked, in the one cost
+  // kind that answers the question of throughput.
+  //
+  // Two further things separate this from the static contents of L->blocks(). A
+  // block behind a cold branch does not run every iteration, and a block in a
+  // nested loop runs once per *inner* iteration rather than once per iteration
+  // of L -- L->blocks() includes the nested blocks and counting them flat
+  // understates an outer loop by the inner trip count, which then asks for a
+  // prefetch far further ahead than the loop can use. Both are the same
+  // quantity: the block's execution frequency relative to the header's.
   const uint64_t HeaderFreq =
       BFI->getBlockFreq(L->getHeader()).getFrequency();
 
   double Weighted = 0.0;
   for (BasicBlock *BB : L->blocks()) {
-    CodeMetrics Metrics;
-    Metrics.analyzeBasicBlock(BB, *TTI, EphValues);
-    if (!Metrics.NumInsts.isValid())
+    InstructionCost BlockCost = 0;
+    for (Instruction &I : *BB) {
+      if (I.isDebugOrPseudoInst())
+        continue;
+      BlockCost += TTI->getInstructionCost(&I, TTI::TCK_RecipThroughput);
+    }
+    if (!BlockCost.isValid())
       return 0;
 
     // A zero header frequency means the loop is unreachable and every ratio
@@ -776,7 +787,7 @@ unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
         HeaderFreq
             ? (double)BFI->getBlockFreq(BB).getFrequency() / (double)HeaderFreq
             : 1.0;
-    Weighted += Weight * (double)*Metrics.NumInsts.getValue();
+    Weighted += Weight * (double)*BlockCost.getValue();
   }
 
   unsigned LoopSize = Weighted >= 1.0 ? (unsigned)Weighted : 1;

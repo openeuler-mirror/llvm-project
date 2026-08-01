@@ -48,12 +48,12 @@ exit:
   ret i64 %acc.next
 }
 
-; 56 iterations ahead at a 512 byte stride.
+; 60 iterations ahead at a 512 byte stride.
 ; CHECK-LABEL: define i64 @long
-; CHECK: add i64 %{{.*}}, 28672
+; CHECK: add i64 %{{.*}}, 30720
 ; CHECK: call void @llvm.prefetch
 
-; The identical loop stopping at 32. 56 iterations ahead would run off the end
+; The identical loop stopping at 32. 60 iterations ahead would run off the end
 ; of the loop before a single prefetched line were touched.
 define i64 @short(ptr noundef %a) !dbg !10 {
 entry:

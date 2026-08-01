@@ -51,9 +51,9 @@ exit:
   ret i64 %acc.next
 }
 
-; The stride is 512 bytes, so this is 56 iterations ahead.
+; The stride is 512 bytes, so this is 60 iterations ahead.
 ; CHECK-LABEL: define i64 @flat
-; CHECK: add i64 %{{.*}}, 28672
+; CHECK: add i64 %{{.*}}, 30720
 ; CHECK: call void @llvm.prefetch
 
 ; The same outer loop wrapped around an inner loop. One outer iteration now
