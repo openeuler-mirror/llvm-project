@@ -1030,11 +1030,29 @@ public:
     return I == LoadProfiles.end() ? nullptr : &I->second;
   }
 
-  /// Add or update a load profile entry at the given location.
+  /// Merge a load profile entry into the one at the given location.
+  ///
+  /// Several samples routinely land on the same location -- one per SPE buffer
+  /// chunk, or one per profile being merged -- so this accumulates instead of
+  /// assigning. Overwriting would let a single cold sample erase a load that
+  /// was observed tens of thousands of times.
   void addLoadProfile(uint32_t LineOffset, uint32_t Discriminator,
                       const LoadProfileEntry &Entry) {
-    LoadProfiles[mapIRLocToProfileLoc(
-        LineLocation(LineOffset, Discriminator))] = Entry;
+    LoadProfileEntry &Cur = LoadProfiles[mapIRLocToProfileLoc(
+        LineLocation(LineOffset, Discriminator))];
+    uint64_t TotalCount = Cur.Count + Entry.Count;
+    if (TotalCount) {
+      // Weight each side by its sample count so the result is the average over
+      // all samples, not the average of two averages.
+      Cur.AvgLatency = static_cast<uint32_t>(
+          (static_cast<uint64_t>(Cur.AvgLatency) * Cur.Count +
+           static_cast<uint64_t>(Entry.AvgLatency) * Entry.Count) /
+          TotalCount);
+    }
+    Cur.MaxLatency = std::max(Cur.MaxLatency, Entry.MaxLatency);
+    if (Entry.Count > Cur.Count)
+      Cur.DataSource = Entry.DataSource;
+    Cur.Count = TotalCount;
   }
 
   /// Return the maximum of sample counts in a function body. When SkipCallSite

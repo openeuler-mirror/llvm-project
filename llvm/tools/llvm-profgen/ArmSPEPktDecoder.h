@@ -57,19 +57,23 @@ struct ArmSPEPkt {
   void print(raw_ostream &OS) const;
 };
 
-/// ARM SPE event flags (from EVENTS packet)
+/// ARM SPE event flags (from EVENTS packet).
+/// Bit assignment per the Arm Architecture Reference Manual, Statistical
+/// Profiling Extension: the Events packet payload bit N corresponds to event N,
+/// starting with "Exception generated" at bit 0.
 enum ArmSPEEvent : uint64_t {
-  EV_RETIRED       = 1ULL << 0,
-  EV_L1D_ACCESS    = 1ULL << 1,
-  EV_L1D_REFILL    = 1ULL << 2,
-  EV_TLB_ACCESS    = 1ULL << 3,
-  EV_TLB_WALK      = 1ULL << 4,
-  EV_NOT_TAKEN     = 1ULL << 5,
-  EV_MISPRED       = 1ULL << 6,
-  EV_LLC_ACCESS    = 1ULL << 7,
-  EV_LLC_MISS      = 1ULL << 8,
-  EV_REMOTE_ACCESS = 1ULL << 9,
-  EV_ALIGNMENT     = 1ULL << 10,
+  EV_EXCEPTION     = 1ULL << 0,
+  EV_RETIRED       = 1ULL << 1,
+  EV_L1D_ACCESS    = 1ULL << 2,
+  EV_L1D_REFILL    = 1ULL << 3,
+  EV_TLB_ACCESS    = 1ULL << 4,
+  EV_TLB_WALK      = 1ULL << 5,
+  EV_NOT_TAKEN     = 1ULL << 6,
+  EV_MISPRED       = 1ULL << 7,
+  EV_LLC_ACCESS    = 1ULL << 8,
+  EV_LLC_MISS      = 1ULL << 9,
+  EV_REMOTE_ACCESS = 1ULL << 10,
+  EV_ALIGNMENT     = 1ULL << 11,
 };
 
 /// OP_TYPE sub-types
@@ -107,7 +111,13 @@ struct ArmSPERecord {
   uint64_t PC = 0;             // Instruction address (from ADDRESS index 0)
   uint64_t DataVirtAddr = 0;   // Data virtual address (from ADDRESS index 2)
   uint32_t Latency = 0;        // Total latency in cycles (from COUNTER index 0)
+  // Zero latency and no latency counter are different: the first is an L1 hit,
+  // the second is a record that says nothing about timing.
+  bool HasLatency = false;
   uint16_t DataSource = 0;     // Data source code (from DATA_SOURCE)
+  // Code 0 means L1, so an absent DATA_SOURCE packet would otherwise read as a
+  // record that hit L1.
+  bool HasDataSource = false;
   uint32_t Events = 0;         // Event bitmask (from EVENTS)
   uint32_t OpType = 0;         // Operation type (from OP_TYPE)
   uint64_t ContextID = 0;      // PID/TID (from CONTEXT)
@@ -149,6 +159,10 @@ private:
 /// Decode a data source code to a memory level
 /// Returns: 0=L1, 1=L2, 2=L3, 3=DRAM, 4=Remote, 0xFF=Unknown
 uint8_t decodeDataSource(uint16_t Source);
+
+/// Derive the memory level from the Events bitmask, for implementations that
+/// emit no DATA_SOURCE packet. Same return values as decodeDataSource.
+uint8_t dataSourceFromEvents(uint32_t Events);
 
 /// Check if a data source indicates a cache miss
 bool isCacheMiss(uint32_t Events);

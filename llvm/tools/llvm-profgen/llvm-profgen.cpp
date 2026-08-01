@@ -22,6 +22,8 @@
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/FileSystem.h"
+#include <algorithm>
+#include <array>
 
 static cl::OptionCategory ProfGenCategory("ProfGen Options");
 
@@ -99,6 +101,34 @@ static cl::opt<unsigned> SPETopN(
     cl::desc("Only keep the top N hottest load addresses (0=all)"),
     cl::cat(ProfGenCategory));
 
+/// SPE samples aggregated for one instruction address.
+struct AddrStats {
+  uint64_t TotalCount = 0;
+  uint64_t TotalLatency = 0;
+  uint16_t MaxLatency = 0;
+  // One bucket per sampleprof::LoadProfileEntry::DataSourceType, with unknown
+  // last. A load is served by whatever level happens to hold the line that
+  // time, so the level seen on the last sample says nothing about the load;
+  // what characterizes it is the level that served most of the samples.
+  static constexpr unsigned UnknownBucket = 5;
+  std::array<uint64_t, UnknownBucket + 1> SourceCounts = {};
+
+  static unsigned bucketOf(uint8_t Source) {
+    return Source < UnknownBucket ? Source : UnknownBucket;
+  }
+
+  /// The level that served the most samples, or DS_UNKNOWN if that is the
+  /// unknown bucket.
+  uint8_t dominantSource() const {
+    unsigned Best =
+        std::max_element(SourceCounts.begin(), SourceCounts.end()) -
+        SourceCounts.begin();
+    if (Best == UnknownBucket)
+      return sampleprof::LoadProfileEntry::DS_UNKNOWN;
+    return (uint8_t)Best;
+  }
+};
+
 static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
                            StringRef OutputFile) {
   using namespace llvm;
@@ -134,21 +164,22 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
   //     This maps runtime virtual addresses to binary preferred addresses
   for (const auto &Evt : Reader.getMmap2Events()) {
     StringRef MmapPath(Evt.Filename);
-    // Find the MMAP2 event that matches our binary
-    if (MmapPath.contains(sys::path::filename(BinaryPath)) && (Evt.Prot & 0x4)) {
-      Binary.setBaseAddress(Evt.Addr);
-      Binary.setIsLoadedByMMap(true);
-      break;
-    }
+    if (!MmapPath.contains(sys::path::filename(BinaryPath)) || !(Evt.Prot & 0x4))
+      continue;
+    // A binary can have several executable mappings. canonicalizeVirtualAddress
+    // computes Addr - BaseAddress + PreferredBaseAddress, where the preferred
+    // address is that of the *first text segment*, so BaseAddress is only
+    // meaningful for the mapping of that same segment. Match on the file offset
+    // to pick it, otherwise every symbolized address is off by the difference
+    // between the two segments' file offsets.
+    if (Evt.Pgoff != Binary.getTextSegmentOffset())
+      continue;
+    Binary.setBaseAddress(Evt.Addr);
+    Binary.setIsLoadedByMMap(true);
+    break;
   }
 
   // 4. Aggregate samples by address (convert runtime VA to binary address)
-  struct AddrStats {
-    uint64_t TotalCount = 0;
-    uint64_t TotalLatency = 0;
-    uint16_t MaxLatency = 0;
-    uint8_t DataSource = 0;
-  };
   std::unordered_map<uint64_t, AddrStats> Stats;
   for (const auto &S : Samples) {
     // Convert runtime virtual address to binary preferred address
@@ -157,7 +188,7 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     Stat.TotalCount++;
     Stat.TotalLatency += S.Latency;
     Stat.MaxLatency = std::max(Stat.MaxLatency, S.Latency);
-    Stat.DataSource = S.DataSource;
+    Stat.SourceCounts[AddrStats::bucketOf(S.DataSource)]++;
   }
 
   // 5. Sort by hotness (count * avg_latency)
@@ -203,7 +234,11 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     NameStorage.insert(FuncId.str());
 
     uint32_t LineOffset = FrameVec.back().Location.LineOffset;
-    uint32_t Discriminator = FrameVec.back().Location.Discriminator;
+    // getCachedFrameLocationStack returns the raw DWARF discriminator, but the
+    // consumer (UniversalDataPrefetch::getLoadProfile) keys on the base
+    // discriminator. Decode here so both sides agree.
+    uint32_t Discriminator = ProfileGeneratorBase::getBaseDiscriminator(
+        FrameVec.back().Location.Discriminator, Binary.useFSDiscriminator());
 
     // Create or get FunctionSamples
     SampleContext Context(FuncId);
@@ -218,7 +253,7 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     Entry.Count = Stat.TotalCount;
     Entry.AvgLatency = Stat.TotalLatency / Stat.TotalCount;
     Entry.MaxLatency = Stat.MaxLatency;
-    Entry.DataSource = Stat.DataSource;
+    Entry.DataSource = Stat.dominantSource();
     FS.addLoadProfile(LineOffset, Discriminator, Entry);
 
     errs() << "[SPE] " << FuncId << " off=" << LineOffset

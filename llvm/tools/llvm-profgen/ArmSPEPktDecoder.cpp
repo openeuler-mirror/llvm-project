@@ -165,24 +165,49 @@ ArmSPEPktDecoder::parsePacket() {
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
 
-  // EXTENDED format: (hdr0 & 0xF8) == 0x20
-  // Read header1 for sub-type (alignment, etc.)
-  if ((hdr0 & 0xF8) == 0x20) {
+  // Extended format, 0y001xxxxx. A second header byte names the sub-type, and
+  // the payload length is encoded in that byte rather than the first.
+  if ((hdr0 & 0xE0) == 0x20) {
     if (Cur + 1 >= End) return std::nullopt;
     uint8_t hdr1 = Cur[1];
 
-    // ALIGNMENT (hdr1 == 0x00)
+    // Alignment: padding up to the boundary named by hdr0, which is where the
+    // next packet begins. The packet is that long -- treating it as two bytes
+    // leaves the decoder reading padding as headers for the rest of the buffer.
     if (hdr1 == 0x00) {
+      size_t Align = (size_t)1 << ((hdr0 & 0x0F) + 1);
+      size_t Skip = Align - (startPos & (Align - 1));
+      if ((size_t)(End - Cur) < Skip)
+        return std::nullopt;
       Pkt.Type = ArmSPEPktType::PAD;
-      Cur += 2;
+      Cur += Skip;
       return std::make_pair(Pkt, Cur - Start - startPos);
     }
 
-    // Unknown extended packet
+    // Address and Counter also come in an extended form, which is how indices
+    // above 7 are expressed. Skipping these as two bytes would leave their
+    // payload to be parsed as headers.
+    if ((hdr1 & 0xF8) == 0xB0 || (hdr1 & 0xF8) == 0x98) {
+      bool IsAddr = (hdr1 & 0xF8) == 0xB0;
+      Pkt.Type = IsAddr ? ArmSPEPktType::ADDRESS : ArmSPEPktType::COUNTER;
+      // The index spans both header bytes.
+      Pkt.Index = ((hdr0 & 0x03) << 3) | (hdr1 & 0x07);
+      Cur += 2;
+      auto Payload = readPayload(payloadLen(hdr1));
+      if (!Payload) return std::nullopt;
+      Pkt.Payload = *Payload;
+      if (IsAddr)
+        Pkt.Payload &= (1ULL << 56) - 1;
+      return std::make_pair(Pkt, Cur - Start - startPos);
+    }
+
+    // Not a sub-type this knows. Consuming both header bytes would eat a
+    // payload of unknown length along with them, so resynchronise one byte at
+    // a time instead.
     LLVM_DEBUG(dbgs() << "[ArmSPE] Unknown extended packet hdr0=0x"
                       << format_hex(hdr0, 0, true) << " hdr1=0x" << format_hex(hdr1, 0, true)
                       << "\n");
-    Cur += 2;
+    Cur++;
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
 
@@ -214,16 +239,13 @@ std::optional<ArmSPERecord> ArmSPEPktDecoder::decodeNextRecord() {
       continue;
 
     case ArmSPEPktType::TIMESTAMP:
-      // Timestamp marks the start of a new record
-      if (Rec.IsValid) {
-        // We already have a record — push back the timestamp packet
-        // by rewinding to before this packet
-        Cur -= PktResult->second;
-        return Rec;
-      }
+      // With timestamps enabled a record ends with its Timestamp packet in
+      // place of an End packet, so the timestamp belongs to the record that
+      // just finished rather than the one about to start.
       Rec.Timestamp = Pkt.Payload;
-      Rec.IsValid = true;
-      break;
+      if (!Rec.IsValid)
+        continue; // Nothing yet for it to belong to.
+      return Rec;
 
     case ArmSPEPktType::EVENTS:
       Rec.Events = (uint32_t)Pkt.Payload;
@@ -232,6 +254,7 @@ std::optional<ArmSPERecord> ArmSPEPktDecoder::decodeNextRecord() {
 
     case ArmSPEPktType::DATA_SOURCE:
       Rec.DataSource = (uint16_t)Pkt.Payload;
+      Rec.HasDataSource = true;
       Rec.IsValid = true;
       break;
 
@@ -269,8 +292,10 @@ std::optional<ArmSPERecord> ArmSPEPktDecoder::decodeNextRecord() {
       break;
 
     case ArmSPEPktType::COUNTER:
-      if (Pkt.Index == CNT_TOTAL_LAT)
+      if (Pkt.Index == CNT_TOTAL_LAT) {
         Rec.Latency = (uint32_t)Pkt.Payload;
+        Rec.HasLatency = true;
+      }
       Rec.IsValid = true;
       break;
 
@@ -302,6 +327,22 @@ uint8_t decodeDataSource(uint16_t Source) {
     // Try to infer from events if data source is unknown
     return 0xFF; // Unknown
   }
+}
+
+uint8_t dataSourceFromEvents(uint32_t Events) {
+  // The DATA_SOURCE packet is IMPDEF and some implementations emit none at all
+  // -- the HiSilicon cores this was developed on emit none -- but the Events
+  // packet is architected. The levels are consulted in order, so the outermost
+  // one that reports an access without a miss is where the line came from.
+  if (Events & EV_LLC_MISS)
+    return (Events & EV_REMOTE_ACCESS) ? 4 : 3; // remote, else DRAM
+  if (Events & EV_LLC_ACCESS)
+    return 2; // reached the last-level cache and hit
+  if (Events & EV_L1D_REFILL)
+    return 1; // missed L1 but was served before the LLC
+  if (Events & EV_L1D_ACCESS)
+    return 0;
+  return 0xFF; // no level reported: not a data access, or events disabled
 }
 
 bool isCacheMiss(uint32_t Events) {

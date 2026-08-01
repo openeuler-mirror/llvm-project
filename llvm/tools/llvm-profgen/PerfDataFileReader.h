@@ -121,10 +121,22 @@ private:
   /// Parse MMAP2 record
   bool parseMmap2(const PerfEventHeader &Hdr);
 
+  /// Move to the end of a record whose payload began at RecordStart (the offset
+  /// just past its header). Fails if the record claims to extend past the data
+  /// section, or to end before the fields already consumed.
+  bool seekPastRecord(size_t RecordStart, const PerfEventHeader &Hdr);
+
+  size_t remaining() const { return End > Cur ? (size_t)(End - Cur) : 0; }
+
+  // Sizes below come from the file, so the bound is expressed as a comparison
+  // against the bytes left rather than `Cur + Size > End`: that form overflows
+  // the pointer for a large Size and wraps back below End, letting the read
+  // through.
+
   /// Read raw bytes
   template <typename T>
   bool readRaw(T &Val) {
-    if (Cur + sizeof(T) > End)
+    if (remaining() < sizeof(T))
       return false;
     memcpy(&Val, Cur, sizeof(T));
     Cur += sizeof(T);
@@ -132,7 +144,7 @@ private:
   }
 
   bool readBytes(void *Dst, size_t Size) {
-    if (Cur + Size > End)
+    if (remaining() < Size)
       return false;
     memcpy(Dst, Cur, Size);
     Cur += Size;
@@ -140,7 +152,7 @@ private:
   }
 
   bool skipBytes(size_t Size) {
-    if (Cur + Size > End)
+    if (remaining() < Size)
       return false;
     Cur += Size;
     return true;
@@ -150,9 +162,13 @@ private:
 /// Combined SPE data processor: reads perf.data, decodes SPE packets,
 /// and collects load latency samples
 struct SPESampleInfo {
+  /// Mirrors sampleprof::LoadProfileEntry::DS_UNKNOWN; spelled here so this
+  /// header does not have to pull in SampleProf.h.
+  static constexpr uint8_t DS_UNKNOWN = 0xFF;
+
   uint64_t PC;          // Instruction address
   uint16_t Latency;     // Total latency in cycles
-  uint8_t DataSource;   // Memory level (0=L1, 1=L2, 2=L3, 3=DRAM)
+  uint8_t DataSource;   // Memory level (0=L1, 1=L2, 2=L3, 3=DRAM, 0xFF=unknown)
   uint32_t Cpu;         // CPU number
   uint32_t Tid;         // Thread ID
 };
