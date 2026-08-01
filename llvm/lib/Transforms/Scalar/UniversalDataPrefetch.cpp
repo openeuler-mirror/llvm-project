@@ -265,6 +265,23 @@ struct IndirectAccessInfo {
   /// E.g. [mul idx 16, gep b, ...]
   SmallVector<Instruction *, 8> PostIndexInsts;
 
+  /// The loads among those, i.e. the ones addressed by another load's value
+  /// rather than by the induction variable. They are what makes the chain
+  /// deeper than b[a[i]]. There is no address to advance for one of these, so
+  /// prefetching it means cloning the slice up to it a second time, further
+  /// ahead than the clone that computes the target's address.
+  SmallVector<LoadInst *, 2> DeepLoads;
+
+  /// The whole slice in topological order: what feeds the index loads, the
+  /// index loads, then what they feed.
+  SmallVector<Instruction *, 16> orderedSlice() const {
+    SmallVector<Instruction *, 16> All(PreIndexInsts.begin(),
+                                       PreIndexInsts.end());
+    All.append(IndexLoads.begin(), IndexLoads.end());
+    All.append(PostIndexInsts.begin(), PostIndexInsts.end());
+    return All;
+  }
+
   /// A PHI in the address slice that merges the arms of the branch or switch
   /// deciding between them, and the selects that reproduce it in the single
   /// block the slice is cloned into.
@@ -319,8 +336,16 @@ struct PlacementDecision {
   // the ring's size and the distance are the same number.
   bool UseRingBuffer = false;
 
+  // One entry per Indirect.DeepLoads entry, zero where that load needs no
+  // prefetch of its own. A nonzero one buys a second clone of the slice up to
+  // that load, at that distance.
+  SmallVector<unsigned, 2> DeepDistances;
+
   unsigned numIndexPrefetches() const {
     return count_if(IndexDistances, [](unsigned D) { return D > 0; });
+  }
+  unsigned numDeepPrefetches() const {
+    return count_if(DeepDistances, [](unsigned D) { return D > 0; });
   }
 
   // For DirectionA and Layer 2 partial inlining: callee address slice info
@@ -436,6 +461,8 @@ private:
   bool canUseRingBuffer(const PlacementDecision &P);
   float indexReadCost(const IndirectAccessInfo &Info, ArrayRef<unsigned> Covered);
   bool shouldUseRingBuffer(const PlacementDecision &P);
+  void scheduleSliceDistances(PlacementDecision &P, unsigned n,
+                              unsigned IterTime, unsigned MaxAhead);
 
   // --- Helper functions ---
   void matchDriftedProfiles();
@@ -460,6 +487,9 @@ DelinquentInfo UniversalDataPrefetch::CachedInfo;
 std::unique_ptr<SampleProfileReader> UniversalDataPrefetch::CachedProfileReader;
 std::string UniversalDataPrefetch::CachedProfileFileName;
 LLVMContext *UniversalDataPrefetch::CachedProfileContext = nullptr;
+
+static SmallVector<Instruction *, 16>
+sliceClosure(const IndirectAccessInfo &Info, Value *Upto);
 
 SampleProfileReader *
 UniversalDataPrefetch::getOrCreateProfileReader(LLVMContext &Ctx) {
@@ -2547,6 +2577,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     if (Reached) {
       AfterIndex.insert(I);
       Info.PostIndexInsts.push_back(I);
+      if (auto *LI = dyn_cast<LoadInst>(I))
+        Info.DeepLoads.push_back(LI);
     } else {
       Info.PreIndexInsts.push_back(I);
     }
@@ -2600,35 +2632,11 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
           return P;
         }
 
-        // Each node of the address graph is scheduled from the nodes it feeds:
-        // its value has to have arrived before they run, so its own fetch
-        // starts that many iterations earlier again. Here the graph is one
-        // level of index loads feeding the data load, so the recurrence comes
-        // out as one addition per index load -- but it is per index load, not
-        // one number for all of them: two index arrays with different miss
-        // behaviour want their prefetches at different distances.
-        unsigned n = latencyInIterations(*TargetProfile, IterTime);
-
         // The data prefetch is always worth issuing: reaching &b[...] means
-        // reading a[iv+n], which both codegen paths do ahead of time. Whether
-        // a[] itself needs a prefetch is a separate question per array -- a
-        // sequential index array that fits in cache is the hardware
-        // prefetcher's job.
-        SmallVector<unsigned, 2> IndexLeads(P.Indirect.IndexLoads.size(), 0);
-        for (auto [Idx, IndexLoad] : enumerate(P.Indirect.IndexLoads)) {
-          const LoadProfileEntry *IndexProfile = getLoadProfile(IndexLoad);
-          if (IndexProfile && IndexProfile->isDelinquent(PrefetchMinLatency)) {
-            // The ahead-read of a[iv+n] misses, so it needs covering in turn.
-            // Issuing its prefetch at n would fetch the very line that read is
-            // about to touch, in the same iteration: no lead time at all. It
-            // has to run a further indexLatency's worth of iterations ahead.
-            IndexLeads[Idx] = latencyInIterations(*IndexProfile, IterTime);
-          } else {
-            LLVM_DEBUG(dbgs() << "  Index load in cache (L1/L2), "
-                              << "skipping its prefetch: " << *IndexLoad
-                              << "\n");
-          }
-        }
+        // reading a[iv+n], which both codegen paths do ahead of time. What
+        // covers the reads the clone itself makes is scheduled below, once the
+        // distance it runs at is settled.
+        unsigned n = latencyInIterations(*TargetProfile, IterTime);
 
         unsigned MaxAhead = PrefetchMaxIterationsAhead;
         if (n > MaxAhead) {
@@ -2671,21 +2679,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
           }
         }
 
-        // An index prefetch sits further ahead than the data prefetch, so it is
-        // the one that runs into the limit first. Dropping it leaves the data
-        // prefetch, which is where most of the benefit is.
-        P.IndexDistances.assign(IndexLeads.size(), 0);
-        for (auto [Idx, Lead] : enumerate(IndexLeads)) {
-          if (!Lead)
-            continue;
-          if (n + Lead > MaxAhead) {
-            LLVM_DEBUG(dbgs() << "  Index distance " << (n + Lead) << " > max "
-                              << MaxAhead << ", dropping the prefetch for "
-                              << *P.Indirect.IndexLoads[Idx] << "\n");
-            continue;
-          }
-          P.IndexDistances[Idx] = n + Lead;
-        }
+        scheduleSliceDistances(P, n, IterTime, MaxAhead);
 
         BasicBlock *Preheader = C.L->getLoopPreheader();
         if (!Preheader) {
@@ -2990,6 +2984,21 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
     ComputeCost += computeSliceCostTTI(P.Indirect.PostIndexInsts);
     ComputeCost += sanitizeCost(P.Indirect) + phiSelectCost(P.Indirect);
+
+    // A prefetch for a load further down the chain buys a second clone of the
+    // slice up to that load, which re-runs those instructions and re-reads
+    // those loads -- reads that hit, being what the prefetches scheduled
+    // further ahead again were placed to cover.
+    for (auto [Idx, DeepLoad] : enumerate(P.Indirect.DeepLoads)) {
+      if (Idx >= P.DeepDistances.size() || P.DeepDistances[Idx] == 0)
+        continue;
+      SmallVector<Instruction *, 16> Closure = sliceClosure(
+          P.Indirect, DeepLoad->getPointerOperand()->stripPointerCasts());
+      ComputeCost += computeSliceCostTTI(Closure);
+      CloneLoadCost +=
+          L1LatencyCycles *
+          count_if(Closure, [](Instruction *I) { return isa<LoadInst>(I); });
+    }
     // Clone load doesn't cause IPC degradation (it's a memory op, not ALU).
     // For two-level indirect, the clone load is the main overhead.
     // Use a lower IPC multiplier (3x) for ALU instructions since the
@@ -3065,6 +3074,16 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     Cost += phiSelectCost(Info) - Info.PhiSelects.size();
     // Each index prefetch is an address and a call of its own.
     Cost += 2 * P.numIndexPrefetches();
+    // A prefetch for a load further down the chain is not one address away: it
+    // is the slice up to that load built a second time, plus the call.
+    for (auto [Idx, DeepLoad] : enumerate(Info.DeepLoads)) {
+      if (Idx >= P.DeepDistances.size() || P.DeepDistances[Idx] == 0)
+        continue;
+      Cost +=
+          sliceClosure(Info, DeepLoad->getPointerOperand()->stripPointerCasts())
+              .size() +
+          1;
+    }
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     Cost += P.CalleeSlice->Slice.size();
   }
@@ -3191,6 +3210,131 @@ bool UniversalDataPrefetch::shouldUseRingBuffer(const PlacementDecision &P) {
   LLVM_DEBUG(dbgs() << "  [RingBuffer] demand read of the index array costs "
                     << DemandCost << " cycles, the ring " << RingCost << "\n");
   return DemandCost > RingCost;
+}
+
+/// The instructions of \p Info's address slice that \p Upto is computed from,
+/// itself included, in the slice's own order.
+static SmallVector<Instruction *, 16>
+sliceClosure(const IndirectAccessInfo &Info, Value *Upto) {
+  SmallPtrSet<const Value *, 16> Needed;
+  Needed.insert(Upto);
+
+  // The slice is in topological order, so walking it backwards reaches every
+  // instruction after everything that reads it.
+  SmallVector<Instruction *, 16> Out;
+  for (Instruction *I : reverse(Info.orderedSlice())) {
+    if (!Needed.count(I))
+      continue;
+    Out.push_back(I);
+    for (Value *Op : I->operands())
+      Needed.insert(Op);
+    // A PHI is rebuilt as a chain of selects, which reads what the terminator
+    // deciding between the arms tested. That is not an operand of the PHI.
+    if (auto *PN = dyn_cast<PHINode>(I))
+      if (auto It = Info.PhiSelects.find(PN); It != Info.PhiSelects.end())
+        Needed.insert(It->second.Cond);
+  }
+  std::reverse(Out.begin(), Out.end());
+  return Out;
+}
+
+/// Which loads of \p Info's slice each of its values was computed from.
+static DenseMap<const Value *, SmallPtrSet<const LoadInst *, 2>>
+sliceLoadSources(const IndirectAccessInfo &Info) {
+  DenseMap<const Value *, SmallPtrSet<const LoadInst *, 2>> Feeds;
+  for (Instruction *I : Info.orderedSlice()) {
+    SmallPtrSet<const LoadInst *, 2> From;
+    auto Take = [&](Value *V) {
+      if (auto *LI = dyn_cast<LoadInst>(V))
+        From.insert(LI);
+      if (auto It = Feeds.find(V); It != Feeds.end())
+        From.insert(It->second.begin(), It->second.end());
+    };
+    for (Value *Op : I->operands())
+      Take(Op);
+    if (auto *PN = dyn_cast<PHINode>(I))
+      if (auto It = Info.PhiSelects.find(PN); It != Info.PhiSelects.end())
+        Take(It->second.Cond);
+    Feeds[I] = std::move(From);
+  }
+  return Feeds;
+}
+
+/// Give every load in the address slice that misses a prefetch of its own, and
+/// say how far ahead each one runs.
+///
+/// The clone that reaches the target's address runs \p n iterations ahead and
+/// reads every load in the slice there. Covering one of those reads means
+/// issuing its prefetch a further latency's worth of iterations ahead again:
+/// issuing it at \p n would fetch the very line the clone is about to touch, in
+/// the same iteration, with no lead time at all.
+///
+/// A load addressed by another load's value has no address to advance, so the
+/// prefetch covering it is a second clone of the slice, and that clone reads the
+/// loads under it at its own distance rather than at \p n. Each load is
+/// therefore scheduled from the loads it feeds, deepest first, which is what
+/// lets a chain of any depth resolve rather than only b[a[i]].
+void UniversalDataPrefetch::scheduleSliceDistances(PlacementDecision &P,
+                                                   unsigned n,
+                                                   unsigned IterTime,
+                                                   unsigned MaxAhead) {
+  const IndirectAccessInfo &Info = P.Indirect;
+  P.IndexDistances.assign(Info.IndexLoads.size(), 0);
+  P.DeepDistances.assign(Info.DeepLoads.size(), 0);
+
+  // How far ahead the furthest clone that reads each load runs. Every load in
+  // the slice is read by the clone computing the target's address, and one
+  // that feeds a load given a clone of its own is read further ahead by that.
+  DenseMap<const LoadInst *, unsigned> ReadAt;
+  for (LoadInst *LI : Info.IndexLoads)
+    ReadAt[LI] = n;
+  for (LoadInst *LI : Info.DeepLoads)
+    ReadAt[LI] = n;
+
+  auto lead = [&](LoadInst *LI) -> unsigned {
+    const LoadProfileEntry *E = getLoadProfile(LI);
+    if (E && E->isDelinquent(PrefetchMinLatency))
+      return latencyInIterations(*E, IterTime);
+    LLVM_DEBUG(dbgs() << "  Slice load stays in cache, no prefetch for it: "
+                      << *LI << "\n");
+    return 0;
+  };
+  auto place = [&](LoadInst *LI, unsigned &Slot) -> bool {
+    unsigned Lead = lead(LI);
+    if (!Lead)
+      return false;
+    // A prefetch for a load in the slice sits further ahead than the data
+    // prefetch, so it is the one that runs into the limit first. Dropping it
+    // leaves the data prefetch, which is where most of the benefit is.
+    if (ReadAt[LI] + Lead > MaxAhead) {
+      LLVM_DEBUG(dbgs() << "  Distance " << (ReadAt[LI] + Lead) << " > max "
+                        << MaxAhead << ", dropping the prefetch for " << *LI
+                        << "\n");
+      return false;
+    }
+    Slot = ReadAt[LI] + Lead;
+    return true;
+  };
+
+  // The ring buffer carries the index array's values rather than cloning the
+  // slice, and does not know how to make the further clone a deep load's
+  // prefetch needs.
+  if (!P.UseRingBuffer) {
+    DenseMap<const Value *, SmallPtrSet<const LoadInst *, 2>> Feeds =
+        sliceLoadSources(Info);
+    // Deepest first, so that a load's distance is settled before the loads
+    // feeding it are told how far ahead its clone will read them.
+    for (unsigned Idx = Info.DeepLoads.size(); Idx-- > 0;) {
+      LoadInst *DeepLoad = Info.DeepLoads[Idx];
+      if (!place(DeepLoad, P.DeepDistances[Idx]))
+        continue;
+      for (const LoadInst *Under : Feeds[DeepLoad->getPointerOperand()])
+        ReadAt[Under] = std::max(ReadAt[Under], P.DeepDistances[Idx]);
+    }
+  }
+
+  for (auto [Idx, IndexLoad] : enumerate(Info.IndexLoads))
+    place(IndexLoad, P.IndexDistances[Idx]);
 }
 
 // Generate prefetch code using a ring buffer for two-level indirect (b[a[i]]).
@@ -3568,7 +3712,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   // The data prefetch, plus one per index load that was scheduled a lead of
   // its own. An index prefetch whose address will not expand is dropped from
   // the count below.
-  unsigned Needed = 1 + P.numIndexPrefetches();
+  unsigned Needed = 1 + P.numIndexPrefetches() + P.numDeepPrefetches();
 
   LLVM_DEBUG({
     dbgs() << "[UniversalPrefetch] === Step 6: Indirect Code Generation ===\n";
@@ -3609,10 +3753,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     return false;
   }
 
-  // Compute advanced IV value: iv + (k+n) * step
-  Constant *OffsetVal = ConstantInt::getSigned(
-      IVTy, Info.PositiveStep ? (int64_t)n * Info.Step
-                               : -(int64_t)n * Info.Step);
   // Boundary check: clamp to bound
   // bound = EndVal - Step (for positive step) or EndVal + Step (for negative)
   // Without a bound there is no clamp, which the prefetch itself survives --
@@ -3626,87 +3766,59 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     return false;
   }
 
-  Value *SafeIV;
+  Value *Bound = nullptr;
   if (HasBound) {
-    Value *Bound = nullptr;
-    {
-      IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
-      Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
-      Bound = Info.PositiveStep
-                  ? PreBuilder.CreateSub(EndVal, StepC, "loop_bound")
-                  : PreBuilder.CreateAdd(EndVal, StepC, "loop_bound");
+    IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
+    Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+    Bound = Info.PositiveStep
+                ? PreBuilder.CreateSub(EndVal, StepC, "loop_bound")
+                : PreBuilder.CreateAdd(EndVal, StepC, "loop_bound");
+    LLVM_DEBUG(dbgs() << "  Bound: " << *Bound << "\n");
+  }
+
+  // Rebuild the part of the address slice that \p Upto is computed from, on an
+  // induction variable \p Distance iterations ahead of where the loop has got
+  // to, and hand back the clone of \p Upto. Called once per distance the
+  // schedule asks for: the addresses at two different distances have no
+  // instruction in common beyond the induction variable itself.
+  auto cloneUpto = [&](Value *Upto, unsigned Distance,
+                       StringRef Suffix) -> Value * {
+    Constant *OffsetVal = ConstantInt::getSigned(
+        IVTy, Info.PositiveStep ? (int64_t)Distance * Info.Step
+                                : -(int64_t)Distance * Info.Step);
+    Value *SafeIV =
+        HasBound ? clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep,
+                                   Builder)
+                 : Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
+    LLVM_DEBUG(dbgs() << "  Advanced IV for " << Distance
+                      << " iterations ahead: " << *SafeIV << "\n");
+
+    DenseMap<Value *, Value *> VMap;
+    VMap[IV] = SafeIV;
+    for (Instruction *I : sliceClosure(Info, Upto)) {
+      Value *Clone = cloneSliceInst(I, Info, VMap, Builder, Suffix);
+      if (!Clone)
+        return nullptr;
+      // A load whose address did not move reads what the loop is reading now,
+      // which is neither the address wanted nor worth the read.
+      if (isa<LoadInst>(I) &&
+          cast<LoadInst>(Clone)->getPointerOperand() ==
+              cast<LoadInst>(I)->getPointerOperand()) {
+        LLVM_DEBUG(dbgs() << "  Slice load's address did not advance: " << *I
+                          << "\n");
+        return nullptr;
+      }
+      LLVM_DEBUG(dbgs() << "  Cloned: " << *Clone << "\n");
     }
+    return VMap.lookup(Upto);
+  };
 
-    SafeIV = clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep, Builder);
-
-    LLVM_DEBUG(dbgs() << "  Bound: " << *Bound << "\n"
-                      << "  SafeIV: " << *SafeIV << "\n");
-  } else {
-    SafeIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
-    LLVM_DEBUG(dbgs() << "  Skipping boundary check (EndVal not available)\n"
-                      << "  SafeIV (no clamp): " << *SafeIV << "\n");
-  }
-
-  // Clone PreIndexInsts: replace IV with SafeIV
-  DenseMap<Value *, Value *> VMap;
-  VMap[IV] = SafeIV;
-
-  for (Instruction *I : Info.PreIndexInsts) {
-    Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".pref");
-    if (!Clone) {
-      ++NumSkippedSafety;
-      return false;
-    }
-    LLVM_DEBUG(dbgs() << "  Cloned pre-index: " << *Clone << "\n");
-  }
-
-  // Clone the index loads onto the advanced addresses the pre-index clones
-  // just computed, then everything that reads them.
-  for (LoadInst *IndexLoad : Info.IndexLoads) {
-    Value *OrigIndexPtr = IndexLoad->getPointerOperand();
-    Value *NewIndexPtr = VMap.lookup(OrigIndexPtr);
-    if (!NewIndexPtr) {
-      Value *Stripped = OrigIndexPtr->stripPointerCasts();
-      if (auto *StrippedInst = dyn_cast<Instruction>(Stripped))
-        NewIndexPtr = VMap.lookup(StrippedInst);
-    }
-
-    if (!NewIndexPtr || NewIndexPtr == OrigIndexPtr) {
-      LLVM_DEBUG(dbgs() << "  Cannot find transformed index load pointer\n");
-      ++NumSkippedSafety;
-      return false;
-    }
-
-    LoadInst *ClonedIndexLoad = cast<LoadInst>(IndexLoad->clone());
-    ClonedIndexLoad->setDebugLoc(DebugLoc());
-    ClonedIndexLoad->setOperand(0, NewIndexPtr);
-    Builder.Insert(ClonedIndexLoad, IndexLoad->getName() + ".pref");
-    VMap[IndexLoad] = ClonedIndexLoad;
-    LLVM_DEBUG(dbgs() << "  Cloned index load: " << *ClonedIndexLoad << "\n");
-  }
-
-  for (Instruction *I : Info.PostIndexInsts) {
-    Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".pref");
-    if (!Clone) {
-      ++NumSkippedSafety;
-      return false;
-    }
-    LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
-  }
-
-  // The data prefetch address is the result of the last cloned instruction
-  // in PostIndexInsts (which computes &b[a[iv+n]*16]).
-  // If PostIndexInsts is empty, the data address is ClonedIndexLoad itself
-  // (e.g., b[a[i]] where b is the same as a).
-  Value *DataPrefetchAddr = nullptr;
-  if (!Info.PostIndexInsts.empty()) {
-    DataPrefetchAddr = VMap.lookup(Info.PostIndexInsts.back());
-  }
-  if (!DataPrefetchAddr) {
-    // The target load's pointer is directly the index load or a simple GEP
-    Value *TargetPtr = C.Load->getPointerOperand()->stripPointerCasts();
-    DataPrefetchAddr = VMap.lookup(TargetPtr);
-  }
+  // The target load's own pointer computation is the end of the slice, which is
+  // why it belongs in the slice rather than outside it.
+  Value *DataAddrSrc = Info.PostIndexInsts.empty()
+                           ? C.Load->getPointerOperand()->stripPointerCasts()
+                           : Info.PostIndexInsts.back();
+  Value *DataPrefetchAddr = cloneUpto(DataAddrSrc, n, ".pref");
   if (!DataPrefetchAddr) {
     LLVM_DEBUG(dbgs() << "  Cannot determine data prefetch address\n");
     ++NumSkippedSafety;
@@ -3734,7 +3846,36 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   LLVM_DEBUG(dbgs() << "  Inserted data prefetch: " << *DataPrefetch << "\n");
 
   // ========================================================================
-  // Part 2: Index prefetches, one per index load that was scheduled a distance
+  // Part 2: Prefetches for the loads further down the chain, working outwards
+  // from the target. Their address is not affine, so unlike an index prefetch
+  // each one needs the slice up to it built again, at its own distance.
+  // ========================================================================
+  for (auto [Idx, DeepLoad] : enumerate(Info.DeepLoads)) {
+    unsigned D = P.DeepDistances[Idx];
+    if (D == 0)
+      continue;
+
+    Value *Addr = cloneUpto(DeepLoad->getPointerOperand()->stripPointerCasts(),
+                            D, ".deep");
+    if (!Addr || !Addr->getType()->isPointerTy()) {
+      LLVM_DEBUG(dbgs() << "  Cannot reach the address of " << *DeepLoad
+                        << " at distance " << D << "\n");
+      --Needed;
+      continue;
+    }
+
+    Value *Ptr =
+        Builder.CreatePointerBitCastOrAddrSpaceCast(Addr, Builder.getPtrTy());
+    CallInst *DeepPrefetch = Builder.CreateCall(
+        PrefetchFunc,
+        {Ptr, Builder.getInt32(0), Builder.getInt32(3), Builder.getInt32(1)});
+
+    LLVM_DEBUG(dbgs() << "  Inserted deep prefetch (d=" << D
+                      << "): " << *DeepPrefetch << "\n");
+  }
+
+  // ========================================================================
+  // Part 3: Index prefetches, one per index load that was scheduled a distance
   // of its own. No boundary check is needed: llvm.prefetch does not fault.
   // These come after the data prefetch so that a candidate abandoned above
   // leaves nothing behind.
@@ -3987,10 +4128,19 @@ bool UniversalDataPrefetch::run() {
     }
 
     // A schedule that is more than what is left of the allowance is not simply
-    // turned away. The index prefetches sit further ahead and are the larger
-    // part of what the candidate costs, and giving them up leaves the data
-    // prefetch, which is where most of the benefit was; so ask again without
-    // them before giving up on the candidate.
+    // turned away. The prefetches covering the address slice sit further ahead
+    // and are the larger part of what the candidate costs, and giving them up
+    // leaves the data prefetch, which is where most of the benefit was; so ask
+    // again without them before giving up on the candidate. The ones for the
+    // loads deeper down go first: each of those is a whole second clone of the
+    // slice, where an index prefetch is one address and a call.
+    if (estimateHotPathCost(P) > Budget && P.numDeepPrefetches() > 0) {
+      LLVM_DEBUG(dbgs() << "  Does not fit in " << Budget
+                        << " instructions; retrying without the prefetches for "
+                           "the deeper loads\n");
+      P.DeepDistances.assign(P.DeepDistances.size(), 0);
+    }
+
     if (estimateHotPathCost(P) > Budget && P.numIndexPrefetches() > 0) {
       LLVM_DEBUG(dbgs() << "  Does not fit in " << Budget
                         << " instructions; retrying without the index "
