@@ -265,12 +265,20 @@ struct IndirectAccessInfo {
   /// E.g. [mul idx 16, gep b, ...]
   SmallVector<Instruction *, 8> PostIndexInsts;
 
-  /// A PHI in the address slice that merges the two arms of a diamond, and the
-  /// select that reproduces it in the single block the slice is cloned into.
+  /// A PHI in the address slice that merges the arms of the branch or switch
+  /// deciding between them, and the selects that reproduce it in the single
+  /// block the slice is cloned into.
   struct SelectRecipe {
+    /// What that terminator tests: a branch's i1 condition, or a switch's
+    /// operand.
     Value *Cond;
-    Value *TrueVal;
-    Value *FalseVal;
+    struct Arm {
+      /// The value of \p Cond this arm is taken on. The last arm is what the
+      /// chain of selects falls through to, so its own is never read.
+      Constant *Case;
+      Value *Val;
+    };
+    SmallVector<Arm, 4> Arms;
   };
   DenseMap<const PHINode *, SelectRecipe> PhiSelects;
 
@@ -1982,19 +1990,19 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
 
 // The address slice is cloned into a single block, so a PHI in it has nowhere
 // to put its incoming edges. That is not a reason to give up on the load: a PHI
-// merging the two arms of a diamond is a value the arms' condition selects
-// between, and a select computes the same value in one block. SimplifyCFG
-// leaves these behind whenever an arm costs more than an instruction or two, so
-// an index computed under an `if` reaches this pass as a PHI rather than as the
-// select it is equivalent to.
+// merging arms is a value the terminator deciding between them selects, and a
+// chain of selects computes the same value in one block. SimplifyCFG leaves
+// these behind whenever an arm costs more than an instruction or two, so an
+// index computed under an `if` or a `switch` reaches this pass as a PHI rather
+// than as the selects it is equivalent to.
 //
-// The rewrite is only sound for a genuine diamond, where the branch that
-// decides which arm ran is the one immediately dominating the join. Anything
-// else -- a merge of two paths from different branches, a loop-carried PHI --
-// would need the paths' conditions reconstructed, which is a different problem.
+// The rewrite is only sound where the terminator that decides which arm ran is
+// the one immediately dominating the join. Anything else -- a merge of paths
+// from different branches, a loop-carried PHI -- would need the paths'
+// conditions reconstructed, which is a different problem.
 bool UniversalDataPrefetch::buildPhiSelectRecipe(
     PHINode *PN, Loop *L, IndirectAccessInfo::SelectRecipe &R) {
-  if (PN->getNumIncomingValues() != 2)
+  if (PN->getNumIncomingValues() < 2)
     return false;
   if (L->getHeader() == PN->getParent())
     return false;
@@ -2003,28 +2011,72 @@ bool UniversalDataPrefetch::buildPhiSelectRecipe(
   if (!Node || !Node->getIDom())
     return false;
   BasicBlock *IDom = Node->getIDom()->getBlock();
-  auto *BI = dyn_cast<BranchInst>(IDom->getTerminator());
-  if (!BI || !BI->isConditional() || !L->contains(IDom))
+  if (!L->contains(IDom))
     return false;
 
-  BasicBlockEdge TrueEdge(IDom, BI->getSuccessor(0));
-  BasicBlockEdge FalseEdge(IDom, BI->getSuccessor(1));
-  Value *TrueVal = nullptr, *FalseVal = nullptr;
-  for (unsigned I = 0; I != 2; ++I) {
-    BasicBlock *Pred = PN->getIncomingBlock(I);
-    Value *Val = PN->getIncomingValue(I);
-    if (DT->dominates(TrueEdge, Pred) && !TrueVal)
-      TrueVal = Val;
-    else if (DT->dominates(FalseEdge, Pred) && !FalseVal)
-      FalseVal = Val;
-    else
+  // The deciding terminator's successors, each with the value of the operand it
+  // is reached on. The last is what the chain falls through to and needs none.
+  SmallVector<std::pair<BasicBlock *, Constant *>, 4> Edges;
+  if (auto *BI = dyn_cast<BranchInst>(IDom->getTerminator())) {
+    if (!BI->isConditional())
       return false;
+    R.Cond = BI->getCondition();
+    Edges.push_back({BI->getSuccessor(0), ConstantInt::getTrue(BI->getContext())});
+    Edges.push_back({BI->getSuccessor(1), nullptr});
+  } else if (auto *SI = dyn_cast<SwitchInst>(IDom->getTerminator())) {
+    R.Cond = SI->getCondition();
+    for (auto Case : SI->cases())
+      Edges.push_back({Case.getCaseSuccessor(), Case.getCaseValue()});
+    Edges.push_back({SI->getDefaultDest(), nullptr});
+  } else {
+    return false;
   }
-  if (!TrueVal || !FalseVal)
+
+  // A successor reached on more than one value would need those values or-ed
+  // together to decide it, which is more code than testing one at a time.
+  SmallPtrSet<BasicBlock *, 4> Seen;
+  for (auto &E : Edges)
+    if (!Seen.insert(E.first).second)
+      return false;
+
+  SmallVector<bool, 4> Covered(PN->getNumIncomingValues(), false);
+  for (auto &E : Edges) {
+    BasicBlockEdge Edge(IDom, E.first);
+    Value *Val = nullptr;
+    for (unsigned I = 0, N = PN->getNumIncomingValues(); I != N; ++I) {
+      if (!DT->dominates(Edge, PN->getIncomingBlock(I)))
+        continue;
+      // Two paths off one arm carrying different values means a further branch
+      // inside it whose own join was never made, so this PHI is not the merge
+      // of the arms it looks like.
+      if (Val && Val != PN->getIncomingValue(I))
+        return false;
+      Val = PN->getIncomingValue(I);
+      Covered[I] = true;
+    }
+    // An arm that does not reach the join says nothing about the value here:
+    // control arriving means it was not the arm taken, so it leaves the chain.
+    if (Val)
+      R.Arms.push_back({E.second, Val});
+  }
+
+  // An incoming edge under none of the arms is one reachable whichever arm ran,
+  // which the chain has no way to express.
+  if (R.Arms.size() < 2 || !all_of(Covered, [](bool C) { return C; }))
     return false;
 
-  R = {BI->getCondition(), TrueVal, FalseVal};
   return true;
+}
+
+/// The i1 deciding \p A, given the value \p Cond the deciding terminator tests.
+/// A condition compared against true is that condition, which is what keeps a
+/// two-armed branch at the one select it always needed.
+static Value *armPredicate(IRBuilder<> &Builder, Value *Cond,
+                           const IndirectAccessInfo::SelectRecipe::Arm &A,
+                           const Twine &Name) {
+  if (Cond->getType()->isIntegerTy(1) && A.Case->isOneValue())
+    return Cond;
+  return Builder.CreateICmpEQ(Cond, A.Case, Name);
 }
 
 /// Whether \p I is a division the clone can be made to run without trapping by
@@ -2116,7 +2168,7 @@ static Value *sanitizeDivisor(Value *D, unsigned Opcode, IRBuilder<> &Builder) {
 
 // Clone one instruction of the address slice into the block the prefetch is
 // being built in, substituting the values already rebuilt there. A PHI becomes
-// the select its diamond is equivalent to.
+// the chain of selects its arms are equivalent to.
 Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
                                              const IndirectAccessInfo &Info,
                                              DenseMap<Value *, Value *> &VMap,
@@ -2132,8 +2184,17 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
     if (It == Info.PhiSelects.end())
       return nullptr;
     const auto &R = It->second;
-    Value *Sel = Builder.CreateSelect(Remap(R.Cond), Remap(R.TrueVal),
-                                      Remap(R.FalseVal), PN->getName() + Suffix);
+    // Built from the fall-through arm back to the first, so that the first arm
+    // tested is the outermost select and the one the address is taken from.
+    Value *Cond = Remap(R.Cond);
+    Value *Sel = Remap(R.Arms.back().Val);
+    for (const auto &A : reverse(ArrayRef(R.Arms).drop_back())) {
+      Value *Pred =
+          armPredicate(Builder, Cond, A, PN->getName() + ".case" + Suffix);
+      Sel = Builder.CreateSelect(Pred, Remap(A.Val), Sel,
+                                 PN->getName() + ".arm" + Suffix);
+    }
+    cast<Instruction>(Sel)->setName(PN->getName() + Suffix);
     VMap[I] = Sel;
     LLVM_DEBUG(dbgs() << "  Flattened slice PHI to: " << *Sel << "\n");
     return Sel;
@@ -2266,12 +2327,12 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         // of the address computation and would only be cloned dead.
         if (isLoopIV(PN))
           continue;
-        // Any other PHI merges the two arms of a diamond. The condition
-        // deciding between them is not one of its operands but is needed to
-        // rebuild it as a select, so pull it into the slice too.
+        // Any other PHI merges the arms of a branch or a switch. What that
+        // terminator tests is not one of the PHI's operands but is needed to
+        // rebuild it as selects, so pull it into the slice too.
         IndirectAccessInfo::SelectRecipe R;
         if (!buildPhiSelectRecipe(PN, L, R)) {
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] PHI is not a diamond join: "
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] PHI is not an arm merge: "
                             << *PN << "\n");
           return false;
         }
@@ -2318,7 +2379,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         }
       }
       // Not an induction variable. It stays in the slice only if the DFS
-      // recognised it as a diamond join and recorded how to rebuild it.
+      // recognised it as an arm merge and recorded how to rebuild it.
       if (Info.PhiSelects.count(PN))
         continue;
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I
@@ -2414,13 +2475,13 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
                         << "\n");
     }
 
-  // Flattening a diamond runs both arms. The slice is speculative to begin
+  // Flattening a merge runs every arm. The slice is speculative to begin
   // with, but its safety rests on every address in it being an affine function
   // of the clamped induction variable -- an address the loop itself visits. An
   // arm's instructions carry no such guarantee: the branch is there precisely
-  // because one side is not always valid, so a load under it may fault when the
-  // other side was taken, and no clamp here can bound where it reads. Only arms
-  // that cannot fault may be flattened. Everything on the path to the load
+  // because one arm is not always valid, so a load under it may fault when
+  // another arm was taken, and no clamp here can bound where it reads. Only
+  // arms that cannot fault may be flattened. Everything on the path to the load
   // dominates its block; the arms are exactly what does not.
   if (!Info.PhiSelects.empty()) {
     for (Instruction *I : PostOrder) {
@@ -2472,8 +2533,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     bool Reached = any_of(I->operands(), [&](const Use &U) {
       return AfterIndex.count(dyn_cast<Instruction>(U.get()));
     });
-    // A rebuilt diamond also reads the condition, which is not an operand of
-    // the PHI it replaces.
+    // A rebuilt merge also reads what the terminator tested, which is not an
+    // operand of the PHI it replaces.
     if (!Reached)
       if (auto *PN = dyn_cast<PHINode>(I)) {
         auto It = Info.PhiSelects.find(PN);
@@ -2842,6 +2903,23 @@ unsigned UniversalDataPrefetch::computeSliceCostTTI(
   return TotalCost;
 }
 
+/// What rebuilding the slice's PHIs adds. TTI prices a PHI at nothing, which is
+/// right where it stays a PHI and wrong here: it becomes a select per arm, and
+/// a compare with it wherever the arm is one of a switch's rather than the one
+/// side of a branch condition.
+static unsigned phiSelectCost(const IndirectAccessInfo &Info) {
+  unsigned Cost = 0;
+  for (const auto &KV : Info.PhiSelects) {
+    const auto &R = KV.second;
+    unsigned Tested = R.Arms.size() - 1;
+    Cost += Tested;
+    bool IsBranch = R.Cond->getType()->isIntegerTy(1) && Tested == 1;
+    if (!IsBranch)
+      Cost += Tested;
+  }
+  return Cost;
+}
+
 /// What the operand guards add to the slice: for a divisor, a compare and a
 /// select, plus the add that folds signed division's second trapping value onto
 /// the first; for an address, a subtract, a compare and a select.
@@ -2909,7 +2987,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // Use TTI cost for the computation instructions
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
     ComputeCost += computeSliceCostTTI(P.Indirect.PostIndexInsts);
-    ComputeCost += sanitizeCost(P.Indirect);
+    ComputeCost += sanitizeCost(P.Indirect) + phiSelectCost(P.Indirect);
     // Clone load doesn't cause IPC degradation (it's a memory op, not ALU).
     // For two-level indirect, the clone load is the main overhead.
     // Use a lower IPC multiplier (3x) for ALU instructions since the
@@ -2923,7 +3001,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // TTI RecipThroughput returns 1 for most ALU ops, but real cost includes
     // pipeline stalls, instruction cache pressure, register pressure, etc.
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
-    ComputeCost += sanitizeCost(P.Indirect);
+    ComputeCost += sanitizeCost(P.Indirect) + phiSelectCost(P.Indirect);
     Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     // Partial inlining (Layer 2 or Direction A): TTI-based cost
@@ -2981,6 +3059,8 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     const IndirectAccessInfo &Info = P.Indirect;
     Cost += Info.PreIndexInsts.size() + Info.PostIndexInsts.size() +
             Info.IndexLoads.size();
+    // A PHI in the slice is counted once above and rebuilt as more than one.
+    Cost += phiSelectCost(Info) - Info.PhiSelects.size();
     // Each index prefetch is an address and a call of its own.
     Cost += 2 * P.numIndexPrefetches();
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
