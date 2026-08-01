@@ -14,11 +14,11 @@
 ; RUN:     --function=gather:2:200:10000 --function=gather:3:400:10000
 ; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
-; RUN:     -prefetch-distance-factor=1.0 -prefetch-max-iterations-ahead=256 \
+; RUN:     -prefetch-distance-factor=1.0 \
 ; RUN:     -S < %s | FileCheck %s --check-prefix=CLONE
 ; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-use-ring-buffer=true -prefetch-max-miss-density=0 \
-; RUN:     -prefetch-distance-factor=1.0 -prefetch-max-iterations-ahead=256 \
+; RUN:     -prefetch-distance-factor=1.0 \
 ; RUN:     -S < %s | FileCheck %s --check-prefix=RING
 
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"

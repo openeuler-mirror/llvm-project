@@ -133,11 +133,28 @@ static cl::opt<float> PrefetchMaxMissDensity(
              "by any single load's latency, so prefetches only add pressure. "
              "Set to 0 to disable the filter."));
 
+// How far ahead a prefetch can usefully run is bounded by what the cache holds:
+// the lines between a prefetch and the load that consumes it have to stay
+// resident for the whole distance, and once that working set outgrows the cache
+// the line is evicted before the demand load arrives -- the prefetch then costs
+// an instruction, a memory request, and the eviction of something else. The
+// footprint is one line per iteration of distance, so the bound is a line
+// count; a single stream is not entitled to the whole cache, and 256 lines is a
+// quarter of a 64 KiB L1D.
+//
+// The target's MaxPrefetchIterationsAhead is deliberately not consulted. It
+// bounds PrefetchDistance / LoopSize in the heuristic LoopDataPrefetch pass,
+// which makes it a restatement of "do not prefetch in loops with fewer than N
+// instructions per iteration" -- a miss-density guard, and this pass makes that
+// judgement separately, from measured data. At the value AArch64 cores set (8)
+// it would reject every distance a DRAM-latency profile implies.
 static cl::opt<unsigned> PrefetchMaxIterationsAhead(
-    "prefetch-max-iterations-ahead", cl::init(0), cl::Hidden,
-    cl::desc("Maximum prefetch iterations ahead (0 = use TTI default). "
-             "When > 0, overrides the target's MaxPrefetchIterationsAhead "
-             "to allow larger prefetch distances for high-latency loads."));
+    "prefetch-max-iterations-ahead", cl::init(256), cl::Hidden,
+    cl::desc("Cap on how many iterations ahead a prefetch may run. A larger "
+             "computed distance is reduced to this rather than the load being "
+             "skipped: the cap is the point where the prefetched line starts "
+             "being evicted before use, so it is also the best distance still "
+             "available."));
 
 static cl::opt<unsigned> PrefetchMinShortLoopDistance(
     "prefetch-min-short-loop-distance", cl::init(2), cl::Hidden,
@@ -1931,9 +1948,14 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
           }
         }
 
-        unsigned MaxAhead = PrefetchMaxIterationsAhead > 0
-                                ? PrefetchMaxIterationsAhead
-                                : TTI->getMaxPrefetchIterationsAhead();
+        unsigned MaxAhead = PrefetchMaxIterationsAhead;
+        if (n > MaxAhead) {
+          LLVM_DEBUG(dbgs() << "  Data distance " << n << " capped at "
+                            << MaxAhead << "\n");
+          n = MaxAhead;
+          if (k)
+            k = n + IndexLead;
+        }
 
         // Fit the distance to the trip count before the ring is sized, so that
         // the power-of-two rounding below applies to the result rather than
@@ -1970,13 +1992,6 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
             LLVM_DEBUG(dbgs() << "  Ring buffer: distance " << Before
                               << " rounded to " << n << "\n");
           }
-        }
-
-        if (n > MaxAhead) {
-          LLVM_DEBUG(dbgs() << "  Data distance " << n << " > max "
-                            << MaxAhead << ", skipping\n");
-          ++NumSkippedDistance;
-          return P;
         }
 
         // The index prefetch sits further ahead than the data prefetch, so it
@@ -2074,15 +2089,10 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       return P;
     }
 
-    unsigned MaxAhead = PrefetchMaxIterationsAhead > 0
-                            ? PrefetchMaxIterationsAhead
-                            : TTI->getMaxPrefetchIterationsAhead();
-    LLVM_DEBUG(dbgs() << "  [findPlacement] MaxAhead=" << MaxAhead << "\n");
-    if (Distance > MaxAhead) {
-      LLVM_DEBUG(dbgs() << "    Distance " << Distance << " > max "
-                        << MaxAhead << ", skipping\n");
-      ++NumSkippedDistance;
-      return P;
+    if (Distance > PrefetchMaxIterationsAhead) {
+      LLVM_DEBUG(dbgs() << "  [findPlacement] Distance " << Distance
+                        << " capped at " << PrefetchMaxIterationsAhead << "\n");
+      Distance = PrefetchMaxIterationsAhead;
     }
 
     LLVM_DEBUG(dbgs() << "  [findPlacement] TripCount="
@@ -3173,14 +3183,10 @@ bool UniversalDataPrefetch::run() {
         ++NumSkippedDistance;
         continue;
       }
-      unsigned MaxAhead = PrefetchMaxIterationsAhead > 0
-                              ? PrefetchMaxIterationsAhead
-                              : TTI->getMaxPrefetchIterationsAhead();
-      if (Distance > MaxAhead) {
-        LLVM_DEBUG(dbgs() << "  Layer 2: distance " << Distance << " > max "
-                          << MaxAhead << ", skipping\n");
-        ++NumSkippedDistance;
-        continue;
+      if (Distance > PrefetchMaxIterationsAhead) {
+        LLVM_DEBUG(dbgs() << "  Layer 2: distance " << Distance << " capped at "
+                          << PrefetchMaxIterationsAhead << "\n");
+        Distance = PrefetchMaxIterationsAhead;
       }
 
       if (!fitDistanceToTripCount(C.L, Distance))
