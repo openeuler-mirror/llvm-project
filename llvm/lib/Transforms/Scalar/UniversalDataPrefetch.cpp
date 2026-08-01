@@ -784,7 +784,9 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   // Only check for Layer 3 if the current function has no loop-local candidates
   // and no cross-function candidates in loops (i.e., this function has no loops
   // or no delinquent loads in its loops).
-  if (Candidates.empty()) {
+  // Skip Layer 3 for always_inline functions — they will be inlined into their
+  // callers, where Layer 2 (loop-based) prefetch will handle them properly.
+  if (Candidates.empty() && !F.hasFnAttribute(Attribute::AlwaysInline)) {
     for (BasicBlock &BB : F) {
       // Skip blocks that are in loops
       if (LI->getLoopFor(&BB))
@@ -1124,6 +1126,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
   if (L) {
     PHINode *IV = L->getInductionVariable(*SE);
     if (IV) {
+      // First pass: check if any callee argument IS the IV (directly or through casts)
       for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
         Value *ActualArg = CB->getArgOperand(ArgNo);
         // Match IV directly, or through trunc/zext/sext/casts
@@ -1140,6 +1143,66 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] IV arg: " << *Info.IVArg
                             << " (arg " << ArgNo << ")\n");
           break;
+        }
+      }
+
+      // Second pass: if no direct IV arg, check if any callee argument depends
+      // on IV through a computation chain in the caller (e.g., pbpos = hash_values[i] & mask).
+      // This handles the pattern: callee takes a computed value, not IV directly.
+      // We trace from IV through the caller's instructions to find which arg it feeds.
+      // Only check arguments that are actually used in the cloned slice.
+      if (!Info.IVArg) {
+        // Collect args used in the slice
+        SmallSet<unsigned, 8> UsedArgNos;
+        for (Instruction *SI : Info.Slice) {
+          for (Use &U : SI->operands()) {
+            for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
+              if (U.get() == Callee->getArg(ArgNo))
+                UsedArgNos.insert(ArgNo);
+            }
+          }
+        }
+        for (unsigned ArgNo : UsedArgNos) {
+          Value *ActualArg = CB->getArgOperand(ArgNo);
+          if (!isa<Instruction>(ActualArg))
+            continue;
+          // Only check integer args — IV is integer, and the offset code
+          // only handles integer types (trunc/zext).
+          if (!ActualArg->getType()->isIntegerTy())
+            continue;
+          // Trace def-use chain from IV to ActualArg.
+          // If any operand of ActualArg (transitively) reaches IV, this arg
+          // depends on IV. SCEV can't see through loads, so we use a simpler
+          // def-use traversal.
+          SmallVector<Instruction *, 16> Worklist;
+          SmallPtrSet<Instruction *, 16> Visited;
+          if (auto *ArgInst = dyn_cast<Instruction>(ActualArg))
+            Worklist.push_back(ArgInst);
+          bool FoundIV = false;
+          while (!Worklist.empty()) {
+            Instruction *CI = Worklist.pop_back_val();
+            if (Visited.count(CI))
+              continue;
+            Visited.insert(CI);
+            if (CI == IV) {
+              FoundIV = true;
+              break;
+            }
+            // Stop at loop-invariant instructions
+            if (L->isLoopInvariant(CI))
+              continue;
+            for (Use &U : CI->operands()) {
+              if (auto *OpInst = dyn_cast<Instruction>(U.get()))
+                if (!Visited.count(OpInst))
+                  Worklist.push_back(OpInst);
+            }
+          }
+          if (FoundIV) {
+            Info.IVArg = Callee->getArg(ArgNo);
+            LLVM_DEBUG(dbgs() << "  [CalleeSlice] IV-dependent arg (via def-use): "
+                              << *Info.IVArg << " (arg " << ArgNo << ")\n");
+            break;
+          }
         }
       }
     }
@@ -1186,8 +1249,50 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     BasicBlock *Header = L->getHeader();
     Instruction *InsertPt = &*Header->getFirstInsertionPt();
     Builder.SetInsertPoint(InsertPt);
+    // Check that call arguments used in the slice dominate the loop header.
+    // Arguments computed in if-then blocks don't dominate the header.
+    // Only check args that are actually used in the cloned slice (and not
+    // the IVArg, which will be replaced by the offset IV).
+    SmallSet<unsigned, 8> SliceArgNos;
+    for (Instruction *SI : Info.Slice) {
+      for (Use &U : SI->operands()) {
+        for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
+          if (U.get() == Callee->getArg(ArgNo))
+            SliceArgNos.insert(ArgNo);
+        }
+      }
+    }
+    for (unsigned ArgNo : SliceArgNos) {
+      if (Info.IVArg && Callee->getArg(ArgNo) == Info.IVArg)
+        continue;
+      Value *ActualArg = C.CallSite->getArgOperand(ArgNo);
+      if (auto *ArgInst = dyn_cast<Instruction>(ActualArg)) {
+        if (!DT->dominates(ArgInst, InsertPt)) {
+          LLVM_DEBUG(dbgs() << "  [PartialInline] Arg " << ArgNo
+                            << " does not dominate header, skipping\n");
+          ++NumSkippedSafety;
+          return false;
+        }
+      }
+    }
+  } else {
+    // Direction A: insert before call site.
+    // Check that all call arguments dominate the insertion point.
+    // If not (e.g., arguments computed in an if-then block), skip —
+    // the cloned instructions would reference undefined values.
+    Instruction *InsertPt = C.CallSite;
+    for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
+      Value *ActualArg = C.CallSite->getArgOperand(ArgNo);
+      if (auto *ArgInst = dyn_cast<Instruction>(ActualArg)) {
+        if (!DT->dominates(ArgInst, InsertPt)) {
+          LLVM_DEBUG(dbgs() << "  [PartialInline] Arg " << ArgNo
+                            << " does not dominate call site, skipping\n");
+          ++NumSkippedSafety;
+          return false;
+        }
+      }
+    }
   }
-  // else Direction A: insert before call site (already set)
 
   Module *M = F.getParent();
   Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
@@ -1241,15 +1346,19 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
                               : -(int64_t)Distance * Step);
       Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
 
-      // Boundary check: clamp to bound
-      Constant *StepC = ConstantInt::getSigned(IVTy, Step);
-      Value *Bound = PositiveStep
-          ? Builder.CreateSub(EndVal, StepC, "loop_bound")
-          : Builder.CreateAdd(EndVal, StepC, "loop_bound");
-      Value *Cmp = Builder.CreateICmp(
-          PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
-          AdvancedIV, Bound, "bound_check");
-      Value *SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+      // Boundary check: clamp to bound (skip if EndVal doesn't dominate)
+      Value *SafeIV = AdvancedIV;
+      Instruction *HeaderPt = &*Builder.GetInsertPoint();
+      if (DT->dominates(EndVal, HeaderPt)) {
+        Constant *StepC = ConstantInt::getSigned(IVTy, Step);
+        Value *Bound = PositiveStep
+            ? Builder.CreateSub(EndVal, StepC, "loop_bound")
+            : Builder.CreateAdd(EndVal, StepC, "loop_bound");
+        Value *Cmp = Builder.CreateICmp(
+            PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
+            AdvancedIV, Bound, "bound_check");
+        SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+      }
 
       // If the original call argument was a truncation of the IV,
       // apply the same truncation to the offset IV
@@ -1268,6 +1377,111 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
 
       VMap[Arg] = MappedVal;
       LLVM_DEBUG(dbgs() << "  IV offset: " << *MappedVal << "\n");
+    } else if (Info.IVArg && Arg == Info.IVArg && L && Distance > 0) {
+      // IV-dependent arg: the argument depends on IV through a computation
+      // chain in the caller (e.g., pbpos = hash_values[iv] & mask).
+      // Clone the caller's computation chain with offset IV.
+      PHINode *IV = L->getInductionVariable(*SE);
+      if (!IV) {
+        VMap[Arg] = ActualArg;
+        continue;
+      }
+      Type *IVTy = IV->getType();
+      if (!IVTy->isIntegerTy()) {
+        VMap[Arg] = ActualArg;
+        continue;
+      }
+      // Compute advanced IV: iv + Distance * step
+      auto LoopLB = L->getBounds(*SE);
+      if (!LoopLB) {
+        VMap[Arg] = ActualArg;
+        continue;
+      }
+      Value *StepVal = LoopLB->getStepValue();
+      const SCEV *StepSCEV = SE->getSCEV(StepVal);
+      const auto *ConstStep = dyn_cast<SCEVConstant>(StepSCEV);
+      if (!ConstStep) {
+        VMap[Arg] = ActualArg;
+        continue;
+      }
+      int64_t Step = ConstStep->getAPInt().getSExtValue();
+      bool PositiveStep = Step > 0;
+      if (!PositiveStep) Step = -Step;
+      Constant *OffsetVal = ConstantInt::getSigned(
+          IVTy, PositiveStep ? (int64_t)Distance * Step
+                              : -(int64_t)Distance * Step);
+      Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
+
+      // Skip boundary check if EndVal doesn't dominate (prefetch is non-faulting)
+      Value *SafeIV = AdvancedIV;
+      Value *EndVal = &LoopLB->getFinalIVValue();
+      Instruction *HeaderInsertPt = &*Builder.GetInsertPoint();
+      if (DT->dominates(EndVal, HeaderInsertPt)) {
+        Constant *StepC = ConstantInt::getSigned(IVTy, Step);
+        Value *Bound = PositiveStep
+            ? Builder.CreateSub(EndVal, StepC, "loop_bound")
+            : Builder.CreateAdd(EndVal, StepC, "loop_bound");
+        Value *Cmp = Builder.CreateICmp(
+            PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
+            AdvancedIV, Bound, "bound_check");
+        SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+      }
+
+      // Clone the caller's computation chain from IV to ActualArg,
+      // replacing IV with SafeIV
+      DenseMap<Value *, Value *> CallerVMap;
+      CallerVMap[IV] = SafeIV;
+      // Trace dependencies from IV to ActualArg
+      SmallVector<Instruction *, 8> CallerChain;
+      SmallPtrSet<Instruction *, 16> CallerVisited;
+      SmallVector<Instruction *, 16> CallerWorklist;
+      if (auto *ArgInst = dyn_cast<Instruction>(ActualArg))
+        CallerWorklist.push_back(ArgInst);
+      // Get the insertion point for domination checking
+      Instruction *InsertPt = &*Builder.GetInsertPoint();
+      while (!CallerWorklist.empty()) {
+        Instruction *CI = CallerWorklist.pop_back_val();
+        if (CallerVisited.count(CI))
+          continue;
+        CallerVisited.insert(CI);
+        if (CI == IV)
+          continue;
+        // Stop at loop-invariant instructions
+        if (L->isLoopInvariant(CI))
+          continue;
+        // Skip instructions that don't dominate the insertion point
+        // (e.g., instructions in if-then blocks). These can't be safely
+        // cloned into the loop header.
+        if (!DT->dominates(CI, InsertPt))
+          continue;
+        CallerChain.push_back(CI);
+        for (Use &U : CI->operands()) {
+          if (auto *OpInst = dyn_cast<Instruction>(U.get()))
+            if (!CallerVisited.count(OpInst) && !L->isLoopInvariant(OpInst))
+              CallerWorklist.push_back(OpInst);
+        }
+      }
+      // Reverse to get topological order (defs before uses)
+      std::reverse(CallerChain.begin(), CallerChain.end());
+      for (Instruction *CI : CallerChain) {
+        Instruction *Clone = CI->clone();
+        Clone->setDebugLoc(DebugLoc());
+        Clone->setName(CI->getName() + ".pref");
+        for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+          Value *Op = Clone->getOperand(OpIdx);
+          auto It = CallerVMap.find(Op);
+          if (It != CallerVMap.end())
+            Clone->setOperand(OpIdx, It->second);
+        }
+        Builder.Insert(Clone);
+        CallerVMap[CI] = Clone;
+        LLVM_DEBUG(dbgs() << "  Cloned caller chain: " << *Clone << "\n");
+      }
+      Value *MappedVal = CallerVMap.lookup(ActualArg);
+      if (!MappedVal)
+        MappedVal = ActualArg;
+      VMap[Arg] = MappedVal;
+      LLVM_DEBUG(dbgs() << "  IV-dependent arg offset: " << *MappedVal << "\n");
     } else {
       VMap[Arg] = ActualArg;
     }
