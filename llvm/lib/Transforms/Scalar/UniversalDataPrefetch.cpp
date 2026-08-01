@@ -1450,6 +1450,26 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
 // is fine because SafeIV is clamped to the loop bound, but a load whose address
 // came out of another cloned load is not -- that address is a speculatively
 // read value with no bound on it at all.
+/// Build `IV + Offset`, clamped to \p Bound -- the last induction value the
+/// loop reaches.
+///
+/// The comparison is on the induction variable rather than on the advanced
+/// value, because the advance can wrap: a 32-bit induction variable near its
+/// maximum plus a distance of fifty. A wrapped value compares as far below the
+/// bound, so a clamp that tested it would pass it through and the slice would
+/// read from before the array. `Bound - Offset` cannot wrap in turn -- both are
+/// within the range the loop's own exit comparison already holds them in -- and
+/// is loop-invariant, so it leaves the loop body no more expensive.
+static Value *clampAdvancedIV(Value *IV, Constant *Offset, Value *Bound,
+                              bool PositiveStep, IRBuilder<> &Builder) {
+  Value *Advanced = Builder.CreateAdd(IV, Offset, "iv_advanced");
+  Value *Limit = Builder.CreateSub(Bound, Offset, "iv_limit");
+  Value *Cmp = Builder.CreateICmp(PositiveStep ? CmpInst::ICMP_SLE
+                                               : CmpInst::ICMP_SGE,
+                                  IV, Limit, "bound_check");
+  return Builder.CreateSelect(Cmp, Advanced, Bound, "safe_iv");
+}
+
 Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
                                                Value *V,
                                                IRBuilder<> &Builder) {
@@ -1642,8 +1662,6 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       Constant *OffsetVal = ConstantInt::getSigned(
           IVTy, PositiveStep ? (int64_t)Distance * Step
                               : -(int64_t)Distance * Step);
-      Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
-
       Instruction *HeaderPt = &*Builder.GetInsertPoint();
       if (!DT->dominates(EndVal, HeaderPt))
         return false;
@@ -1651,10 +1669,8 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       Value *Bound = PositiveStep
           ? Builder.CreateSub(EndVal, StepC, "loop_bound")
           : Builder.CreateAdd(EndVal, StepC, "loop_bound");
-      Value *Cmp = Builder.CreateICmp(
-          PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
-          AdvancedIV, Bound, "bound_check");
-      Value *SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+      Value *SafeIV =
+          clampAdvancedIV(IV, OffsetVal, Bound, PositiveStep, Builder);
 
       Value *MappedVal = cloneCallerChain(IV, SafeIV, ActualArg, Builder);
       if (!MappedVal || MappedVal == ActualArg)
@@ -3043,8 +3059,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   Constant *OffsetVal = ConstantInt::getSigned(
       IVTy, Info.PositiveStep ? (int64_t)n * Info.Step
                                : -(int64_t)n * Info.Step);
-  Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
-
   Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
   Value *Bound;
   if (Info.PositiveStep) {
@@ -3053,10 +3067,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     Bound = Builder.CreateAdd(EndVal, StepC, "loop_bound");
   }
 
-  Value *Cmp = Builder.CreateICmp(
-      Info.PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
-      AdvancedIV, Bound, "bound_check");
-  Value *SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+  Value *SafeIV =
+      clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep, Builder);
 
   LLVM_DEBUG(dbgs() << "  SafeIV: " << *SafeIV << "\n");
 
@@ -3256,8 +3268,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   Constant *OffsetVal = ConstantInt::getSigned(
       IVTy, Info.PositiveStep ? (int64_t)n * Info.Step
                                : -(int64_t)n * Info.Step);
-  Value *AdvancedIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
-
   // Boundary check: clamp to bound
   // bound = EndVal - Step (for positive step) or EndVal + Step (for negative)
   // Without a bound there is no clamp, which the prefetch itself survives --
@@ -3271,29 +3281,23 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     return false;
   }
 
-  Value *SafeIV = AdvancedIV;
+  Value *SafeIV;
   if (HasBound) {
     Value *Bound = nullptr;
     {
       IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
-      if (Info.PositiveStep) {
-        Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
-        Bound = PreBuilder.CreateSub(EndVal, StepC, "loop_bound");
-      } else {
-        Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
-        Bound = PreBuilder.CreateAdd(EndVal, StepC, "loop_bound");
-      }
+      Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+      Bound = Info.PositiveStep
+                  ? PreBuilder.CreateSub(EndVal, StepC, "loop_bound")
+                  : PreBuilder.CreateAdd(EndVal, StepC, "loop_bound");
     }
 
-    Value *Cmp = Builder.CreateICmp(
-        Info.PositiveStep ? CmpInst::ICMP_SLT : CmpInst::ICMP_SGT,
-        AdvancedIV, Bound, "bound_check");
-    SafeIV = Builder.CreateSelect(Cmp, AdvancedIV, Bound, "safe_iv");
+    SafeIV = clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep, Builder);
 
-    LLVM_DEBUG(dbgs() << "  AdvancedIV: " << *AdvancedIV << "\n"
-                      << "  Bound: " << *Bound << "\n"
+    LLVM_DEBUG(dbgs() << "  Bound: " << *Bound << "\n"
                       << "  SafeIV: " << *SafeIV << "\n");
   } else {
+    SafeIV = Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
     LLVM_DEBUG(dbgs() << "  Skipping boundary check (EndVal not available)\n"
                       << "  SafeIV (no clamp): " << *SafeIV << "\n");
   }
