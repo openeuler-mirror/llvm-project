@@ -3599,7 +3599,10 @@ sliceClosure(const IndirectAccessInfo &Info, Value *Upto) {
   // The slice is in topological order, so walking it backwards reaches every
   // instruction after everything that reads it.
   SmallVector<Instruction *, 16> Out;
-  for (Instruction *I : reverse(Info.orderedSlice())) {
+  // orderedSlice() builds its answer, so it has to be held while being walked:
+  // a range over the temporary alone outlives what it points into.
+  SmallVector<Instruction *, 16> Ordered = Info.orderedSlice();
+  for (Instruction *I : reverse(Ordered)) {
     if (!Needed.count(I))
       continue;
     Out.push_back(I);
