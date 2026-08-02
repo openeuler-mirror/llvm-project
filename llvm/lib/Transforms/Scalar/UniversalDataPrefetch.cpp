@@ -3790,23 +3790,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     return false;
   }
 
-  // Get loop bounds
-  auto LoopLB = L->getBounds(*SE);
-  if (!LoopLB) {
-    ++NumSkippedSafety;
-    return false;
-  }
-  Value *EndVal = &LoopLB->getFinalIVValue();
-
-  // The ahead-load is a real load, not a prefetch, so the clamp below is not
-  // optional here: without a usable end value there is no safe way to bound it.
-  if (!canUseLoopEndValue(L, EndVal)) {
-    LLVM_DEBUG(dbgs() << "  Ring buffer: loop bounds not available in "
-                      << "preheader\n");
-    ++NumSkippedSafety;
-    return false;
-  }
-
   // Get index load's pointer SCEV (must be AddRec — checked in analysis)
   Value *IndexLoadPtr = IndexLoad->getPointerOperand();
   const SCEV *IndexPtrSCEV = SE->getSCEV(IndexLoadPtr);
@@ -3951,17 +3934,37 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   LLVM_DEBUG(dbgs() << "  Ring buffer read: " << *CachedIdx << "\n");
 
-  // Compute safe_iv = clamp(iv + n*step, bound) for boundary check
+  // Compute safe_iv = clamp(iv + n*step, bound) for boundary check.
+  //
+  // Where the induction variable stops has to be exact here. Everywhere else
+  // the clamp only decides what gets prefetched, so a bound that stops a step
+  // short of the truth costs one prefetch and nothing else; here the clamped
+  // read is what the ring hands back n iterations later as the index the loop
+  // uses, so stopping short means an iteration that still runs reads the wrong
+  // element. Backing the bound out of the latch's comparison operand would have
+  // to know whether the latch tests the induction variable or its increment,
+  // which differs between a counting-up and a counting-down loop; evaluating
+  // the recurrence at the backedge-taken count does not have to know.
   Constant *OffsetVal = ConstantInt::getSigned(
       IVTy, Info.PositiveStep ? (int64_t)n * Info.Step
                                : -(int64_t)n * Info.Step);
-  Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
-  Value *Bound;
-  if (Info.PositiveStep) {
-    Bound = Builder.CreateSub(EndVal, StepC, "loop_bound");
-  } else {
-    Bound = Builder.CreateAdd(EndVal, StepC, "loop_bound");
+
+  const auto *IVAddRec = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(IV));
+  if (!IVAddRec || IVAddRec->getLoop() != L || !IVAddRec->isAffine()) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: induction variable is not an affine "
+                      << "recurrence of this loop\n");
+    ++NumSkippedSafety;
+    return false;
   }
+  const SCEV *LastIVSCEV = IVAddRec->evaluateAtIteration(
+      SE->getTruncateOrZeroExtend(BTCSCEV, IVAddRec->getType()), *SE);
+  if (!Expander.isSafeToExpand(LastIVSCEV)) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: last induction value not expandable\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+  Value *Bound = Expander.expandCodeFor(LastIVSCEV, IVTy,
+                                        Preheader->getTerminator());
 
   Value *SafeIV =
       clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep, Builder);
