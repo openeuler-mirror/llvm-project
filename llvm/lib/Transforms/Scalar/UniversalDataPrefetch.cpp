@@ -2787,6 +2787,47 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     }
   }
 
+  // Which values the clone computes the same as the loop does, because nothing
+  // they are built from varies with the iteration. A load addressed by such a
+  // value is read from exactly where the loop reads it, so it is neither ahead
+  // of the loop nor in need of bounding.
+  //
+  // SCEV answers this for an address built out of pointers the loop does not
+  // recompute, and not for one read out of memory: a field holding a pointer
+  // that no iteration writes is at a fixed address, but SCEV cannot see through
+  // the load of it. A hash table reached as this->rep->table is the ordinary
+  // shape of that, and reading the whole chase as an indirection to be bounded
+  // rejects it for want of an object to bound it in.
+  //
+  // Chasing through a load means dereferencing what it returns, so it is
+  // allowed only where the loop cannot have written that pointer out from under
+  // it: the clone runs at the header, before the body's stores, and a pointer
+  // the body would have replaced is a fault rather than a wrong prefetch.
+  //
+  // PostOrder is topological, so one forward walk settles it.
+  DenseSet<const Instruction *> Unvarying;
+  auto unvarying = [&](const Value *V) {
+    const auto *I = dyn_cast<Instruction>(V);
+    return !I || !L->contains(I) || Unvarying.count(I);
+  };
+  for (Instruction *I : PostOrder) {
+    if (!L->contains(I) || isa<PHINode>(I))
+      continue;
+    if (!all_of(I->operands(),
+                [&](const Use &U) { return unvarying(U.get()); }))
+      continue;
+    if (auto *LI = dyn_cast<LoadInst>(I)) {
+      if (LI == TargetLoad || !LI->isSimple())
+        continue;
+      MemoryLocation Loc = MemoryLocation::get(LI);
+      if (any_of(LoopStores, [&](StoreInst *SI) {
+            return !AA->isNoAlias(Loc, MemoryLocation::get(SI));
+          }))
+        continue;
+    }
+    Unvarying.insert(I);
+  }
+
   // Which values in the slice were computed from a load the clone reads ahead
   // of where the loop has got to. Such a value is not one the loop ever holds:
   // the load it came from was read at an address the loop has not reached, and
@@ -2803,7 +2844,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       return OpInst && FromSpeculativeLoad.count(OpInst);
     });
     if (auto *LI = dyn_cast<LoadInst>(I))
-      Tainted |= LI != TargetLoad &&
+      Tainted |= LI != TargetLoad && !Unvarying.count(LI) &&
                  !SE->isLoopInvariant(SE->getSCEV(LI->getPointerOperand()), L);
     if (Tainted)
       FromSpeculativeLoad.insert(I);
@@ -2850,9 +2891,10 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       const SCEV *PtrSCEV = SE->getSCEV(LI->getPointerOperand());
 
       // A load whose address does not move -- a loop-invariant base such as
-      // prob_table or hash_values.data() -- is read from the same place by the
-      // clone as by the loop. It is neither an index load nor a hazard.
-      if (SE->isLoopInvariant(PtrSCEV, L))
+      // prob_table or hash_values.data(), or a chase through fields no
+      // iteration writes -- is read from the same place by the clone as by the
+      // loop. It is neither an index load nor a hazard.
+      if (SE->isLoopInvariant(PtrSCEV, L) || Unvarying.count(LI))
         continue;
 
       // Every other load in the slice is read ahead of where the loop has got
