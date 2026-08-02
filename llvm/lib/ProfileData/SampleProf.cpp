@@ -203,10 +203,11 @@ void FunctionSamples::print(raw_ostream &OS, unsigned Indent) const {
     OS << "No inlined callsites in this function\n";
   }
 
-  OS.indent(Indent);
   if (!LoadProfiles.empty()) {
+    OS.indent(Indent);
     OS << "Load profile entries {\n";
-    SampleSorter<LineLocation, LoadProfileEntry> SortedLoadProfiles(LoadProfiles);
+    SampleSorter<LineLocation, LoadProfileEntry> SortedLoadProfiles(
+        LoadProfiles);
     for (const auto &LI : SortedLoadProfiles.get()) {
       OS.indent(Indent + 2);
       OS << LI->first << ": " << LI->second << "\n";
