@@ -367,6 +367,11 @@ struct PlacementDecision {
   bool CanBoundCheck = true;   // Whether boundary check is possible
   IndirectAccessInfo Indirect;
 
+  // Cycles one iteration of TargetLoop takes, as estimated when the distances
+  // above were picked. Kept so they can be picked again if the schedule has to
+  // change after the fact.
+  unsigned IterTime = 0;
+
   // Whether a[i+n] is to be carried to the demand load in a ring buffer rather
   // than read a second time. Decided once, where the distance is picked, since
   // the ring's size and the distance are the same number.
@@ -505,7 +510,8 @@ private:
   float indexReadCost(const IndirectAccessInfo &Info, ArrayRef<unsigned> Covered);
   bool shouldUseRingBuffer(const PlacementDecision &P);
   void scheduleSliceDistances(PlacementDecision &P, unsigned n,
-                              unsigned IterTime, unsigned MaxAhead);
+                              unsigned IterTime, unsigned MaxAhead,
+                              bool WithDeepPrefetches = true);
 
   // --- Helper functions ---
   void matchDriftedProfiles();
@@ -3195,6 +3201,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
           }
         }
 
+        P.IterTime = IterTime;
         scheduleSliceDistances(P, n, IterTime, MaxAhead);
 
         BasicBlock *Preheader = C.L->getLoopPreheader();
@@ -3828,7 +3835,8 @@ sliceLoadSources(const IndirectAccessInfo &Info) {
 void UniversalDataPrefetch::scheduleSliceDistances(PlacementDecision &P,
                                                    unsigned n,
                                                    unsigned IterTime,
-                                                   unsigned MaxAhead) {
+                                                   unsigned MaxAhead,
+                                                   bool WithDeepPrefetches) {
   const IndirectAccessInfo &Info = P.Indirect;
   P.IndexDistances.assign(Info.IndexLoads.size(), 0);
   P.DeepDistances.assign(Info.DeepLoads.size(), 0);
@@ -3870,7 +3878,7 @@ void UniversalDataPrefetch::scheduleSliceDistances(PlacementDecision &P,
   // The ring buffer carries the index array's values rather than cloning the
   // slice, and does not know how to make the further clone a deep load's
   // prefetch needs.
-  if (!P.UseRingBuffer) {
+  if (!P.UseRingBuffer && WithDeepPrefetches) {
     DenseMap<const Value *, SmallPtrSet<const LoadInst *, 2>> Feeds =
         sliceLoadSources(Info);
     // Deepest first, so that a load's distance is settled before the loads
@@ -4781,6 +4789,15 @@ bool UniversalDataPrefetch::run() {
                         << " instructions; retrying without the prefetches for "
                            "the deeper loads\n");
       P.DeepDistances.assign(P.DeepDistances.size(), 0);
+      // An index load's distance was set from the furthest clone that reads it,
+      // and the clone a deep load's prefetch would have made was the furthest.
+      // With that prefetch gone nothing reads the slice that far ahead any
+      // more, so leaving the index prefetch out there fetches a line the loop
+      // will not reach for many more iterations than it needs to. Schedule
+      // again, from what is actually left to read it.
+      scheduleSliceDistances(P, P.DataDistance, P.IterTime,
+                             PrefetchMaxIterationsAhead,
+                             /*WithDeepPrefetches=*/false);
     }
 
     if (estimateHotPathCost(P) > Budget && P.numIndexPrefetches() > 0) {
