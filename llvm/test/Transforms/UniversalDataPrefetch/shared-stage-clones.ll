@@ -16,7 +16,7 @@
 ; RUN:     --function=two:4:60:100000 \
 ; RUN:     --function=two:5:300:100000
 ; RUN: opt -mtriple=aarch64-unknown-linux-gnu -mcpu=hip09 \
-; RUN:     -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN:     -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-top-n=1 -prefetch-use-ring-buffer=false \
 ; RUN:     -prefetch-max-miss-density=0 -prefetch-distance-factor=1.0 \
 ; RUN:     -S < %s | FileCheck %s

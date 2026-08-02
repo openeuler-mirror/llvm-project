@@ -134,6 +134,338 @@ static cl::opt<bool> PrefetchMatchDriftedProfiles(
     cl::desc("Attribute a load profile whose source location matches no load "
              "to the only loop-varying load of the loop it names"));
 
+// ============================================================================
+// !load_prof metadata
+// ============================================================================
+//
+// What the profile says about a load, written on the load. The operands are
+// the fields of LoadProfileEntry in order, all i64:
+//
+//   !{i64 count, i64 avg_latency, i64 max_latency,
+//     i64 l1, i64 l2, i64 l3, i64 dram, i64 remote, i64 tlb_walks}
+//
+// Reaching this from the profile takes a line offset, a discriminator and a
+// walk down the inline stack, all of which have to agree with how the profile
+// was written; see UniversalPrefetchAnnotationPass. Reading it back takes
+// none of that, and it stays right when inlining and unrolling copy the load
+// or the vectorizer moves its debug location.
+
+static constexpr unsigned NumLoadProfMDOperands =
+    3 + LoadProfileEntry::NumDataSources + 1;
+
+static void setLoadProfileMetadata(Instruction &I, const LoadProfileEntry &E) {
+  LLVMContext &Ctx = I.getContext();
+  auto *I64 = Type::getInt64Ty(Ctx);
+  SmallVector<Metadata *, NumLoadProfMDOperands> Ops;
+  auto Add = [&](uint64_t V) {
+    Ops.push_back(ConstantAsMetadata::get(ConstantInt::get(I64, V)));
+  };
+  Add(E.Count);
+  Add(E.AvgLatency);
+  Add(E.MaxLatency);
+  for (uint64_t C : E.SourceCounts)
+    Add(C);
+  Add(E.TlbWalkCount);
+  I.setMetadata(LLVMContext::MD_load_prof, MDNode::get(Ctx, Ops));
+}
+
+static std::optional<LoadProfileEntry>
+getLoadProfileMetadata(const Instruction &I) {
+  MDNode *MD = I.getMetadata(LLVMContext::MD_load_prof);
+  if (!MD || MD->getNumOperands() != NumLoadProfMDOperands)
+    return std::nullopt;
+  uint64_t Vals[NumLoadProfMDOperands];
+  for (unsigned Idx = 0; Idx != NumLoadProfMDOperands; ++Idx) {
+    auto *CAM = dyn_cast<ConstantAsMetadata>(MD->getOperand(Idx));
+    if (!CAM)
+      return std::nullopt;
+    auto *CI = dyn_cast<ConstantInt>(CAM->getValue());
+    if (!CI)
+      return std::nullopt;
+    Vals[Idx] = CI->getZExtValue();
+  }
+  LoadProfileEntry E;
+  E.Count = Vals[0];
+  E.AvgLatency = Vals[1];
+  E.MaxLatency = Vals[2];
+  for (unsigned Idx = 0; Idx != LoadProfileEntry::NumDataSources; ++Idx)
+    E.SourceCounts[Idx] = Vals[3 + Idx];
+  E.TlbWalkCount = Vals[3 + LoadProfileEntry::NumDataSources];
+  return E;
+}
+
+// ============================================================================
+// Annotation: profile -> !load_prof
+// ============================================================================
+
+namespace {
+
+/// Walks a module's loads and writes each one's profile onto it.
+class LoadProfileAnnotator {
+public:
+  LoadProfileAnnotator(SampleProfileReader &Reader) : Reader(Reader) {}
+
+  void annotateModule(Module &M);
+
+private:
+  SampleProfileReader &Reader;
+
+  const LoadProfileEntry *resolve(const Instruction *I) const;
+  void matchDriftedProfiles(Function &F, const FunctionSamples &Samples,
+                            LoopInfo &LI,
+                            DenseMap<Instruction *, const LoadProfileEntry *>
+                                &Resolved) const;
+  void reportUnmatchedProfile(Function &F, const FunctionSamples &Samples,
+                              OptimizationRemarkEmitter &ORE) const;
+};
+
+} // end anonymous namespace
+
+/// The profile entry for \p I, found the way the profile was written: by the
+/// load's line offset and discriminator within the function it was written in,
+/// reached by walking the inline stack that got to it.
+const LoadProfileEntry *
+LoadProfileAnnotator::resolve(const Instruction *I) const {
+  const DebugLoc &DL = I->getDebugLoc();
+  if (!DL)
+    return nullptr;
+
+  const Function *Func = I->getFunction();
+  if (!Func)
+    return nullptr;
+
+  const FunctionSamples *Samples = Reader.getSamplesFor(*Func);
+  if (!Samples)
+    return nullptr;
+
+  uint32_t Off = FunctionSamples::getOffset(DL);
+  uint32_t Dis = DL->getBaseDiscriminator();
+
+  const FunctionSamples *FS = Samples->findFunctionSamples(DL);
+  const LoadProfileEntry *LPE = FS ? FS->findLoadProfile(Off, Dis) : nullptr;
+
+  // Fallback: if the inline-tree FunctionSamples doesn't have the LoadProfile
+  // (because the writer only serializes top-level LoadProfiles), try looking
+  // up the top-level FunctionSamples for the same function name.
+  if (!LPE && FS) {
+    FunctionId FId = FS->getFunction();
+    if (!FId.empty()) {
+      auto It = Reader.getProfiles().find(FId);
+      if (It != Reader.getProfiles().end() && &It->second != FS)
+        LPE = It->second.findLoadProfile(Off, Dis);
+    }
+  }
+
+  // Both of those depend on the walk down the inline stack having arrived,
+  // and every step of that walk is keyed on a call site's line offset and
+  // discriminator. -fdebug-info-for-profiling -- which AutoFDO requires --
+  // gives call sites discriminators, so a profile that recorded a call site
+  // without one no longer names the same step and the walk stops short. What
+  // it stops at is some ancestor, in whose samples the load's own key means a
+  // different line entirely, and the lookups above quietly answer for that
+  // line or for nothing.
+  //
+  // Off and Dis do not depend on the path that reached the load, though. They
+  // are its position in the function it is written in, which the profile also
+  // holds samples for in its own right. So ask that function directly, which
+  // costs the inline context: a callee inlined at a hot site and a cold one
+  // gets the sites' loads confused. That is the same trade the fallback above
+  // already makes, and it is made only once the walk has failed.
+  if (!LPE) {
+    if (DISubprogram *SP = DL->getScope()->getSubprogram()) {
+      StringRef Name = SP->getLinkageName();
+      if (Name.empty())
+        Name = SP->getName();
+      if (!Name.empty())
+        if (const FunctionSamples *LeafFS = Reader.getSamplesFor(Name))
+          if (LeafFS != FS)
+            LPE = LeafFS->findLoadProfile(Off, Dis);
+    }
+  }
+
+  return LPE;
+}
+
+// A load profile is keyed on the source location of the load, but what the
+// profiler saw was a program counter, and the line the binary's line table
+// gives for that program counter need not be the line the IR load carries.
+// Address arithmetic and the load itself are separate machine instructions and
+// are routinely attributed to different lines -- a load spelled in the body of
+// a loop commonly comes out on the `for` line -- and the vectorizer and
+// unroller move locations around further. When that happens every key lookup
+// in the function misses and the pass silently does nothing, on a profile that
+// is describing a real and hot miss.
+//
+// The drift stays inside the loop, though, because that is as far as the
+// instructions it came from move. So an entry landing on any line of a loop
+// names a miss in that loop, and if the loop reads exactly one address that
+// changes from iteration to iteration there is no question which load it
+// means. Two such loads and there is a question, so leave the loop alone
+// rather than move a hot profile onto an arbitrary one of them.
+void LoadProfileAnnotator::matchDriftedProfiles(
+    Function &F, const FunctionSamples &Samples, LoopInfo &LI,
+    DenseMap<Instruction *, const LoadProfileEntry *> &Resolved) const {
+  // An entry a load in this function already answers for did not drift.
+  DenseSet<uint64_t> Claimed;
+  for (BasicBlock &BB : F)
+    for (Instruction &I : BB)
+      if (isa<LoadInst>(&I))
+        if (const DebugLoc &DL = I.getDebugLoc())
+          Claimed.insert(LineLocation(FunctionSamples::getOffset(DL),
+                                      DL->getBaseDiscriminator())
+                             .getHashCode());
+
+  for (Loop *TopLoop : LI.getTopLevelLoops()) {
+    for (Loop *L : depth_first(TopLoop)) {
+      LoadInst *Only = nullptr;
+      bool Ambiguous = false;
+      DenseSet<uint32_t> Offsets;
+      for (BasicBlock *BB : L->blocks()) {
+        if (LI.getLoopFor(BB) != L)
+          continue;
+        for (Instruction &I : *BB) {
+          if (const DebugLoc &DL = I.getDebugLoc())
+            Offsets.insert(FunctionSamples::getOffset(DL));
+          auto *Load = dyn_cast<LoadInst>(&I);
+          if (!Load || L->isLoopInvariant(Load->getPointerOperand()))
+            continue;
+          Ambiguous |= Only != nullptr;
+          Only = Load;
+        }
+      }
+      if (!Only || Ambiguous || Resolved.count(Only))
+        continue;
+
+      const LineLocation *BestLoc = nullptr;
+      const LoadProfileEntry *Best = nullptr;
+      for (const auto &KV : Samples.getLoadProfiles()) {
+        if (!Offsets.count(KV.first.LineOffset) ||
+            Claimed.count(KV.first.getHashCode()))
+          continue;
+        if (!Best || KV.second.Count > Best->Count) {
+          BestLoc = &KV.first;
+          Best = &KV.second;
+        }
+      }
+      if (!Best)
+        continue;
+
+      LLVM_DEBUG(dbgs() << "  [Drift] Profile at " << *BestLoc
+                        << " matches no load; attributing to the only "
+                           "loop-varying load in "
+                        << L->getHeader()->getName() << ": " << *Only << "\n");
+      Resolved[Only] = Best;
+    }
+  }
+}
+
+// Producing nothing is the normal outcome for a function the profile has
+// nothing to say about, so the pass cannot be loud about it. A function the
+// profile does have entries for, none of which reached a load, is a different
+// thing: the profile and the IR disagree about where the code is, and no
+// amount of tuning the heuristics will help until that is fixed. Say so, under
+// -Rpass-analysis=universal-prefetch, so the disagreement is visible rather
+// than looking like an unprofitable loop.
+void LoadProfileAnnotator::reportUnmatchedProfile(
+    Function &F, const FunctionSamples &Samples,
+    OptimizationRemarkEmitter &ORE) const {
+  ORE.emit([&]() {
+    OptimizationRemarkAnalysis R(DEBUG_TYPE, "UnmatchedLoadProfile", &F);
+    R << "load profile has "
+      << ore::NV("Entries", Samples.getLoadProfiles().size())
+      << " entries for this function but none of them names a load in it; "
+         "the profile's source locations and the IR's debug locations "
+         "disagree";
+    return R;
+  });
+  LLVM_DEBUG(dbgs() << "  [Drift] " << Samples.getLoadProfiles().size()
+                    << " profile entries, none matched a load in "
+                    << F.getName() << "\n");
+}
+
+void LoadProfileAnnotator::annotateModule(Module &M) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+
+    DenseMap<Instruction *, const LoadProfileEntry *> Resolved;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB) {
+        // Anything left over from an earlier run would answer for a profile
+        // this one is not reading.
+        I.setMetadata(LLVMContext::MD_load_prof, nullptr);
+        if (!isa<LoadInst>(&I))
+          continue;
+        if (const LoadProfileEntry *E = resolve(&I))
+          Resolved[&I] = E;
+      }
+
+    // Drift matching and the disagreement remark both need the function's own
+    // samples; without them there is nothing that could have drifted and
+    // nothing to disagree with.
+    const FunctionSamples *Samples = Reader.getSamplesFor(F);
+    if (Samples && !Samples->getLoadProfiles().empty()) {
+      if (PrefetchMatchDriftedProfiles) {
+        DominatorTree DT(F);
+        LoopInfo LI(DT);
+        matchDriftedProfiles(F, *Samples, LI, Resolved);
+      }
+      if (Resolved.empty()) {
+        OptimizationRemarkEmitter ORE(&F);
+        reportUnmatchedProfile(F, *Samples, ORE);
+      }
+    }
+
+    for (const auto &KV : Resolved)
+      setLoadProfileMetadata(*KV.first, *KV.second);
+    LLVM_DEBUG(if (!Resolved.empty()) dbgs()
+               << "[UniversalPrefetch] Annotated " << Resolved.size()
+               << " load(s) in " << F.getName() << "\n");
+  }
+}
+
+/// Reads the profile named by -prefetch-profile-file, or by \p ProfileFile
+/// where that option is unset. Returns null where there is no profile to read
+/// or it cannot be read, which is not an error: the prefetcher then finds no
+/// annotated load and does nothing.
+static std::unique_ptr<SampleProfileReader>
+readLoadProfile(LLVMContext &Ctx, StringRef ProfileFile) {
+  StringRef Path = PrefetchProfileFile.empty() ? ProfileFile
+                                               : StringRef(PrefetchProfileFile);
+  if (Path.empty())
+    return nullptr;
+
+  auto FS = vfs::getRealFileSystem();
+  auto ReaderOrErr = SampleProfileReader::create(Path.str(), Ctx, *FS);
+  if (std::error_code EC = ReaderOrErr.getError()) {
+    LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to load profile: "
+                      << EC.message() << "\n");
+    return nullptr;
+  }
+  std::unique_ptr<SampleProfileReader> Reader = std::move(ReaderOrErr.get());
+  if (std::error_code EC = Reader->read()) {
+    LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to read profile: "
+                      << EC.message() << "\n");
+    return nullptr;
+  }
+  LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Loaded profile from " << Path
+                    << "\n");
+  return Reader;
+}
+
+static void annotateLoadProfiles(Module &M, StringRef ProfileFile) {
+  if (std::unique_ptr<SampleProfileReader> Reader =
+          readLoadProfile(M.getContext(), ProfileFile))
+    LoadProfileAnnotator(*Reader).annotateModule(M);
+}
+
+PreservedAnalyses UniversalPrefetchAnnotationPass::run(Module &M,
+                                                       ModuleAnalysisManager &) {
+  annotateLoadProfiles(M, "");
+  // Metadata only; nothing an analysis is derived from.
+  return PreservedAnalyses::all();
+}
+
 static cl::opt<unsigned> PrefetchTopN(
     "prefetch-top-n", cl::init(0), cl::Hidden,
     cl::desc("Only prefetch the top N hottest cache miss loads (0=all)"));
@@ -446,15 +778,10 @@ public:
                         BlockFrequencyInfo *BFI,
                         DominatorTree *DT, LoopInfo *LI,
                         ScalarEvolution *SE, const TargetTransformInfo *TTI,
-                        OptimizationRemarkEmitter *ORE,
-                        SampleProfileReader *SampleReader)
-      : F(F), AA(AA), BFI(BFI), DT(DT), LI(LI), SE(SE), TTI(TTI),
-        ORE(ORE), SampleReader(SampleReader) {}
+                        OptimizationRemarkEmitter *ORE)
+      : F(F), AA(AA), BFI(BFI), DT(DT), LI(LI), SE(SE), TTI(TTI), ORE(ORE) {}
 
   bool run();
-
-  // Module-level profile reader cache (loaded once per compilation)
-  static SampleProfileReader *getOrCreateProfileReader(LLVMContext &Ctx);
 
 private:
   Function &F;
@@ -465,15 +792,9 @@ private:
   ScalarEvolution *SE;
   const TargetTransformInfo *TTI;
   OptimizationRemarkEmitter *ORE;
-  SampleProfileReader *SampleReader;
 
   // Module-level cached info
   static DelinquentInfo CachedInfo;
-  static std::unique_ptr<SampleProfileReader> CachedProfileReader;
-  static std::string CachedProfileFileName;
-  // The reader holds diagnostics bound to the context it was created with, so
-  // the file name alone is not a sufficient cache key.
-  static LLVMContext *CachedProfileContext;
 
   // Budget tracking
   unsigned Budget = 0;
@@ -531,9 +852,6 @@ private:
                               bool WithDeepPrefetches = true);
 
   // --- Helper functions ---
-  void matchDriftedProfiles();
-  void reportUnmatchedProfile();
-  DenseMap<const Instruction *, const LoadProfileEntry *> DriftedProfiles;
   bool canUseLoopEndValue(Loop *L, Value *EndVal);
   Value *rebuildAtHeader(Loop *L, Value *V, IRBuilder<> *Builder,
                          Instruction *InsertPt, unsigned Depth = 0);
@@ -542,6 +860,9 @@ private:
   bool isMissThroughputSaturated(Loop *L);
   bool isOnColdPath(const Instruction *I, Loop *L);
   const LoadProfileEntry *getLoadProfile(const Instruction *I);
+  /// Decoded !load_prof metadata, held so the pointers getLoadProfile hands
+  /// out stay good for as long as the pass runs.
+  DenseMap<const Instruction *, std::unique_ptr<LoadProfileEntry>> Profiles;
   unsigned estimateIterationTime(Loop *L);
   unsigned estimateTripCount(Loop *L);
   bool fitDistanceToTripCount(Loop *L, unsigned &Distance);
@@ -558,9 +879,6 @@ private:
 };
 
 DelinquentInfo UniversalDataPrefetch::CachedInfo;
-std::unique_ptr<SampleProfileReader> UniversalDataPrefetch::CachedProfileReader;
-std::string UniversalDataPrefetch::CachedProfileFileName;
-LLVMContext *UniversalDataPrefetch::CachedProfileContext = nullptr;
 
 static SmallVector<Instruction *, 16>
 sliceClosure(const IndirectAccessInfo &Info, Value *Upto);
@@ -568,40 +886,6 @@ sliceClosure(const IndirectAccessInfo &Info, Value *Upto);
 static SmallVector<Instruction *, 16>
 deepStageClones(const IndirectAccessInfo &Info, const PlacementDecision &P);
 
-SampleProfileReader *
-UniversalDataPrefetch::getOrCreateProfileReader(LLVMContext &Ctx) {
-  if (PrefetchProfileFile.empty())
-    return nullptr;
-
-  // Return cached reader if the same file was already loaded
-  if (CachedProfileReader && CachedProfileFileName == PrefetchProfileFile &&
-      CachedProfileContext == &Ctx)
-    return CachedProfileReader.get();
-
-  // Load the profile file
-  auto FS = vfs::getRealFileSystem();
-  auto ReaderOrErr =
-      SampleProfileReader::create(PrefetchProfileFile, Ctx, *FS);
-  if (std::error_code EC = ReaderOrErr.getError()) {
-    LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to load profile: "
-                      << EC.message() << "\n");
-    return nullptr;
-  }
-  CachedProfileReader = std::move(ReaderOrErr.get());
-  CachedProfileFileName = PrefetchProfileFile;
-  CachedProfileContext = &Ctx;
-  if (std::error_code EC = CachedProfileReader->read()) {
-    LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to read profile: "
-                      << EC.message() << "\n");
-    CachedProfileReader.reset();
-    CachedProfileFileName.clear();
-    CachedProfileContext = nullptr;
-    return nullptr;
-  }
-  LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Loaded profile from "
-                    << PrefetchProfileFile << "\n");
-  return CachedProfileReader.get();
-}
 
 // ============================================================================
 // Phase 0: Precompute module-level delinquent load info
@@ -658,183 +942,18 @@ void UniversalDataPrefetch::precomputeDelinquentInfo() {
 // Helper functions
 // ============================================================================
 
-const LoadProfileEntry *UniversalDataPrefetch::getLoadProfile(
-    const Instruction *I) {
-  if (!SampleReader)
-    return nullptr;
+const LoadProfileEntry *
+UniversalDataPrefetch::getLoadProfile(const Instruction *I) {
+  auto It = Profiles.find(I);
+  if (It != Profiles.end())
+    return It->second.get();
 
-  if (const LoadProfileEntry *Drifted = DriftedProfiles.lookup(I))
-    return Drifted;
-
-  const DebugLoc &DL = I->getDebugLoc();
-  if (!DL)
-    return nullptr;
-
-  const Function *Func = I->getFunction();
-  if (!Func)
-    return nullptr;
-
-  const FunctionSamples *Samples = SampleReader->getSamplesFor(*Func);
-  if (!Samples)
-    return nullptr;
-
-  uint32_t Off = FunctionSamples::getOffset(DL);
-  uint32_t Dis = DL->getBaseDiscriminator();
-
-  const FunctionSamples *FS = Samples->findFunctionSamples(DL);
-  const LoadProfileEntry *LPE = FS ? FS->findLoadProfile(Off, Dis) : nullptr;
-
-  // Fallback: if the inline-tree FunctionSamples doesn't have the LoadProfile
-  // (because the writer only serializes top-level LoadProfiles), try looking
-  // up the top-level FunctionSamples for the same function name.
-  if (!LPE && FS) {
-    FunctionId FId = FS->getFunction();
-    if (!FId.empty()) {
-      auto It = SampleReader->getProfiles().find(FId);
-      if (It != SampleReader->getProfiles().end() && &It->second != FS)
-        LPE = It->second.findLoadProfile(Off, Dis);
-    }
-  }
-
-  // Both of those depend on the walk down the inline stack having arrived,
-  // and every step of that walk is keyed on a call site's line offset and
-  // discriminator. -fdebug-info-for-profiling -- which AutoFDO requires --
-  // gives call sites discriminators, so a profile that recorded a call site
-  // without one no longer names the same step and the walk stops short. What
-  // it stops at is some ancestor, in whose samples the load's own key means a
-  // different line entirely, and the lookups above quietly answer for that
-  // line or for nothing.
-  //
-  // Off and Dis do not depend on the path that reached the load, though. They
-  // are its position in the function it is written in, which the profile also
-  // holds samples for in its own right. So ask that function directly, which
-  // costs the inline context: a callee inlined at a hot site and a cold one
-  // gets the sites' loads confused. That is the same trade the fallback above
-  // already makes, and it is made only once the walk has failed.
-  if (!LPE) {
-    if (DISubprogram *SP = DL->getScope()->getSubprogram()) {
-      StringRef Name = SP->getLinkageName();
-      if (Name.empty())
-        Name = SP->getName();
-      if (!Name.empty())
-        if (const FunctionSamples *LeafFS = SampleReader->getSamplesFor(Name))
-          if (LeafFS != FS)
-            LPE = LeafFS->findLoadProfile(Off, Dis);
-    }
-  }
-
-  return LPE;
+  std::unique_ptr<LoadProfileEntry> E;
+  if (std::optional<LoadProfileEntry> Decoded = getLoadProfileMetadata(*I))
+    E = std::make_unique<LoadProfileEntry>(*Decoded);
+  return Profiles.insert({I, std::move(E)}).first->second.get();
 }
 
-// A load profile is keyed on the source location of the load, but what the
-// profiler saw was a program counter, and the line the binary's line table
-// gives for that program counter need not be the line the IR load carries.
-// Address arithmetic and the load itself are separate machine instructions and
-// are routinely attributed to different lines -- a load spelled in the body of
-// a loop commonly comes out on the `for` line -- and the vectorizer and
-// unroller move locations around further. When that happens every key lookup
-// in the function misses and the pass silently does nothing, on a profile that
-// is describing a real and hot miss.
-//
-// The drift stays inside the loop, though, because that is as far as the
-// instructions it came from move. So an entry landing on any line of a loop
-// names a miss in that loop, and if the loop reads exactly one address that
-// changes from iteration to iteration there is no question which load it
-// means. Two such loads and there is a question, so leave the loop alone
-// rather than move a hot profile onto an arbitrary one of them.
-void UniversalDataPrefetch::matchDriftedProfiles() {
-  if (!SampleReader || !PrefetchMatchDriftedProfiles)
-    return;
-  const FunctionSamples *Samples = SampleReader->getSamplesFor(F);
-  if (!Samples || Samples->getLoadProfiles().empty())
-    return;
-
-  // An entry a load in this function already answers for did not drift.
-  DenseSet<uint64_t> Claimed;
-  for (BasicBlock &BB : F)
-    for (Instruction &I : BB)
-      if (isa<LoadInst>(&I))
-        if (const DebugLoc &DL = I.getDebugLoc())
-          Claimed.insert(LineLocation(FunctionSamples::getOffset(DL),
-                                      DL->getBaseDiscriminator())
-                             .getHashCode());
-
-  for (Loop *TopLoop : LI->getTopLevelLoops()) {
-    for (Loop *L : depth_first(TopLoop)) {
-      LoadInst *Only = nullptr;
-      bool Ambiguous = false;
-      DenseSet<uint32_t> Offsets;
-      for (BasicBlock *BB : L->blocks()) {
-        if (LI->getLoopFor(BB) != L)
-          continue;
-        for (Instruction &I : *BB) {
-          if (const DebugLoc &DL = I.getDebugLoc())
-            Offsets.insert(FunctionSamples::getOffset(DL));
-          auto *Load = dyn_cast<LoadInst>(&I);
-          if (!Load || L->isLoopInvariant(Load->getPointerOperand()))
-            continue;
-          Ambiguous |= Only != nullptr;
-          Only = Load;
-        }
-      }
-      if (!Only || Ambiguous || getLoadProfile(Only))
-        continue;
-
-      const LineLocation *BestLoc = nullptr;
-      const LoadProfileEntry *Best = nullptr;
-      for (const auto &KV : Samples->getLoadProfiles()) {
-        if (!Offsets.count(KV.first.LineOffset) ||
-            Claimed.count(KV.first.getHashCode()))
-          continue;
-        if (!Best || KV.second.Count > Best->Count) {
-          BestLoc = &KV.first;
-          Best = &KV.second;
-        }
-      }
-      if (!Best)
-        continue;
-
-      LLVM_DEBUG(dbgs() << "  [Drift] Profile at " << *BestLoc
-                        << " matches no load; attributing to the only "
-                           "loop-varying load in "
-                        << L->getHeader()->getName() << ": " << *Only << "\n");
-      DriftedProfiles[Only] = Best;
-    }
-  }
-}
-
-// Producing nothing is the normal outcome for a function the profile has
-// nothing to say about, so the pass cannot be loud about it. A function the
-// profile does have entries for, none of which reached a load, is a different
-// thing: the profile and the IR disagree about where the code is, and no
-// amount of tuning the heuristics will help until that is fixed. Say so, under
-// -Rpass-analysis=universal-prefetch, so the disagreement is visible rather
-// than looking like an unprofitable loop.
-void UniversalDataPrefetch::reportUnmatchedProfile() {
-  if (!SampleReader)
-    return;
-  const FunctionSamples *Samples = SampleReader->getSamplesFor(F);
-  if (!Samples || Samples->getLoadProfiles().empty())
-    return;
-
-  for (BasicBlock &BB : F)
-    for (Instruction &I : BB)
-      if (isa<LoadInst>(&I) && getLoadProfile(&I))
-        return;
-
-  ORE->emit([&]() {
-    OptimizationRemarkAnalysis R(DEBUG_TYPE, "UnmatchedLoadProfile", &F);
-    R << "load profile has " << ore::NV("Entries",
-                                        Samples->getLoadProfiles().size())
-      << " entries for this function but none of them names a load in it; "
-         "the profile's source locations and the IR's debug locations "
-         "disagree";
-    return R;
-  });
-  LLVM_DEBUG(dbgs() << "  [Drift] " << Samples->getLoadProfiles().size()
-                    << " profile entries, none matched a load in "
-                    << F.getName() << "\n");
-}
 
 // Every clamped-IV computation reads the loop's final IV value from a point
 // that the preheader dominates, so the value has to be available there. After
@@ -4811,26 +4930,32 @@ bool UniversalDataPrefetch::run() {
   bool Changed = false;
   Budget = PrefetchBudgetPerFunction;
 
+  auto AnnotatedLoads = [this] {
+    unsigned N = 0;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (I.getMetadata(LLVMContext::MD_load_prof))
+          ++N;
+    return N;
+  };
+
   LLVM_DEBUG({
     dbgs() << "[UniversalPrefetch] Processing function: " << F.getName()
-           << " (profile=" << (SampleReader ? "yes" : "no") << ")\n";
+           << " (profiled loads=" << AnnotatedLoads() << ")\n";
   });
 
   if (PrefetchVerboseDump) {
     errs() << "[Prefetch] Function: " << F.getName()
-           << " (profile=" << (SampleReader ? "yes" : "no") << ")\n";
+           << " (profiled loads=" << AnnotatedLoads() << ")\n";
   }
 
   // Phase 0: Precompute module-level info
   precomputeDelinquentInfo();
 
-  matchDriftedProfiles();
-
   // Step 1: Identify candidates
   std::vector<PrefetchCandidate> Candidates = identifyCandidates();
   if (Candidates.empty()) {
     LLVM_DEBUG(dbgs() << "  No candidates found.\n");
-    reportUnmatchedProfile();
     return false;
   }
 
@@ -5003,21 +5128,44 @@ public:
     auto *TTI = &getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
     auto *ORE = &getAnalysis<OptimizationRemarkEmitterWrapperPass>().getORE();
 
-    // If --prefetch-profile-file is not set but the TM provided a profile
-    // file (from -fprofile-sample-use), use that as fallback.
-    if (PrefetchProfileFile.empty() && !ProfileFileFromTM.empty())
-      PrefetchProfileFile = ProfileFileFromTM;
-
-    // Use module-level cached profile reader (loaded once per compilation)
-    SampleProfileReader *Reader =
-        UniversalDataPrefetch::getOrCreateProfileReader(F.getContext());
-
-    UniversalDataPrefetch Impl(F, AA, BFI, DT, LI, SE, TTI, ORE, Reader);
+    UniversalDataPrefetch Impl(F, AA, BFI, DT, LI, SE, TTI, ORE);
     return Impl.run();
   }
 };
 
+class UniversalPrefetchAnnotationLegacyPass : public ModulePass {
+public:
+  static char ID;
+  std::string ProfileFileFromTM;
+
+  UniversalPrefetchAnnotationLegacyPass(StringRef ProfileFile = "")
+      : ModulePass(ID), ProfileFileFromTM(ProfileFile) {
+    initializeUniversalPrefetchAnnotationLegacyPassPass(
+        *PassRegistry::getPassRegistry());
+  }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesAll();
+  }
+
+  bool runOnModule(Module &M) override {
+    // The pass writes metadata and nothing else, so telling the pass manager
+    // nothing changed is right even where loads were annotated.
+    annotateLoadProfiles(M, ProfileFileFromTM);
+    return false;
+  }
+};
+
 } // end anonymous namespace
+
+char UniversalPrefetchAnnotationLegacyPass::ID = 0;
+INITIALIZE_PASS(UniversalPrefetchAnnotationLegacyPass,
+                "universal-prefetch-annotate",
+                "Universal Prefetch Load Profile Annotation", false, false)
+
+ModulePass *llvm::createUniversalPrefetchAnnotationPass(StringRef ProfileFile) {
+  return new UniversalPrefetchAnnotationLegacyPass(ProfileFile);
+}
 
 char UniversalDataPrefetchLegacyPass::ID = 0;
 INITIALIZE_PASS_BEGIN(UniversalDataPrefetchLegacyPass,
@@ -5053,12 +5201,7 @@ UniversalDataPrefetchPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto &TTI = AM.getResult<TargetIRAnalysis>(F);
   auto &ORE = AM.getResult<OptimizationRemarkEmitterAnalysis>(F);
 
-  // Use module-level cached profile reader (loaded once per compilation)
-  SampleProfileReader *Reader =
-      UniversalDataPrefetch::getOrCreateProfileReader(F.getContext());
-
-  UniversalDataPrefetch Impl(F, &AA, &BFI, &DT, &LI, &SE, &TTI, &ORE,
-                             Reader);
+  UniversalDataPrefetch Impl(F, &AA, &BFI, &DT, &LI, &SE, &TTI, &ORE);
   bool Changed = Impl.run();
 
   if (!Changed)

@@ -630,6 +630,9 @@ void AArch64PassConfig::addIRPasses() {
       if (PGOOpt && PGOOpt->Action == PGOOptions::SampleUse &&
           !PGOOpt->ProfileFile.empty())
         ProfileFile = PGOOpt->ProfileFile;
+      // What the profile says about each load is written onto the load first,
+      // once for the whole module; the prefetcher then reads it off the IR.
+      addPass(createUniversalPrefetchAnnotationPass(ProfileFile));
       addPass(createUniversalDataPrefetchPass(ProfileFile));
     } else if (EnableLoopDataPrefetch)
       addPass(createLoopDataPrefetchPass());

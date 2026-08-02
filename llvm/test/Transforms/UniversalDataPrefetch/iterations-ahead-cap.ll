@@ -12,9 +12,9 @@
 ; remains the profitability model's call, made on the reduced distance.
 
 ; RUN: llvm-create-load-profile --output=%t.afdo --function=stride:4:400:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -S < %s | FileCheck %s --check-prefix=FULL
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-max-iterations-ahead=16 -S < %s | FileCheck %s --check-prefix=CAPPED
 
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"

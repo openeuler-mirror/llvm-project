@@ -18,7 +18,7 @@
 ; RUN:     --function=chain3:3:150:10000 \
 ; RUN:     --function=chain3:4:250:10000 \
 ; RUN:     --function=chain3:5:400:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-top-n=1 -prefetch-use-ring-buffer=false \
 ; RUN:     -prefetch-max-miss-density=0 -prefetch-distance-factor=1.0 \
 ; RUN:     -S < %s | FileCheck %s

@@ -16,7 +16,7 @@
 ; RUN:     --function=ring:3:300:10000 --function=ring:2:300:10000
 ; The loop is deliberately tight, so the miss-density filter would reject it;
 ; this test is about the index computation alone.
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-use-ring-buffer=true -prefetch-max-miss-density=0 \
 ; RUN:     -prefetch-distance-factor=1.0 \
 ; RUN:     -S < %s | FileCheck %s

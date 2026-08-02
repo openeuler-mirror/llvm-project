@@ -14,7 +14,7 @@
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=scaled:3:400:10000 --function=unsigned_scaled:3:400:10000 \
 ; RUN:     --function=const_divisor:3:400:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
 ; RUN:     -prefetch-distance-factor=1.0 -S < %s | FileCheck %s
 

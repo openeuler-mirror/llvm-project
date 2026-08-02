@@ -13,7 +13,7 @@
 
 ; RUN: llvm-create-load-profile --output=%t.afdo --function=nest:4:400:100000
 ; RUN: opt -mtriple=aarch64-unknown-linux-gnu -mcpu=hip09 \
-; RUN:     -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN:     -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-max-miss-density=0 -prefetch-distance-factor=1.0 \
 ; RUN:     -S < %s | FileCheck %s
 

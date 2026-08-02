@@ -14,14 +14,14 @@
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=two_loops:3:400:1000000 \
 ; RUN:     --function=two_loops:19:400:1000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-max-miss-density=0 -prefetch-budget-per-function=4 \
 ; RUN:     -S < %s | FileCheck %s --check-prefix=ORDER
 
 ; RUN: llvm-create-load-profile --output=%t2.afdo \
 ; RUN:     --function=trimmed:2:200:10000 \
 ; RUN:     --function=trimmed:3:400:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t2.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t2.afdo \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
 ; RUN:     -prefetch-budget-per-function=6 -S < %s | FileCheck %s --check-prefix=TRIM
 

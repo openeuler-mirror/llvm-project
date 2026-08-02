@@ -20,7 +20,7 @@
 ; RUN:     --function=two_fields:2:12:100000 \
 ; RUN:     --function=two_fields:3:200:100000:250:4 \
 ; RUN:     --function=two_fields:4:200:100000:250:4
-; RUN: opt -passes='loop-simplify,universal-data-prefetch' \
+; RUN: opt -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
 ; RUN:     -prefetch-profile-file=%t.afdo -prefetch-max-miss-density=0.09 \
 ; RUN:     -S < %s | FileCheck %s
 

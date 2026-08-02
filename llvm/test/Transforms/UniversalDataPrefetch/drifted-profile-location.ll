@@ -14,11 +14,11 @@
 
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=drifted:2:400:10000 --function=ambiguous:2:400:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -S < %s | FileCheck %s
 
 ; Without the recovery the profile is unreachable and the pass says so.
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-match-drifted-profiles=false \
 ; RUN:     -pass-remarks-analysis=universal-prefetch -S < %s 2>&1 \
 ; RUN:     | FileCheck %s --check-prefix=NODRIFT

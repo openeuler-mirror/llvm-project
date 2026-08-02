@@ -13,7 +13,7 @@
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=dense:3:200:10000 --function=dense:4:200:10000 \
 ; RUN:     --function=sparse:3:200:10000 --function=sparse:4:200:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-iterations-ahead=64 \
 ; RUN:     -S < %s | FileCheck %s
 

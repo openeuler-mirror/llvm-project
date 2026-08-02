@@ -13,7 +13,7 @@
 ; RUN:     --function=two_index:2:300:10000 --function=two_index:3:100:10000 \
 ; RUN:     --function=two_index:4:400:10000 \
 ; RUN:     --function=deep:4:400:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-max-miss-density=0 -prefetch-top-n=1 -S < %s | FileCheck %s
 
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"

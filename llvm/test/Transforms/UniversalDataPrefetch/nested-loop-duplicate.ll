@@ -9,7 +9,7 @@
 ; RUN: llvm-create-load-profile --output=%t.afdo --function=nested:2:200:10000
 ; The loop is deliberately tight, so the miss-density filter would reject it;
 ; disable that filter here to keep this test about candidate duplication alone.
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-max-miss-density=0 -S < %s | FileCheck %s
 
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"

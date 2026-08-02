@@ -19,7 +19,7 @@
 ; RUN:     --function=two_strided:19:400:10000 \
 ; RUN:     --function=indirect_first:3:200:10000 \
 ; RUN:     --function=indirect_first:13:400:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
 ; RUN:     -prefetch-budget-per-function=8 -S < %s | FileCheck %s
 

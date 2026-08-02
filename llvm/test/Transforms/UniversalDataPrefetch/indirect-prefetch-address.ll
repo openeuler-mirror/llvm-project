@@ -8,7 +8,7 @@
 ; RUN: llvm-create-load-profile --output=%t.afdo --function=indirect:3:200:10000
 ; The loop is deliberately tight, so the miss-density filter would reject it;
 ; disable that filter here to keep this test about the prefetch address alone.
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
 ; RUN:     -S < %s | FileCheck %s
 

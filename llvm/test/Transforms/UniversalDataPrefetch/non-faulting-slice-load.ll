@@ -16,18 +16,18 @@
 ; RUN:     --function=lookup_global:5:400:10000 \
 ; RUN:     --function=lookup_ffr:5:400:10000
 ; RUN: opt -mtriple=aarch64-unknown-linux-gnu \
-; RUN:     -passes='loop-simplify,universal-data-prefetch' \
+; RUN:     -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
 ; RUN:     -prefetch-profile-file=%t.afdo -prefetch-top-n=1 \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
 ; RUN:     -prefetch-distance-factor=1.0 -S < %s | FileCheck %s
 ; RUN: opt -mtriple=aarch64-unknown-linux-gnu \
-; RUN:     -passes='loop-simplify,universal-data-prefetch' \
+; RUN:     -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
 ; RUN:     -prefetch-profile-file=%t.afdo -prefetch-top-n=1 \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
 ; RUN:     -prefetch-distance-factor=1.0 -prefetch-use-non-faulting-loads=false \
 ; RUN:     -S < %s | FileCheck %s --check-prefix=OFF
 ; RUN: opt -mtriple=x86_64-unknown-linux-gnu \
-; RUN:     -passes='loop-simplify,universal-data-prefetch' \
+; RUN:     -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
 ; RUN:     -prefetch-profile-file=%t.afdo -prefetch-top-n=1 \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
 ; RUN:     -prefetch-distance-factor=1.0 -S < %s | FileCheck %s --check-prefix=OFF

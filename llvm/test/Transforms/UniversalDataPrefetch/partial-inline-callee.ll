@@ -6,7 +6,7 @@
 ; distance.
 
 ; RUN: llvm-create-load-profile --output=%t.afdo --function=get:1:400:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-max-miss-density=0 \
 ; RUN:     -S < %s | FileCheck %s
 

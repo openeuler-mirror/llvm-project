@@ -15,7 +15,7 @@
 ; RUN:     --function=clobber:3:300:10000 --function=clobber:2:300:10000
 ; The loops are deliberately tight, so the miss-density filter would reject them;
 ; disable that filter here to keep this test about ring-buffer safety alone.
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-use-ring-buffer=true -prefetch-max-miss-density=0 \
 ; RUN:     -S < %s | FileCheck %s
 

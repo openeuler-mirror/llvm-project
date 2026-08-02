@@ -50,4 +50,5 @@ void llvm::initializeScalarOpts(PassRegistry &Registry) {
   initializePlaceBackedgeSafepointsLegacyPassPass(Registry);
   initializePostInlineEntryExitInstrumenterPass(Registry);
   initializeUniversalDataPrefetchLegacyPassPass(Registry);
+  initializeUniversalPrefetchAnnotationLegacyPassPass(Registry);
 }

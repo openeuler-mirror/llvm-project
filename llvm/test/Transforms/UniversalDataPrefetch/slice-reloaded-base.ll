@@ -15,7 +15,7 @@
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=via_ptr:2:12:100000 \
 ; RUN:     --function=via_ptr:3:200:100000:250:4
-; RUN: opt -passes='loop-simplify,universal-data-prefetch' \
+; RUN: opt -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
 ; RUN:     -prefetch-profile-file=%t.afdo -S < %s | FileCheck %s
 
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"

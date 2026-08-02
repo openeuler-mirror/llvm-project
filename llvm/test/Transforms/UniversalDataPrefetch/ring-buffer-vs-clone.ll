@@ -18,7 +18,7 @@
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=cheap_index:4:300:10000 --function=cheap_index:3:5:10000 \
 ; RUN:     --function=dear_index:4:300:10000 --function=dear_index:3:20:10000
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-max-miss-density=0 -prefetch-distance-factor=1.0 \
 ; RUN:     -S < %s | FileCheck %s
 

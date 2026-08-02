@@ -14,7 +14,7 @@
 ; RUN:     --function=from_l3:3:200:10000:200:2 \
 ; RUN:     --function=from_dram:3:200:10000:200:3 \
 ; RUN:     --function=from_remote:3:200:10000:200:4
-; RUN: opt -passes=universal-data-prefetch -prefetch-profile-file=%t.afdo \
+; RUN: opt -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -S < %s | FileCheck %s
 
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"

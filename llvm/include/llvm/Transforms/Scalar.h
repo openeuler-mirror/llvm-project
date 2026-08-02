@@ -21,6 +21,7 @@ namespace llvm {
 
 class Function;
 class FunctionPass;
+class ModulePass;
 class Pass;
 
 //===----------------------------------------------------------------------===//
@@ -195,6 +196,13 @@ FunctionPass *createNaryReassociatePass();
 FunctionPass *createLoopDataPrefetchPass();
 
 FunctionPass *createUniversalDataPrefetchPass(StringRef ProfileFile = "");
+
+//===----------------------------------------------------------------------===//
+//
+// UniversalPrefetchAnnotation - Write each load's sample profile onto the
+// load as !load_prof metadata.
+//
+ModulePass *createUniversalPrefetchAnnotationPass(StringRef ProfileFile = "");
 
 //===----------------------------------------------------------------------===//
 //

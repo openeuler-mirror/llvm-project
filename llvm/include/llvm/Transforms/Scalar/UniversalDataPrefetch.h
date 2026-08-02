@@ -30,6 +30,25 @@
 namespace llvm {
 
 class Function;
+class Module;
+
+/// Reads the sample profile's load latency section and writes what it says
+/// about each load onto the load itself, as `!load_prof` metadata.
+///
+/// Reaching a load's profile means naming its position in the function it was
+/// written in and walking the inline stack that reached it, both of which are
+/// keyed on line offsets and discriminators that the profile has to have named
+/// the same way. Doing that once, here, leaves one implementation of that
+/// keying rather than one per consumer, and it attaches the answer to the load
+/// rather than leaving it to be recomputed from a debug location that inlining,
+/// unrolling and vectorization go on to move.
+class UniversalPrefetchAnnotationPass
+    : public PassInfoMixin<UniversalPrefetchAnnotationPass> {
+public:
+  UniversalPrefetchAnnotationPass() = default;
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+};
 
 /// An optimization pass inserting data prefetches based on SPE load latency
 /// profile data.

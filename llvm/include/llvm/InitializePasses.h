@@ -167,6 +167,7 @@ void initializeLocalStackSlotPassPass(PassRegistry &);
 void initializeLocalizerPass(PassRegistry &);
 void initializeLoopDataPrefetchLegacyPassPass(PassRegistry &);
 void initializeUniversalDataPrefetchLegacyPassPass(PassRegistry &);
+void initializeUniversalPrefetchAnnotationLegacyPassPass(PassRegistry &);
 void initializeLoopExtractorLegacyPassPass(PassRegistry &);
 void initializeLoopInfoWrapperPassPass(PassRegistry &);
 void initializeLoopPassPass(PassRegistry &);
