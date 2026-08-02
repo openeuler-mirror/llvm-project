@@ -512,6 +512,8 @@ private:
   void reportUnmatchedProfile();
   DenseMap<const Instruction *, const LoadProfileEntry *> DriftedProfiles;
   bool canUseLoopEndValue(Loop *L, Value *EndVal);
+  Value *rebuildAtHeader(Loop *L, Value *V, IRBuilder<> *Builder,
+                         Instruction *InsertPt, unsigned Depth = 0);
   Value *cloneCallerChain(PHINode *IV, Value *SafeIV, Value *V,
                           IRBuilder<> &Builder);
   bool isMissThroughputSaturated(Loop *L);
@@ -800,6 +802,68 @@ bool UniversalDataPrefetch::canUseLoopEndValue(Loop *L, Value *EndVal) {
     return true;
   bool Changed = false;
   return L->makeLoopInvariant(EndInst, Changed);
+}
+
+// The end value read from the latch's comparison need not be available where
+// the clamp is built. It is often computed in the body -- a loop bounded by a
+// container's size recomputes that size every iteration, because a call in the
+// body might have reallocated -- and hoisting it then fails. What is available
+// at the header is the same expression one iteration back: every value the body
+// feeds across the back edge is held by a header PHI, so substituting each such
+// value with its PHI rebuilds the expression there. For a bound that does not
+// change that is the same number; for one that does it is the bound as of this
+// iteration, which is what the loop's own accesses are checked against and so
+// the right thing to clamp a read of the same array to.
+//
+// A null Builder means answer whether the rebuild is possible without doing it,
+// so the placement decision can use the same rules the code generator will.
+Value *UniversalDataPrefetch::rebuildAtHeader(Loop *L, Value *V,
+                                              IRBuilder<> *Builder,
+                                              Instruction *InsertPt,
+                                              unsigned Depth) {
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || DT->dominates(I, InsertPt))
+    return V;
+  if (Depth > 8 || !L->contains(I))
+    return nullptr;
+
+  // A value the body computes and hands to the next iteration is already
+  // present at the header under the name of the PHI that receives it.
+  BasicBlock *Latch = L->getLoopLatch();
+  if (Latch)
+    for (PHINode &PN : L->getHeader()->phis())
+      if (PN.getIncomingValueForBlock(Latch) == V)
+        return &PN;
+
+  // Rebuilding means executing the instruction one iteration early, on the
+  // header's path rather than its own. Only instructions that are safe wherever
+  // they run may move like that, and re-reading memory is not safe: the value
+  // the body loaded is not necessarily what the same address holds now.
+  if (I->mayReadOrWriteMemory() || !isSafeToSpeculativelyExecute(I) ||
+      isa<PHINode>(I))
+    return nullptr;
+
+  SmallVector<Value *, 4> Ops;
+  for (Value *Op : I->operands()) {
+    Value *R = rebuildAtHeader(L, Op, Builder, InsertPt, Depth + 1);
+    if (!R)
+      return nullptr;
+    Ops.push_back(R);
+  }
+  if (!Builder)
+    return I; // Dry run: a non-null answer only means "possible".
+
+  Instruction *Clone = I->clone();
+  Clone->setName(I->getName() + ".hdr");
+  // The clone stands one iteration earlier than the original, so any fact the
+  // original's flags assert about its own operands need not hold for these.
+  Clone->setDebugLoc(DebugLoc());
+  Clone->dropUBImplyingAttrsAndMetadata();
+  Clone->dropPoisonGeneratingFlags();
+  for (unsigned Idx = 0; Idx < Ops.size(); ++Idx)
+    Clone->setOperand(Idx, Ops[Idx]);
+  Builder->Insert(Clone);
+  return Clone;
 }
 
 // A loop that misses on most of the little work it does is bounded by memory
@@ -3064,16 +3128,20 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
         // Check that loop bounds values dominate the preheader.
         // After unrolling/optimization, EndVal might be computed inside
-        // the loop body. Try to hoist it to the preheader.
-        // If hoisting fails, we skip the boundary check — llvm.prefetch
+        // the loop body. Try to hoist it to the preheader, and failing that
+        // to rebuild it at the header from the previous iteration's values.
+        // If neither works, we skip the boundary check — llvm.prefetch
         // is non-faulting, so out-of-bounds prefetches are harmless.
         auto LoopLB = C.L->getBounds(*SE);
         if (!LoopLB) {
           ++NumSkippedSafety;
           return P;
         }
+        Value *EndVal = &LoopLB->getFinalIVValue();
         bool CanBoundCheck =
-            canUseLoopEndValue(C.L, &LoopLB->getFinalIVValue());
+            canUseLoopEndValue(C.L, EndVal) ||
+            rebuildAtHeader(C.L, EndVal, /*Builder=*/nullptr,
+                            &*C.L->getHeader()->getFirstInsertionPt());
 
         // Running the slice unclamped is harmless for the prefetch itself,
         // which does not fault, but not for a cloned index load: that is a
@@ -4168,22 +4236,34 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   // it does not fault -- but a cloned index load does not, being a real
   // dereference of an address the loop may never reach. findPlacement rejects
   // that combination; this is the second line of defence.
-  bool HasBound = P.CanBoundCheck && canUseLoopEndValue(L, EndVal);
-  if (!HasBound && !Info.IndexLoads.empty()) {
+  Value *Bound = nullptr;
+  if (P.CanBoundCheck) {
+    Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+    // Preferably the bound is computed once, before the loop. Failing that it
+    // is rebuilt at the header from the values the previous iteration handed
+    // over, which costs a few instructions per iteration but is the only way to
+    // clamp against a bound the body recomputes.
+    if (canUseLoopEndValue(L, EndVal)) {
+      IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
+      Bound = Info.PositiveStep
+                  ? PreBuilder.CreateSub(EndVal, StepC, "loop_bound")
+                  : PreBuilder.CreateAdd(EndVal, StepC, "loop_bound");
+    } else if (Value *HdrEnd = rebuildAtHeader(L, EndVal, &Builder, InsertPt)) {
+      Bound = Info.PositiveStep
+                  ? Builder.CreateSub(HdrEnd, StepC, "loop_bound")
+                  : Builder.CreateAdd(HdrEnd, StepC, "loop_bound");
+    }
+  }
+  if (!Bound && !Info.IndexLoads.empty()) {
+    // Without a bound there is no clamp, which the prefetch itself survives --
+    // it does not fault -- but a cloned index load does not, being a real
+    // dereference of an address the loop may never reach. findPlacement rejects
+    // that combination; this is the second line of defence.
     LLVM_DEBUG(dbgs() << "  No bound to clamp the index load's address to\n");
     ++NumSkippedSafety;
     return false;
   }
-
-  Value *Bound = nullptr;
-  if (HasBound) {
-    IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
-    Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
-    Bound = Info.PositiveStep
-                ? PreBuilder.CreateSub(EndVal, StepC, "loop_bound")
-                : PreBuilder.CreateAdd(EndVal, StepC, "loop_bound");
-    LLVM_DEBUG(dbgs() << "  Bound: " << *Bound << "\n");
-  }
+  LLVM_DEBUG(if (Bound) dbgs() << "  Bound: " << *Bound << "\n");
 
   // What has been built at each distance so far. A stage is the slice as it
   // comes out at one distance, and two stages at the same distance compute the
@@ -4207,9 +4287,9 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
           IVTy, Info.PositiveStep ? (int64_t)Distance * Info.Step
                                   : -(int64_t)Distance * Info.Step);
       Value *SafeIV =
-          HasBound ? clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep,
-                                     Builder)
-                   : Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
+          Bound ? clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep,
+                                  Builder)
+                : Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
       LLVM_DEBUG(dbgs() << "  Advanced IV for " << Distance
                         << " iterations ahead: " << *SafeIV << "\n");
       VMap[IV] = SafeIV;
