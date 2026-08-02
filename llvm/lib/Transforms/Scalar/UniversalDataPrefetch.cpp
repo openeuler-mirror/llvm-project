@@ -655,23 +655,48 @@ const LoadProfileEntry *UniversalDataPrefetch::getLoadProfile(
   if (!Samples)
     return nullptr;
 
-  const FunctionSamples *FS = Samples->findFunctionSamples(DL);
-  if (!FS)
-    return nullptr;
-
   uint32_t Off = FunctionSamples::getOffset(DL);
   uint32_t Dis = DL->getBaseDiscriminator();
-  const LoadProfileEntry *LPE = FS->findLoadProfile(Off, Dis);
+
+  const FunctionSamples *FS = Samples->findFunctionSamples(DL);
+  const LoadProfileEntry *LPE = FS ? FS->findLoadProfile(Off, Dis) : nullptr;
 
   // Fallback: if the inline-tree FunctionSamples doesn't have the LoadProfile
   // (because the writer only serializes top-level LoadProfiles), try looking
   // up the top-level FunctionSamples for the same function name.
-  if (!LPE) {
+  if (!LPE && FS) {
     FunctionId FId = FS->getFunction();
     if (!FId.empty()) {
       auto It = SampleReader->getProfiles().find(FId);
       if (It != SampleReader->getProfiles().end() && &It->second != FS)
         LPE = It->second.findLoadProfile(Off, Dis);
+    }
+  }
+
+  // Both of those depend on the walk down the inline stack having arrived,
+  // and every step of that walk is keyed on a call site's line offset and
+  // discriminator. -fdebug-info-for-profiling -- which AutoFDO requires --
+  // gives call sites discriminators, so a profile that recorded a call site
+  // without one no longer names the same step and the walk stops short. What
+  // it stops at is some ancestor, in whose samples the load's own key means a
+  // different line entirely, and the lookups above quietly answer for that
+  // line or for nothing.
+  //
+  // Off and Dis do not depend on the path that reached the load, though. They
+  // are its position in the function it is written in, which the profile also
+  // holds samples for in its own right. So ask that function directly, which
+  // costs the inline context: a callee inlined at a hot site and a cold one
+  // gets the sites' loads confused. That is the same trade the fallback above
+  // already makes, and it is made only once the walk has failed.
+  if (!LPE) {
+    if (DISubprogram *SP = DL->getScope()->getSubprogram()) {
+      StringRef Name = SP->getLinkageName();
+      if (Name.empty())
+        Name = SP->getName();
+      if (!Name.empty())
+        if (const FunctionSamples *LeafFS = SampleReader->getSamplesFor(Name))
+          if (LeafFS != FS)
+            LPE = LeafFS->findLoadProfile(Off, Dis);
     }
   }
 
