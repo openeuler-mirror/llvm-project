@@ -320,6 +320,21 @@ struct IndirectAccessInfo {
   };
   DenseMap<const PHINode *, SelectRecipe> PhiSelects;
 
+  /// Header PHIs in the address slice that carry a value across the back edge,
+  /// mapped to the value they carry. What such a PHI holds on one iteration is
+  /// what the loop computed on the one before, so the clone does not rebuild
+  /// the PHI: it is the clone of the carried value, which is the same slice
+  /// advanced by the same amount. The address that comes out is then the one
+  /// the loop reads a further iteration on -- an address it does read, one
+  /// iteration later than the distance asked for, which is the direction to err
+  /// in and is why the carried value can stand in for the PHI unshifted.
+  ///
+  /// Only a value the PHI does not itself reach is admitted. A PHI reached from
+  /// its own carried value is a recurrence, and a recurrence has no iteration
+  /// the loop has not reached yet to be advanced to: getting there means
+  /// walking it, which is the work the prefetch was meant to get ahead of.
+  DenseMap<const PHINode *, Value *> CarriedPhis;
+
   /// Slice divisions whose divisor the clone has to force off the values that
   /// trap before running them.
   SmallPtrSet<const Instruction *, 2> SanitizeDivisor;
@@ -2251,6 +2266,46 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
 // the one immediately dominating the join. Anything else -- a merge of paths
 // from different branches, a loop-carried PHI -- would need the paths'
 // conditions reconstructed, which is a different problem.
+/// Match a header PHI that carries a value across the back edge, and hand back
+/// the value it carries.
+///
+/// This is the general form of hoisting over the back edge, of which advancing
+/// an induction variable in closed form is the special case: the value on the
+/// next iteration is not an expression of this one, it is whatever the loop
+/// body computes, so what the clone needs is that body computation rather than
+/// the PHI. The one shape that does not yield to it is a value that feeds
+/// itself -- a recurrence, where reaching iteration i+D means walking D steps
+/// and each step is the memory access the prefetch exists to get ahead of.
+static bool matchCarriedPhi(PHINode *PN, const Loop *L, Value *&Carried) {
+  if (PN->getParent() != L->getHeader() || PN->getNumIncomingValues() != 2)
+    return false;
+  BasicBlock *Latch = L->getLoopLatch();
+  BasicBlock *Preheader = L->getLoopPreheader();
+  if (!Latch || !Preheader || PN->getBasicBlockIndex(Latch) < 0 ||
+      PN->getBasicBlockIndex(Preheader) < 0)
+    return false;
+
+  auto *FromLatch = dyn_cast<Instruction>(PN->getIncomingValueForBlock(Latch));
+  if (!FromLatch || !L->contains(FromLatch->getParent()))
+    return false;
+
+  // A value the PHI reaches is a recurrence.
+  SmallVector<Instruction *, 8> Worklist{FromLatch};
+  SmallPtrSet<Instruction *, 8> Seen{FromLatch};
+  while (!Worklist.empty()) {
+    Instruction *I = Worklist.pop_back_val();
+    if (I == PN)
+      return false;
+    for (Value *Op : I->operands())
+      if (auto *OpInst = dyn_cast<Instruction>(Op))
+        if (L->contains(OpInst->getParent()) && Seen.insert(OpInst).second)
+          Worklist.push_back(OpInst);
+  }
+
+  Carried = FromLatch;
+  return true;
+}
+
 bool UniversalDataPrefetch::buildPhiSelectRecipe(
     PHINode *PN, Loop *L, IndirectAccessInfo::SelectRecipe &R) {
   if (PN->getNumIncomingValues() < 2)
@@ -2431,6 +2486,22 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
   };
 
   if (auto *PN = dyn_cast<PHINode>(I)) {
+    // A PHI fed across the back edge is not rebuilt: what it will hold on the
+    // next iteration is what the body computes on this one, so the clone of
+    // that computation stands in for it directly.
+    if (auto Carried = Info.CarriedPhis.find(PN);
+        Carried != Info.CarriedPhis.end()) {
+      Value *Stands = Remap(Carried->second);
+      // Standing in for the PHI means having been rebuilt: the carried value
+      // itself is what the loop holds now, one iteration short of the PHI.
+      if (Stands == Carried->second)
+        return nullptr;
+      VMap[I] = Stands;
+      LLVM_DEBUG(dbgs() << "  Slice PHI takes the value carried into it: "
+                        << *Stands << "\n");
+      return Stands;
+    }
+
     auto It = Info.PhiSelects.find(PN);
     if (It == Info.PhiSelects.end())
       return nullptr;
@@ -2578,6 +2649,17 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         // of the address computation and would only be cloned dead.
         if (isLoopIV(PN))
           continue;
+        // A header PHI that is not the induction variable may still be one the
+        // loop body feeds across the back edge. The clone takes the carried
+        // value in its place, so that value is what the slice needs.
+        Value *Carried = nullptr;
+        if (matchCarriedPhi(PN, L, Carried)) {
+          Info.CarriedPhis[PN] = Carried;
+          if (auto *CarriedInst = dyn_cast<Instruction>(Carried))
+            if (!Visited.count(CarriedInst))
+              Worklist.push_back({CarriedInst, false});
+          continue;
+        }
         // Any other PHI merges the arms of a branch or a switch. What that
         // terminator tests is not one of the PHI's operands but is needed to
         // rebuild it as selects, so pull it into the slice too.
@@ -2630,8 +2712,9 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         }
       }
       // Not an induction variable. It stays in the slice only if the DFS
-      // recognised it as an arm merge and recorded how to rebuild it.
-      if (Info.PhiSelects.count(PN))
+      // recognised it as an arm merge or as carrying a value across the back
+      // edge, and recorded what to rebuild it from.
+      if (Info.PhiSelects.count(PN) || Info.CarriedPhis.count(PN))
         continue;
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I
                         << " SCEV: " << *PHISCEV << "\n");
@@ -2734,7 +2817,12 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // another arm was taken, and no clamp here can bound where it reads. Only
   // arms that cannot fault may be flattened. Everything on the path to the load
   // dominates its block; the arms are exactly what does not.
-  if (!Info.PhiSelects.empty()) {
+  //
+  // A value carried across the back edge is the other thing that does not: it
+  // is computed after the load, in the latch or under a branch reaching it, so
+  // running it before the load is speculation of the same kind and answers to
+  // the same requirement.
+  if (!Info.PhiSelects.empty() || !Info.CarriedPhis.empty()) {
     for (Instruction *I : PostOrder) {
       if (DT->dominates(I->getParent(), TargetLoad->getParent()))
         continue;
@@ -3286,8 +3374,10 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     const IndirectAccessInfo &Info = P.Indirect;
     Cost += Info.PreIndexInsts.size() + Info.PostIndexInsts.size() +
             Info.IndexLoads.size();
-    // A PHI in the slice is counted once above and rebuilt as more than one.
+    // A PHI in the slice is counted once above and rebuilt as more than one --
+    // or, when it only carries a value, as nothing at all.
     Cost += phiSelectCost(Info) - Info.PhiSelects.size();
+    Cost -= std::min<unsigned>(Cost, Info.CarriedPhis.size());
     // Each index prefetch is an address and a call of its own.
     Cost += 2 * P.numIndexPrefetches();
     // A prefetch for a load further down the chain is not one address away: it
