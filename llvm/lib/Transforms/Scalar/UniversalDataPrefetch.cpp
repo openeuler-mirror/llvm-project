@@ -216,6 +216,8 @@ STATISTIC(NumSkippedDistance, "Candidates skipped by distance check");
 STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
 STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
 STATISTIC(NumPreLoopPrefetches, "Prefetches inserted in a loop preheader");
+STATISTIC(NumPromotedPrefetches,
+          "Prefetches for a short inner loop issued from the enclosing loop");
 STATISTIC(NumSkippedSameCacheLine, "Candidates already covered by another's line");
 
 // ============================================================================
@@ -228,7 +230,16 @@ namespace {
 enum class CandidateLayer { LoopLocal, CrossFunction, CallChain };
 
 /// Describes the prefetch placement direction.
-enum class PrefetchDirection { Skip, DirectionA, DirectionB, DirectionBIndirect };
+enum class PrefetchDirection {
+  Skip,
+  DirectionA,
+  DirectionB,
+  DirectionBIndirect,
+  // Issued from the loop the load is in, but a distance counted in the
+  // iterations of the loop enclosing it, because the inner one is too short to
+  // supply that distance itself.
+  DirectionBPromoted
+};
 
 /// A delinquent load identified as a prefetch candidate.
 struct PrefetchCandidate {
@@ -340,6 +351,13 @@ struct PlacementDecision {
   // prefetch of its own. A nonzero one buys a second clone of the slice up to
   // that load, at that distance.
   SmallVector<unsigned, 2> DeepDistances;
+
+  // For DirectionBPromoted: how many prefetches it takes to cover the span the
+  // inner loop reads, and how many of its iterations each one covers. TargetLoop
+  // is the enclosing loop whose iterations Distance counts; the candidate's own
+  // loop is the short one they are issued from.
+  unsigned PromotedCount = 0;
+  uint64_t PromotedItersPerLine = 1;
 
   unsigned numIndexPrefetches() const {
     return count_if(IndexDistances, [](unsigned D) { return D > 0; });
@@ -477,6 +495,12 @@ private:
   unsigned estimateIterationTime(Loop *L);
   unsigned estimateTripCount(Loop *L);
   bool fitDistanceToTripCount(Loop *L, unsigned &Distance);
+  bool strideCoveredByHardware(int64_t StrideBytes) const;
+  bool promoteToEnclosingLoop(const PrefetchCandidate &C,
+                              const SCEVAddRecExpr *AddRec,
+                              PlacementDecision &P);
+  bool generatePromotedPrefetchCode(PrefetchCandidate &C,
+                                    const PlacementDecision &P);
   unsigned emitPreLoopPrefetches(Loop *L, const SCEVAddRecExpr *AddRec,
                                  unsigned Distance);
   unsigned countInsnsBefore(Instruction *I);
@@ -1011,6 +1035,127 @@ bool UniversalDataPrefetch::fitDistanceToTripCount(Loop *L,
                     << (Distance + 1) << ", reducing distance to " << Reduced
                     << "\n");
   Distance = Reduced;
+  return true;
+}
+
+/// Whether a walk of this stride is one the hardware prefetcher can be expected
+/// to follow, in which case a software prefetch is a wasted instruction.
+///
+/// The target's own figure is set for its prefetch pass and sits well above a
+/// cache line on some cores, but an access already known from the profile to
+/// miss is past what a stride predictor picks up for free once it is a line or
+/// more apart, so the threshold used here is the lower of the two.
+bool UniversalDataPrefetch::strideCoveredByHardware(int64_t StrideBytes) const {
+  unsigned Min = TTI->getMinPrefetchStride(0, 0, 0, false);
+  unsigned LineSize = TTI->getCacheLineSize();
+  if (LineSize > 0 && LineSize < Min)
+    Min = LineSize;
+  if (Min <= 1)
+    return false;
+
+  uint64_t Abs = (uint64_t)std::abs(StrideBytes);
+  if (Abs >= Min)
+    return false;
+
+  LLVM_DEBUG(dbgs() << "  Stride " << Abs << " < min " << Min
+                    << ", the hardware follows it, skipping\n");
+  return true;
+}
+
+/// A loop too short to be prefetched from the inside can still be prefetched,
+/// from the loop enclosing it.
+///
+/// Issuing a prefetch D iterations ahead needs D iterations to exist. A loop of
+/// eight cannot hide four hundred cycles however the distance is chosen, and
+/// halving the distance to fit -- which is all a short loop with nothing around
+/// it is left with -- hides a fraction of it on half the iterations.
+///
+/// What such a loop reads is a span of a fixed size, though, and where that span
+/// will be some number of *outer* iterations from now is an ordinary affine
+/// question in the enclosing loop's terms. So the prefetch leaves the inner
+/// loop: it is issued once per outer iteration, from the inner loop's preheader,
+/// and covers the whole span at the outer loop's own distance.
+bool UniversalDataPrefetch::promoteToEnclosingLoop(const PrefetchCandidate &C,
+                                                   const SCEVAddRecExpr *AddRec,
+                                                   PlacementDecision &P) {
+  Loop *Outer = C.L->getParentLoop();
+  if (!Outer || !C.L->getLoopPreheader())
+    return false;
+
+  // How wide the span is has to be known, or there is no telling how many
+  // prefetches it takes to cover it.
+  unsigned TripCount = estimateTripCount(C.L);
+  if (!TripCount)
+    return false;
+
+  const auto *InnerStep =
+      dyn_cast<SCEVConstant>(AddRec->getStepRecurrence(*SE));
+  if (!InnerStep || InnerStep->getAPInt() == 0)
+    return false;
+
+  // Where the span starts has to move with the outer loop; that is what makes
+  // it reachable ahead of time from there.
+  const auto *SpanStart = dyn_cast<SCEVAddRecExpr>(AddRec->getStart());
+  if (!SpanStart || SpanStart->getLoop() != Outer || !SpanStart->isAffine()) {
+    LLVM_DEBUG(dbgs() << "  [Promote] the span does not move with "
+                      << Outer->getHeader()->getName() << "\n");
+    return false;
+  }
+
+  // What the hardware would have to follow is the step from one span to the
+  // next: the steps within a span are contiguous and short, and there are not
+  // enough of them for a predictor to lock on before the span ends.
+  const SCEV *OuterStep = SpanStart->getStepRecurrence(*SE);
+  if (const auto *OuterConst = dyn_cast<SCEVConstant>(OuterStep))
+    if (strideCoveredByHardware(OuterConst->getAPInt().getSExtValue()))
+      return false;
+
+  unsigned OuterIterTime = estimateIterationTime(Outer);
+  if (!OuterIterTime)
+    return false;
+  unsigned Distance = latencyInIterations(C.Profile, OuterIterTime);
+  if (Distance > PrefetchMaxIterationsAhead)
+    Distance = PrefetchMaxIterationsAhead;
+  if (!fitDistanceToTripCount(Outer, Distance))
+    return false;
+
+  // One prefetch per line the span touches. They are issued back to back and so
+  // are outstanding together, which is where the gain is and also what bounds
+  // how many are worth issuing -- the same reason the head of a loop is covered
+  // whole or not at all.
+  unsigned LineSize = TTI->getCacheLineSize();
+  uint64_t StepBytes = (uint64_t)std::abs(InnerStep->getAPInt().getSExtValue());
+  uint64_t ItersPerLine =
+      LineSize ? std::max<uint64_t>(1, LineSize / StepBytes) : 1;
+  uint64_t Count = ((uint64_t)TripCount + ItersPerLine - 1) / ItersPerLine;
+  if (Count > PrefetchPreLoopCount) {
+    LLVM_DEBUG(dbgs() << "  [Promote] a span of " << TripCount
+                      << " iterations needs " << Count << " prefetches, over the "
+                      << PrefetchPreLoopCount
+                      << " that stay outstanding together\n");
+    return false;
+  }
+
+  const SCEV *Advanced = SE->getAddExpr(
+      SpanStart, SE->getMulExpr(OuterStep,
+                                SE->getConstant(OuterStep->getType(), Distance)));
+  SCEVExpander Expander(*SE, F.getDataLayout(), "promoted_addr");
+  if (!Expander.isSafeToExpand(Advanced)) {
+    LLVM_DEBUG(dbgs() << "  [Promote] advanced span start not safe to expand\n");
+    return false;
+  }
+
+  P.Dir = PrefetchDirection::DirectionBPromoted;
+  P.TargetLoop = Outer;
+  P.Distance = Distance;
+  P.PromotedCount = Count;
+  P.PromotedItersPerLine = ItersPerLine;
+
+  LLVM_DEBUG(dbgs() << "  [Promote] " << Count << " prefetches from "
+                    << C.L->getLoopPreheader()->getName() << ", " << Distance
+                    << " iterations of " << Outer->getHeader()->getName()
+                    << " ahead (outer iteration " << OuterIterTime
+                    << " cycles)\n");
   return true;
 }
 
@@ -2736,35 +2881,6 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       return P;
     }
 
-    // Check stride is large enough.
-    // For HIP09/HIP12, MinPrefetchStride=1024. This is designed for
-    // hardware prefetcher interaction (avoid interfering with HW prefetcher
-    // on small strides). For software prefetch, the threshold should be
-    // lower — we should prefetch any strided access that causes cache misses.
-    // Use a lower threshold: prefetch if stride >= CacheLineSize (64 bytes).
-    unsigned TargetMinStride = TTI->getMinPrefetchStride(0, 0, 0, false);
-    unsigned CacheLineSize = TTI->getCacheLineSize();
-    if (CacheLineSize > 0 && CacheLineSize < TargetMinStride)
-      TargetMinStride = CacheLineSize;  // Lower threshold: at least 1 cache line
-    if (TargetMinStride > 1) {
-      const auto *ConstStride = dyn_cast<SCEVConstant>(AddRec->getStepRecurrence(*SE));
-      if (!ConstStride) {
-        // Non-constant stride (e.g., runtime parameter like cols).
-        // If the load is delinquent (from profile), prefetch it regardless
-        // of stride — the profile tells us it causes cache misses.
-        LLVM_DEBUG(dbgs() << "  Non-constant stride, but load is delinquent, "
-                          << "continuing without stride check\n");
-      } else {
-        unsigned AbsStride = std::abs(ConstStride->getAPInt().getSExtValue());
-        if (TargetMinStride > AbsStride) {
-          LLVM_DEBUG(dbgs() << "  Stride " << AbsStride << " < min "
-                            << TargetMinStride << ", skipping\n");
-          ++NumSkippedDistance;
-          return P;
-        }
-      }
-    }
-
     unsigned IterTime = estimateIterationTime(C.L);
     LLVM_DEBUG(dbgs() << "  [findPlacement] IterTime=" << IterTime << "\n");
     if (IterTime == 0) {
@@ -2781,8 +2897,32 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       Distance = PrefetchMaxIterationsAhead;
     }
 
-    LLVM_DEBUG(dbgs() << "  [findPlacement] TripCount="
-                      << estimateTripCount(C.L) << "\n");
+    unsigned TripCount = estimateTripCount(C.L);
+    LLVM_DEBUG(dbgs() << "  [findPlacement] TripCount=" << TripCount << "\n");
+
+    // A loop with fewer iterations than the distance has that much less lead
+    // time to give, and no arrangement of the prefetch inside it recovers the
+    // rest. Where there is an enclosing loop, it has the iterations instead.
+    // This is asked before the stride check below, because a promoted prefetch
+    // walks the enclosing loop's stride rather than this one's.
+    if (TripCount && TripCount < Distance &&
+        promoteToEnclosingLoop(C, AddRec, P))
+      return P;
+
+    if (const auto *ConstStride =
+            dyn_cast<SCEVConstant>(AddRec->getStepRecurrence(*SE))) {
+      if (strideCoveredByHardware(ConstStride->getAPInt().getSExtValue())) {
+        ++NumSkippedDistance;
+        return P;
+      }
+    } else {
+      // Nothing is known about a stride that is a value the function was
+      // handed, and the profile says the load misses whatever it turns out to
+      // be, so the question the check asks does not arise.
+      LLVM_DEBUG(dbgs() << "  Non-constant stride, but load is delinquent, "
+                        << "continuing without stride check\n");
+    }
+
     if (!fitDistanceToTripCount(C.L, Distance))
       return P;
 
@@ -3019,6 +3159,11 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // Apply IPC degradation multiplier for loop body expansion.
     unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice);
     Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
+  } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
+    // These run once per outer iteration, which is once per span rather than
+    // once per read, so what they cost is spread over the reads in the span.
+    unsigned TripCount = std::max(1u, estimateTripCount(C.L));
+    Overhead = 2.0f * P.PromotedCount * C.Profile.Count / (float)TripCount;
   } else {
     // Direct SCEV-based: just prefetch instruction overhead
     Overhead = 1.0f * C.Profile.Count;
@@ -3084,6 +3229,10 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
               .size() +
           1;
     }
+  } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
+    // One address and one call per line of the span, all of them in the inner
+    // preheader, which is on the enclosing loop's hot path.
+    Cost = 2 * P.PromotedCount;
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     Cost += P.CalleeSlice->Slice.size();
   }
@@ -3935,6 +4084,57 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   return true;
 }
 
+/// Cover the span the short inner loop is about to read, at a distance counted
+/// in the enclosing loop's iterations. The prefetches go in the inner loop's
+/// preheader, which runs once per outer iteration, so this is an outer-loop
+/// prefetch that happens to sit where the span it covers is about to be read.
+bool UniversalDataPrefetch::generatePromotedPrefetchCode(
+    PrefetchCandidate &C, const PlacementDecision &P) {
+  const auto *AddRec =
+      cast<SCEVAddRecExpr>(SE->getSCEV(C.Load->getPointerOperand()));
+  const auto *SpanStart = cast<SCEVAddRecExpr>(AddRec->getStart());
+  const SCEV *InnerStep = AddRec->getStepRecurrence(*SE);
+  const SCEV *OuterStep = SpanStart->getStepRecurrence(*SE);
+
+  // Where the span will start, P.Distance outer iterations from now.
+  const SCEV *Advanced = SE->getAddExpr(
+      SpanStart,
+      SE->getMulExpr(OuterStep,
+                     SE->getConstant(OuterStep->getType(), P.Distance)));
+
+  BasicBlock *Preheader = C.L->getLoopPreheader();
+  Instruction *InsertPt = Preheader->getTerminator();
+  IRBuilder<> Builder(InsertPt);
+  SCEVExpander Expander(*SE, F.getDataLayout(), "promoted_addr");
+  Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
+      F.getParent(), Intrinsic::prefetch, Builder.getPtrTy());
+
+  for (unsigned K = 0; K < P.PromotedCount; ++K) {
+    const SCEV *Addr = SE->getAddExpr(
+        Advanced,
+        SE->getMulExpr(InnerStep,
+                       SE->getConstant(InnerStep->getType(),
+                                       K * P.PromotedItersPerLine)));
+    Value *AddrVal =
+        Expander.expandCodeFor(Addr, Builder.getPtrTy(), InsertPt);
+    Builder.CreateCall(PrefetchFunc, {AddrVal, Builder.getInt32(0),
+                                      Builder.getInt32(3), Builder.getInt32(1)});
+  }
+
+  NumPromotedPrefetches += P.PromotedCount;
+
+  LLVM_DEBUG(dbgs() << "  [Promote] " << P.PromotedCount << " prefetches in "
+                    << Preheader->getName() << "\n");
+
+  ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchPromoted", C.Load)
+            << "Inner loop too short to prefetch from; issued "
+            << ore::NV("Count", P.PromotedCount)
+            << " prefetches from the enclosing loop, "
+            << ore::NV("Distance", P.Distance) << " of its iterations ahead");
+
+  return true;
+}
+
 bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
                                           const PlacementDecision &P) {
   if (P.Dir == PrefetchDirection::DirectionB) {
@@ -4010,6 +4210,9 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 
     return true;
   }
+
+  if (P.Dir == PrefetchDirection::DirectionBPromoted)
+    return generatePromotedPrefetchCode(C, P);
 
   if (P.Dir == PrefetchDirection::DirectionBIndirect) {
     return generateIndirectPrefetchCode(C, P);
@@ -4170,7 +4373,8 @@ bool UniversalDataPrefetch::run() {
            << " ===\n";
     dbgs() << "  Candidates: " << Candidates.size() << "\n";
     dbgs() << "  Prefetches inserted: "
-           << (NumPrefetchesDirB + NumPrefetchesDirA) << "\n";
+           << (NumPrefetchesDirB + NumPrefetchesDirA + NumPromotedPrefetches)
+           << "\n";
     dbgs() << "  Skipped (profit): " << NumSkippedProfit << "\n";
     dbgs() << "  Skipped (budget): " << NumSkippedBudget << "\n";
     dbgs() << "  Skipped (safety): " << NumSkippedSafety << "\n";
