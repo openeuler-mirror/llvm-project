@@ -43,8 +43,10 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/IntrinsicsAArch64.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/ProfileData/SampleProf.h"
@@ -52,6 +54,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -109,6 +112,13 @@ static cl::opt<unsigned> PrefetchCallChainMinInsns(
     "prefetch-call-chain-min-insns", cl::init(0), cl::Hidden,
     cl::desc("Min instructions between prefetch and load for Direction A "
              "(0 = use load latency from profile)"));
+
+static cl::opt<bool> PrefetchUseNonFaultingLoads(
+    "prefetch-use-non-faulting-loads", cl::init(true), cl::Hidden,
+    cl::desc("Read a slice load whose address cannot be bounded inside a known "
+             "object with SVE's non-faulting load, which answers zero rather "
+             "than faulting. AArch64 with SVE only; elsewhere such a load "
+             "leaves the candidate rejected."));
 
 static cl::opt<bool> PrefetchVerboseDump(
     "prefetch-verbose-dump", cl::init(false), cl::Hidden,
@@ -349,6 +359,12 @@ struct IndirectAccessInfo {
   };
   DenseMap<const Instruction *, PointerBound> SanitizePointer;
 
+  /// Slice loads with no such object, which the clone reads with SVE's
+  /// non-faulting load instead. It answers zero where an ordinary load would
+  /// fault, which is what the clamp above buys with three instructions and an
+  /// object to point at; this needs neither.
+  SmallPtrSet<const Instruction *, 2> NonFaultingLoads;
+
   /// Whether the analysis succeeded.
   bool Valid = false;
 };
@@ -492,6 +508,7 @@ private:
   Value *cloneSliceInst(Instruction *I, const IndirectAccessInfo &Info,
                         DenseMap<Value *, Value *> &VMap, IRBuilder<> &Builder,
                         StringRef Suffix);
+  bool canUseNonFaultingLoad(const LoadInst *LI) const;
 
   // --- Step 5: Profitability ---
   bool isProfitable(const PrefetchCandidate &C, const PlacementDecision &P);
@@ -2570,6 +2587,89 @@ static bool findPointerBound(const LoadInst *LI, const DataLayout &DL,
   return true;
 }
 
+/// Whether anything in \p F depends on the state of the first-fault register.
+/// Nothing here reads FFR, but setting it before each non-faulting load
+/// destroys what a first-faulting sequence elsewhere in the function was about
+/// to read out of it.
+static bool functionUsesFFR(const Function &F) {
+  for (const Instruction &I : instructions(F)) {
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB)
+      continue;
+    // Inline asm is opaque and may name FFR directly.
+    if (CB->isInlineAsm())
+      return true;
+    switch (CB->getIntrinsicID()) {
+    case Intrinsic::aarch64_sve_setffr:
+    case Intrinsic::aarch64_sve_rdffr:
+    case Intrinsic::aarch64_sve_rdffr_z:
+    case Intrinsic::aarch64_sve_wrffr:
+    case Intrinsic::aarch64_sve_ldnf1:
+    case Intrinsic::aarch64_sve_ldff1:
+      return true;
+    default:
+      break;
+    }
+  }
+  return false;
+}
+
+/// Whether \p LI can be read with SVE's non-faulting load. The instruction
+/// exists in one scalar width per element size, so what it can stand in for is
+/// an ordinary integer load of one of those widths.
+bool UniversalDataPrefetch::canUseNonFaultingLoad(const LoadInst *LI) const {
+  if (!PrefetchUseNonFaultingLoads)
+    return false;
+  if (LI->isVolatile() || LI->isAtomic())
+    return false;
+  // Under a non-default address space the load may be one the instruction
+  // cannot address at all.
+  if (LI->getPointerAddressSpace() != 0)
+    return false;
+  auto *Ty = dyn_cast<IntegerType>(LI->getType());
+  if (!Ty)
+    return false;
+  unsigned Bits = Ty->getBitWidth();
+  if (Bits != 8 && Bits != 16 && Bits != 32 && Bits != 64)
+    return false;
+  if (!Triple(F.getParent()->getTargetTriple()).isAArch64())
+    return false;
+  // Whether this function was compiled with SVE, which is what carries the
+  // instruction and the register it reports through.
+  if (TTI->getRegisterBitWidth(TargetTransformInfo::RGK_ScalableVector)
+          .getKnownMinValue() == 0)
+    return false;
+  return !functionUsesFFR(F);
+}
+
+/// Read \p Ptr without faulting: set every first-fault bit, then load one
+/// element under a predicate that leaves only that element active. A fault
+/// clears the bit rather than raising, and the element reads as zero.
+static Value *emitNonFaultingLoad(Value *Ptr, IntegerType *Ty,
+                                  IRBuilder<> &Builder, const Twine &Name) {
+  // One element of this width per 128 bits, which is the vector's minimum size.
+  unsigned MinElts = 128 / Ty->getBitWidth();
+  auto *VecTy = ScalableVectorType::get(Ty, MinElts);
+  auto *PredTy = ScalableVectorType::get(Builder.getInt1Ty(), MinElts);
+
+  Builder.CreateIntrinsic(Intrinsic::aarch64_sve_setffr, {}, {});
+  // SVE predicate pattern VL1: one active element.
+  Value *Pred = Builder.CreateIntrinsic(Intrinsic::aarch64_sve_ptrue, {PredTy},
+                                        {Builder.getInt32(1)});
+  Value *Vec = Builder.CreateIntrinsic(Intrinsic::aarch64_sve_ldnf1, {VecTy},
+                                       {Pred, Ptr});
+  return Builder.CreateExtractElement(Vec, uint64_t(0), Name);
+}
+
+/// The address a cloned slice load reads from, whether it came out as a load or
+/// as the non-faulting sequence standing in for one.
+static Value *clonedLoadAddress(Value *Clone) {
+  if (auto *LI = dyn_cast<LoadInst>(Clone))
+    return LI->getPointerOperand();
+  auto *Vec = cast<ExtractElementInst>(Clone)->getVectorOperand();
+  return cast<IntrinsicInst>(Vec)->getArgOperand(1);
+}
+
 /// Build an address that stays inside \p B: \p P where it already does, the
 /// object's base where it does not.
 static Value *sanitizePointer(Value *P,
@@ -2678,6 +2778,16 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
     // Holding the address inside the object says nothing about where in it the
     // address lands, so the clone cannot keep the original's alignment.
     LoadClone->setAlignment(Align(1));
+  }
+
+  if (Info.NonFaultingLoads.count(I)) {
+    auto *LoadClone = cast<LoadInst>(Clone);
+    Value *V = emitNonFaultingLoad(LoadClone->getPointerOperand(),
+                                   cast<IntegerType>(LoadClone->getType()),
+                                   Builder, I->getName() + Suffix);
+    LoadClone->deleteValue();
+    VMap[I] = V;
+    return V;
   }
 
   Builder.Insert(Clone, I->getName() + Suffix);
@@ -2935,21 +3045,29 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       // index is unvalidated data read from memory ahead of time. The clone can
       // still run it if the address is held inside an object that is mapped
       // whatever the loop does, which costs a subtract, a compare and a select
-      // and yields a wrong index rather than a fault. Such a load is not affine
-      // and so gets no prefetch of its own; it is cloned on the index loads'
-      // values like the rest of the post-index slice.
+      // and yields a wrong index rather than a fault. Failing an object to
+      // point at, the load itself can be made not to fault, which is what SVE's
+      // non-faulting load is for. Such a load is not affine and so gets no
+      // prefetch of its own; it is cloned on the index loads' values like the
+      // rest of the post-index slice.
       if (!dependsOnLoopRecurrence(PtrSCEV, L)) {
         IndirectAccessInfo::PointerBound B;
-        if (!findPointerBound(LI, LI->getDataLayout(), B)) {
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Load addressed by another "
-                               "load, and no object to hold its address in: "
-                            << *LI << "\n");
-          return false;
+        if (findPointerBound(LI, LI->getDataLayout(), B)) {
+          Info.SanitizePointer[LI] = B;
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will hold address inside "
+                            << B.Base->getName() << " for: " << *LI << "\n");
+          continue;
         }
-        Info.SanitizePointer[LI] = B;
-        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will hold address inside "
-                          << B.Base->getName() << " for: " << *LI << "\n");
-        continue;
+        if (canUseNonFaultingLoad(LI)) {
+          Info.NonFaultingLoads.insert(LI);
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will read without faulting: "
+                            << *LI << "\n");
+          continue;
+        }
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Load addressed by another "
+                             "load, and no object to hold its address in: "
+                          << *LI << "\n");
+        return false;
       }
 
       // Check alias safety: only reject if the store DEFINITELY aliases
@@ -3042,12 +3160,16 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       if (DT->dominates(I->getParent(), TargetLoad->getParent()))
         continue;
       if (isSafeToSpeculativelyExecute(I) || Info.SanitizeDivisor.count(I) ||
-          Info.SanitizePointer.count(I))
+          Info.SanitizePointer.count(I) || Info.NonFaultingLoads.count(I))
         continue;
       if (auto *AL = dyn_cast<LoadInst>(I)) {
         IndirectAccessInfo::PointerBound B;
         if (findPointerBound(AL, AL->getDataLayout(), B)) {
           Info.SanitizePointer[AL] = B;
+          continue;
+        }
+        if (canUseNonFaultingLoad(AL)) {
+          Info.NonFaultingLoads.insert(AL);
           continue;
         }
       }
@@ -3440,9 +3562,12 @@ static unsigned phiSelectCost(const IndirectAccessInfo &Info) {
 
 /// What the operand guards add to the slice: for a divisor, a compare and a
 /// select, plus the add that folds signed division's second trapping value onto
-/// the first; for an address, a subtract, a compare and a select.
+/// the first; for an address, a subtract, a compare and a select. Reading
+/// without faulting adds the setffr and the predicate instead of the clamp, and
+/// the load it replaces was going to be counted anyway.
 static unsigned sanitizeCost(const IndirectAccessInfo &Info) {
-  unsigned Cost = 3 * Info.SanitizePointer.size();
+  unsigned Cost =
+      3 * Info.SanitizePointer.size() + 2 * Info.NonFaultingLoads.size();
   for (const Instruction *I : Info.SanitizeDivisor)
     Cost += (I->getOpcode() == Instruction::SDiv ||
              I->getOpcode() == Instruction::SRem)
@@ -4397,8 +4522,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
       // some call in it might have reallocated -- is read by the clone exactly
       // as the loop reads it, which is the value the advanced address needs.
       if (auto *LoadI = dyn_cast<LoadInst>(I);
-          LoadI && cast<LoadInst>(Clone)->getPointerOperand() ==
-                       LoadI->getPointerOperand() &&
+          LoadI && clonedLoadAddress(Clone) == LoadI->getPointerOperand() &&
           !SE->isLoopInvariant(SE->getSCEV(LoadI->getPointerOperand()), L)) {
         LLVM_DEBUG(dbgs() << "  Slice load's address did not advance: " << *I
                           << "\n");
