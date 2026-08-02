@@ -515,6 +515,9 @@ LLVMContext *UniversalDataPrefetch::CachedProfileContext = nullptr;
 static SmallVector<Instruction *, 16>
 sliceClosure(const IndirectAccessInfo &Info, Value *Upto);
 
+static SmallVector<Instruction *, 16>
+deepStageClones(const IndirectAccessInfo &Info, const PlacementDecision &P);
+
 SampleProfileReader *
 UniversalDataPrefetch::getOrCreateProfileReader(LLVMContext &Ctx) {
   if (PrefetchProfileFile.empty())
@@ -3128,17 +3131,14 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // A prefetch for a load further down the chain buys a second clone of the
     // slice up to that load, which re-runs those instructions and re-reads
     // those loads -- reads that hit, being what the prefetches scheduled
-    // further ahead again were placed to cover.
-    for (auto [Idx, DeepLoad] : enumerate(P.Indirect.DeepLoads)) {
-      if (Idx >= P.DeepDistances.size() || P.DeepDistances[Idx] == 0)
-        continue;
-      SmallVector<Instruction *, 16> Closure = sliceClosure(
-          P.Indirect, DeepLoad->getPointerOperand()->stripPointerCasts());
-      ComputeCost += computeSliceCostTTI(Closure);
-      CloneLoadCost +=
-          L1LatencyCycles *
-          count_if(Closure, [](Instruction *I) { return isa<LoadInst>(I); });
-    }
+    // further ahead again were placed to cover. Two of them scheduled the same
+    // distance share that clone rather than each getting one.
+    SmallVector<Instruction *, 16> DeepClones =
+        deepStageClones(P.Indirect, P);
+    ComputeCost += computeSliceCostTTI(DeepClones);
+    CloneLoadCost +=
+        L1LatencyCycles *
+        count_if(DeepClones, [](Instruction *I) { return isa<LoadInst>(I); });
     // Clone load doesn't cause IPC degradation (it's a memory op, not ALU).
     // For two-level indirect, the clone load is the main overhead.
     // Use a lower IPC multiplier (3x) for ALU instructions since the
@@ -3220,15 +3220,9 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     // Each index prefetch is an address and a call of its own.
     Cost += 2 * P.numIndexPrefetches();
     // A prefetch for a load further down the chain is not one address away: it
-    // is the slice up to that load built a second time, plus the call.
-    for (auto [Idx, DeepLoad] : enumerate(Info.DeepLoads)) {
-      if (Idx >= P.DeepDistances.size() || P.DeepDistances[Idx] == 0)
-        continue;
-      Cost +=
-          sliceClosure(Info, DeepLoad->getPointerOperand()->stripPointerCasts())
-              .size() +
-          1;
-    }
+    // is the slice up to that load built a second time, plus the call. Where two
+    // of them were scheduled the same distance that second time is built once.
+    Cost += deepStageClones(Info, P).size() + P.numDeepPrefetches();
   } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
     // One address and one call per line of the span, all of them in the inner
     // preheader, which is on the enclosing loop's hot path.
@@ -3384,6 +3378,32 @@ sliceClosure(const IndirectAccessInfo &Info, Value *Upto) {
         Needed.insert(It->second.Cond);
   }
   std::reverse(Out.begin(), Out.end());
+  return Out;
+}
+
+/// What the prefetches for the loads deeper down the chain add, counted once
+/// per distance rather than once per prefetch.
+///
+/// A stage is what the slice comes to at one distance, and two stages at the
+/// same distance compute the same values: the induction variable is advanced by
+/// the same amount, so every instruction reached from it holds the same result.
+/// Where two of the deeper loads are read by the same clone and wait the same
+/// number of cycles, they are scheduled the same distance and share their whole
+/// prefix, which is built once and read by both. Counting each stage's slice on
+/// its own would charge the candidate for code it does not emit.
+static SmallVector<Instruction *, 16>
+deepStageClones(const IndirectAccessInfo &Info, const PlacementDecision &P) {
+  DenseMap<unsigned, SmallPtrSet<Instruction *, 16>> PerDistance;
+  SmallVector<Instruction *, 16> Out;
+  for (auto [Idx, DeepLoad] : enumerate(Info.DeepLoads)) {
+    if (Idx >= P.DeepDistances.size() || P.DeepDistances[Idx] == 0)
+      continue;
+    auto &Built = PerDistance[P.DeepDistances[Idx]];
+    for (Instruction *I : sliceClosure(
+             Info, DeepLoad->getPointerOperand()->stripPointerCasts()))
+      if (Built.insert(I).second)
+        Out.push_back(I);
+  }
   return Out;
 }
 
@@ -3925,26 +3945,42 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     LLVM_DEBUG(dbgs() << "  Bound: " << *Bound << "\n");
   }
 
+  // What has been built at each distance so far. A stage is the slice as it
+  // comes out at one distance, and two stages at the same distance compute the
+  // same values -- the induction variable is advanced by the same amount, so
+  // every instruction reached from it holds the same result. The second stage
+  // is therefore built from what the first left rather than again from the
+  // induction variable. Stages at *different* distances share nothing beyond
+  // the induction variable itself, their values being of different iterations.
+  DenseMap<unsigned, DenseMap<Value *, Value *>> StageClones;
+
   // Rebuild the part of the address slice that \p Upto is computed from, on an
   // induction variable \p Distance iterations ahead of where the loop has got
-  // to, and hand back the clone of \p Upto. Called once per distance the
-  // schedule asks for: the addresses at two different distances have no
-  // instruction in common beyond the induction variable itself.
+  // to, and hand back the clone of \p Upto.
   auto cloneUpto = [&](Value *Upto, unsigned Distance,
                        StringRef Suffix) -> Value * {
-    Constant *OffsetVal = ConstantInt::getSigned(
-        IVTy, Info.PositiveStep ? (int64_t)Distance * Info.Step
-                                : -(int64_t)Distance * Info.Step);
-    Value *SafeIV =
-        HasBound ? clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep,
-                                   Builder)
-                 : Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
-    LLVM_DEBUG(dbgs() << "  Advanced IV for " << Distance
-                      << " iterations ahead: " << *SafeIV << "\n");
+    auto [Stage, IsNewStage] = StageClones.try_emplace(Distance);
+    DenseMap<Value *, Value *> &VMap = Stage->second;
 
-    DenseMap<Value *, Value *> VMap;
-    VMap[IV] = SafeIV;
+    if (IsNewStage) {
+      Constant *OffsetVal = ConstantInt::getSigned(
+          IVTy, Info.PositiveStep ? (int64_t)Distance * Info.Step
+                                  : -(int64_t)Distance * Info.Step);
+      Value *SafeIV =
+          HasBound ? clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep,
+                                     Builder)
+                   : Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
+      LLVM_DEBUG(dbgs() << "  Advanced IV for " << Distance
+                        << " iterations ahead: " << *SafeIV << "\n");
+      VMap[IV] = SafeIV;
+    }
+
     for (Instruction *I : sliceClosure(Info, Upto)) {
+      if (VMap.count(I)) {
+        LLVM_DEBUG(dbgs() << "  Already built at distance " << Distance << ": "
+                          << *I << "\n");
+        continue;
+      }
       Value *Clone = cloneSliceInst(I, Info, VMap, Builder, Suffix);
       if (!Clone)
         return nullptr;
