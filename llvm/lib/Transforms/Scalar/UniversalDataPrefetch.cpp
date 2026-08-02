@@ -4787,7 +4787,8 @@ bool UniversalDataPrefetch::run() {
            << " ===\n";
     dbgs() << "  Candidates: " << Candidates.size() << "\n";
     dbgs() << "  Prefetches inserted: "
-           << (NumPrefetchesDirB + NumPrefetchesDirA + NumPromotedPrefetches)
+           << (NumPrefetchesDirB + NumPrefetchesDirBIndirect +
+               NumPrefetchesDirA + NumPromotedPrefetches)
            << "\n";
     dbgs() << "  Skipped (profit): " << NumSkippedProfit << "\n";
     dbgs() << "  Skipped (budget): " << NumSkippedBudget << "\n";
