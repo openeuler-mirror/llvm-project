@@ -4221,11 +4221,17 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
       Value *Clone = cloneSliceInst(I, Info, VMap, Builder, Suffix);
       if (!Clone)
         return nullptr;
-      // A load whose address did not move reads what the loop is reading now,
-      // which is neither the address wanted nor worth the read.
-      if (isa<LoadInst>(I) &&
-          cast<LoadInst>(Clone)->getPointerOperand() ==
-              cast<LoadInst>(I)->getPointerOperand()) {
+      // A load whose address did not move is one the advanced induction
+      // variable failed to reach, and its clone reads what the loop is reading
+      // now rather than what the address wanted. Unless it never had an address
+      // to move: a base pointer read from the same place every iteration -- the
+      // data pointer of the vector being indexed, reloaded in the loop because
+      // some call in it might have reallocated -- is read by the clone exactly
+      // as the loop reads it, which is the value the advanced address needs.
+      if (auto *LoadI = dyn_cast<LoadInst>(I);
+          LoadI && cast<LoadInst>(Clone)->getPointerOperand() ==
+                       LoadI->getPointerOperand() &&
+          !SE->isLoopInvariant(SE->getSCEV(LoadI->getPointerOperand()), L)) {
         LLVM_DEBUG(dbgs() << "  Slice load's address did not advance: " << *I
                           << "\n");
         return nullptr;
