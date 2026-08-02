@@ -319,12 +319,6 @@ raw_ostream &operator<<(raw_ostream &OS, const LineLocation &Loc);
 /// hardware profiling. Each entry describes the memory access latency
 /// characteristics of a single load instruction at a given source location.
 struct LoadProfileEntry {
-  uint64_t Count = 0;       // Number of SPE samples for this load
-  uint32_t AvgLatency = 0;  // Average latency in cycles
-  uint16_t MaxLatency = 0;  // Maximum observed latency in cycles
-  uint8_t DataSource = 0;   // 0=L1, 1=L2, 2=L3, 3=DRAM (see DataSource enum)
-  uint8_t Reserved = 0;
-
   // Memory data source classification.
   enum DataSourceType : uint8_t {
     DS_L1 = 0,
@@ -334,19 +328,75 @@ struct LoadProfileEntry {
     DS_REMOTE = 4,
     DS_UNKNOWN = 0xFF
   };
+  static constexpr unsigned NumDataSources = 5;
+
+  uint64_t Count = 0;       // Number of SPE samples for this load
+  uint32_t AvgLatency = 0;  // Average latency in cycles
+  uint16_t MaxLatency = 0;  // Maximum observed latency in cycles
+
+  /// How the samples divide across the levels, indexed by DataSourceType.
+  ///
+  /// A load is answered by whatever level happens to hold the line that time,
+  /// so what characterizes it is not one level but the shares. A load answered
+  /// by DRAM one time in ten and out of L1 the rest is a different thing from
+  /// one answered by DRAM every time, even where the two average out the same,
+  /// and how far ahead to fetch and whether fetching pays differ accordingly.
+  /// Samples whose level could not be determined are counted in none of these
+  /// and are the difference between their sum and \p Count.
+  std::array<uint64_t, NumDataSources> SourceCounts = {};
+
+  /// How many of the samples walked the page tables. A translation miss is a
+  /// penalty on top of whatever level answered, and it is what the latency of
+  /// an otherwise cache-resident load is made of when it is delinquent at all.
+  uint64_t TlbWalkCount = 0;
 
   bool isDelinquent(uint32_t LatencyThreshold) const {
     return Count > 0 && AvgLatency >= LatencyThreshold;
   }
 
+  /// The number of samples whose level was determined.
+  uint64_t attributedCount() const {
+    uint64_t Sum = 0;
+    for (uint64_t C : SourceCounts)
+      Sum += C;
+    return Sum;
+  }
+
+  /// The share of the attributed samples answered by \p Level, or zero where no
+  /// sample's level was determined.
+  float sourceShare(uint8_t Level) const {
+    uint64_t Attributed = attributedCount();
+    if (!Attributed || Level >= NumDataSources)
+      return 0.0f;
+    return (float)SourceCounts[Level] / Attributed;
+  }
+
+  /// The share of the samples that walked the page tables.
+  float tlbWalkShare() const {
+    return Count ? (float)TlbWalkCount / Count : 0.0f;
+  }
+
+  /// The level that answered the most samples, or DS_UNKNOWN where none was
+  /// determined.
+  uint8_t dominantSource() const {
+    if (!attributedCount())
+      return DS_UNKNOWN;
+    return (uint8_t)(std::max_element(SourceCounts.begin(), SourceCounts.end()) -
+                     SourceCounts.begin());
+  }
+
   bool operator==(const LoadProfileEntry &O) const {
     return Count == O.Count && AvgLatency == O.AvgLatency &&
-           MaxLatency == O.MaxLatency && DataSource == O.DataSource;
+           MaxLatency == O.MaxLatency && SourceCounts == O.SourceCounts &&
+           TlbWalkCount == O.TlbWalkCount;
   }
 
   void print(raw_ostream &OS) const {
     OS << "Count=" << Count << " AvgLat=" << AvgLatency
-       << " MaxLat=" << MaxLatency << " Src=" << (unsigned)DataSource;
+       << " MaxLat=" << MaxLatency << " Src={";
+    for (unsigned I = 0; I < NumDataSources; ++I)
+      OS << (I ? "," : "") << SourceCounts[I];
+    OS << "} TlbWalk=" << TlbWalkCount;
   }
   void dump() const;
 };
@@ -1050,8 +1100,9 @@ public:
           TotalCount);
     }
     Cur.MaxLatency = std::max(Cur.MaxLatency, Entry.MaxLatency);
-    if (Entry.Count > Cur.Count)
-      Cur.DataSource = Entry.DataSource;
+    for (unsigned I = 0; I < LoadProfileEntry::NumDataSources; ++I)
+      Cur.SourceCounts[I] += Entry.SourceCounts[I];
+    Cur.TlbWalkCount += Entry.TlbWalkCount;
     Cur.Count = TotalCount;
   }
 
@@ -1123,8 +1174,9 @@ public:
         MyEntry.AvgLatency = (OldTotalLat + NewTotalLat) / MyEntry.Count;
       MyEntry.MaxLatency =
           std::max(MyEntry.MaxLatency, OtherEntry.MaxLatency);
-      if (OtherEntry.DataSource != LoadProfileEntry::DS_UNKNOWN)
-        MyEntry.DataSource = OtherEntry.DataSource;
+      for (unsigned I = 0; I < LoadProfileEntry::NumDataSources; ++I)
+        MyEntry.SourceCounts[I] += OtherEntry.SourceCounts[I] * Weight;
+      MyEntry.TlbWalkCount += OtherEntry.TlbWalkCount * Weight;
     }
     return Result;
   }

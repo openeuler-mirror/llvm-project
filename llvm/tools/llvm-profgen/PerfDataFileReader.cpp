@@ -372,6 +372,7 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
   unsigned droppedNoLatency = 0;
   unsigned noDataSource = 0;
   unsigned unknownSource = 0;
+  unsigned tlbWalks = 0;
   uint64_t abandonedBytes = 0;
 
   for (const auto &Chunk : Chunks) {
@@ -417,6 +418,13 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
         ++noDataSource;
       if (Info.DataSource == SPESampleInfo::DS_UNKNOWN)
         ++unknownSource;
+      // A translation miss is a penalty on top of whatever level answered, and
+      // it is what the latency of an otherwise cache-resident load is made of
+      // when such a load is delinquent at all. Carried separately from the
+      // level for that reason.
+      Info.TlbWalk = (Rec->Events & EV_TLB_WALK) != 0;
+      if (Info.TlbWalk)
+        ++tlbWalks;
       Info.Cpu = Chunk.Cpu;
       Info.Tid = Chunk.Tid;
       Samples.push_back(Info);
@@ -430,7 +438,8 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
          << Chunks.size() << " buffers; dropped " << droppedNoLatency
          << " without a latency counter; " << noDataSource
          << " had no data source packet, " << unknownSource
-         << " ended up at an unknown level"
+         << " ended up at an unknown level, " << tlbWalks
+         << " walked the page tables"
          << (abandonedBytes ? "; " + std::to_string(abandonedBytes) +
                                   " bytes left undecoded"
                             : "")

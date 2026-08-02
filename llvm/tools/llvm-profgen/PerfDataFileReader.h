@@ -169,6 +169,7 @@ struct SPESampleInfo {
   uint64_t PC;          // Instruction address
   uint16_t Latency;     // Total latency in cycles
   uint8_t DataSource;   // Memory level (0=L1, 1=L2, 2=L3, 3=DRAM, 0xFF=unknown)
+  bool TlbWalk;         // The access walked the page tables
   uint32_t Cpu;         // CPU number
   uint32_t Tid;         // Thread ID
 };

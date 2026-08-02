@@ -31,7 +31,10 @@ static cl::opt<std::string> OutputFile(
 static cl::list<std::string> FuncSpecs(
     "function", cl::ZeroOrMore,
     cl::desc("Function spec: name:line_offset:avg_latency:count[:max_latency]"
-             "[:data_source]"),
+             "[:data_source][:tlb_walk_count]. The data source is either one "
+             "level (0=L1,1=L2,2=L3,3=DRAM,4=remote), meaning every sample was "
+             "answered there, or counts per level separated by '/', meaning "
+             "the samples divided that way"),
     cl::value_desc("spec"));
 
 static cl::list<std::string> CallsiteSpecs(
@@ -61,8 +64,7 @@ int main(int argc, const char *argv[]) {
   };
 
   for (const std::string &Spec : FuncSpecs) {
-    // Parse spec: name:line_offset:avg_latency:count[:max_latency][:data_source]
-    SmallVector<StringRef, 6> Parts;
+    SmallVector<StringRef, 7> Parts;
     StringRef(Spec).split(Parts, ':');
     if (Parts.size() < 4) {
       errs() << "Error: invalid function spec '" << Spec
@@ -75,7 +77,7 @@ int main(int argc, const char *argv[]) {
     uint32_t AvgLatency;
     uint64_t Count;
     uint16_t MaxLatency = 0;
-    uint8_t DataSource = LoadProfileEntry::DS_DRAM;
+    uint64_t TlbWalkCount = 0;
 
     if (Parts[1].getAsInteger(10, LineOffset) ||
         Parts[2].getAsInteger(10, AvgLatency) ||
@@ -85,8 +87,39 @@ int main(int argc, const char *argv[]) {
     }
     if (Parts.size() > 4)
       Parts[4].getAsInteger(10, MaxLatency);
-    if (Parts.size() > 5)
-      Parts[5].getAsInteger(10, DataSource);
+
+    // The samples divide across the levels. A bare level number is the whole
+    // count landing there, which is what a spec written before the profile
+    // carried a distribution meant; a '/'-separated list gives the counts.
+    std::array<uint64_t, LoadProfileEntry::NumDataSources> SourceCounts = {};
+    StringRef SourceSpec = Parts.size() > 5 ? Parts[5] : StringRef();
+    if (SourceSpec.contains('/')) {
+      SmallVector<StringRef, 5> Levels;
+      SourceSpec.split(Levels, '/');
+      if (Levels.size() > LoadProfileEntry::NumDataSources) {
+        errs() << "Error: too many levels in spec '" << Spec << "'\n";
+        return 1;
+      }
+      for (auto [Level, Text] : enumerate(Levels))
+        if (Text.getAsInteger(10, SourceCounts[Level])) {
+          errs() << "Error: invalid level count in spec '" << Spec << "'\n";
+          return 1;
+        }
+    } else {
+      uint8_t DataSource = LoadProfileEntry::DS_DRAM;
+      if (!SourceSpec.empty() && SourceSpec.getAsInteger(10, DataSource)) {
+        errs() << "Error: invalid data source in spec '" << Spec << "'\n";
+        return 1;
+      }
+      if (DataSource >= LoadProfileEntry::NumDataSources) {
+        errs() << "Error: data source out of range in spec '" << Spec << "'\n";
+        return 1;
+      }
+      SourceCounts[DataSource] = Count;
+    }
+
+    if (Parts.size() > 6)
+      Parts[6].getAsInteger(10, TlbWalkCount);
 
     if (MaxLatency == 0)
       MaxLatency = AvgLatency;
@@ -108,7 +141,8 @@ int main(int argc, const char *argv[]) {
     Entry.Count = Count;
     Entry.AvgLatency = AvgLatency;
     Entry.MaxLatency = MaxLatency;
-    Entry.DataSource = DataSource;
+    Entry.SourceCounts = SourceCounts;
+    Entry.TlbWalkCount = TlbWalkCount;
     FS.addLoadProfile(LineOffset, 0, Entry);
 
     outs() << "Added load profile for " << FuncId << " at line offset "

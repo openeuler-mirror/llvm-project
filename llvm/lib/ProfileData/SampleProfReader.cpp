@@ -1391,24 +1391,33 @@ SampleProfileReaderExtBinaryBase::readLoadProfileSection() {
       if (std::error_code EC = MaxLatency.getError())
         return EC;
 
-      auto DataSource = readNumber<uint8_t>();
-      if (std::error_code EC = DataSource.getError())
+      auto NumSources = readNumber<uint32_t>();
+      if (std::error_code EC = NumSources.getError())
         return EC;
 
-      // Read reserved byte.
-      auto Reserved = readNumber<uint8_t>();
-      if (std::error_code EC = Reserved.getError())
-        return EC;
+      LoadProfileEntry Entry;
+      Entry.Count = *Count;
+      Entry.AvgLatency = *AvgLatency;
+      Entry.MaxLatency = *MaxLatency;
 
-      if (FProfile) {
-        LoadProfileEntry Entry;
-        Entry.Count = *Count;
-        Entry.AvgLatency = *AvgLatency;
-        Entry.MaxLatency = *MaxLatency;
-        Entry.DataSource = *DataSource;
-        Entry.Reserved = *Reserved;
-        FProfile->addLoadProfile(*LineOffset, *Discriminator, Entry);
+      // A profile written against a hierarchy with more levels than this build
+      // knows keeps the levels in common; the counts past them are read so the
+      // stream stays in step, and are left out of the distribution.
+      for (uint32_t K = 0; K < *NumSources; ++K) {
+        auto SourceCount = readNumber<uint64_t>();
+        if (std::error_code EC = SourceCount.getError())
+          return EC;
+        if (K < LoadProfileEntry::NumDataSources)
+          Entry.SourceCounts[K] = *SourceCount;
       }
+
+      auto TlbWalkCount = readNumber<uint64_t>();
+      if (std::error_code EC = TlbWalkCount.getError())
+        return EC;
+      Entry.TlbWalkCount = *TlbWalkCount;
+
+      if (FProfile)
+        FProfile->addLoadProfile(*LineOffset, *Discriminator, Entry);
     }
   }
 

@@ -82,6 +82,16 @@ static cl::opt<float> PrefetchDistanceFactor(
     "prefetch-distance-factor", cl::init(1.5), cl::Hidden,
     cl::desc("K factor: distance = K * latency / iteration_time"));
 
+static cl::opt<float> PrefetchLatencyCoverage(
+    "prefetch-latency-coverage", cl::init(0.9), cl::Hidden,
+    cl::desc("The share of a load's accesses the distance is meant to give "
+             "enough lead time for. The formula divides an average, which "
+             "covers the faster half and leaves the rest late; this says how "
+             "far into the slow tail to schedule instead. It is read against "
+             "the profile's distribution over the memory levels, so it changes "
+             "nothing for a load the profile says is answered from one level "
+             "every time."));
+
 static cl::opt<unsigned> PrefetchPartialInlineThreshold(
     "prefetch-partial-inline-threshold", cl::init(50), cl::Hidden,
     cl::desc("Max callee instruction count for partial inlining"));
@@ -917,44 +927,91 @@ static bool dependsOnLoopRecurrence(const SCEV *S, const Loop *L) {
   return false;
 }
 
-/// The K in `distance = K * latency / iteration_time`, for a load served from
-/// \p DataSource.
+/// How much wider than its own mean the latency of an access answered by
+/// \p Level spreads.
 ///
-/// The formula divides an average, and an average leaves half the accesses
-/// late. How much later they are depends on the spread of the distribution
-/// around it, and that widens with the depth of the level answering the load: a
-/// last-level cache hit comes back from a fixed pipeline within a few cycles of
-/// its mean every time, while an access that reaches memory queues behind a
+/// A hit in the last-level cache comes back from a fixed pipeline within a few
+/// cycles of its mean every time; an access that reaches memory queues behind a
 /// controller whose depth follows whatever else the machine is doing, and one
-/// that leaves the socket adds a fabric to that. Scheduling the deeper load
-/// only as far ahead as its mean asks leaves the tail of it uncovered.
-///
-/// The profile records one dominant level rather than a distribution, so the
-/// correction is as coarse as that: a single factor per level.
-static float distanceFactorFor(uint8_t DataSource) {
-  switch (DataSource) {
+/// that leaves the socket adds a fabric to that. Above the last level there is
+/// nothing to speak of, and an unattributed access says nothing either way.
+static float spreadFactorFor(uint8_t Level) {
+  switch (Level) {
   case LoadProfileEntry::DS_L3:
-    return PrefetchDistanceFactor * 1.15f;
+    return 1.15f;
   case LoadProfileEntry::DS_DRAM:
-    return PrefetchDistanceFactor * 1.3f;
+    return 1.3f;
   case LoadProfileEntry::DS_REMOTE:
-    return PrefetchDistanceFactor * 1.5f;
-  // L1 and L2 are not levels a delinquent load is usually served from, and an
-  // unknown level says nothing about the spread. Take the mean at face value.
+    return 1.5f;
   default:
-    return PrefetchDistanceFactor;
+    return 1.0f;
   }
 }
 
-/// How far ahead a fetch has to start for its result to be there when needed:
-/// the latency, in iterations, scaled by the safety factor its level asks for.
-/// At least one iteration, since a prefetch issued in the same iteration as its
-/// use hides nothing.
+/// The part of a load's accesses that wait on something slower than a nearby
+/// cache, and how far the latency of those spreads past their own mean.
+struct SlowTail {
+  float Share = 0.0f;
+  float Spread = 1.0f;
+};
+
+static SlowTail slowTailOf(const LoadProfileEntry &P) {
+  SlowTail Out;
+  float Weighted = 0.0f;
+  for (uint8_t Level : {LoadProfileEntry::DS_L3, LoadProfileEntry::DS_DRAM,
+                        LoadProfileEntry::DS_REMOTE}) {
+    float Share = P.sourceShare(Level);
+    Out.Share += Share;
+    Weighted += Share * spreadFactorFor(Level);
+  }
+  Out.Spread = Out.Share > 0.0f
+                   ? Weighted / Out.Share
+                   : spreadFactorFor(LoadProfileEntry::DS_DRAM);
+  // A page walk is a chain of memory accesses in its own right, laid on top of
+  // whatever level answered the load itself. A sample that walked is one of the
+  // slow ones whether or not the level it names is, and what it waited on came
+  // from memory.
+  Out.Share = std::max(Out.Share, P.tlbWalkShare());
+  return Out;
+}
+
+/// How far ahead a fetch has to start for its result to be there when needed,
+/// in iterations. At least one, since a prefetch issued in the same iteration
+/// as its use hides nothing.
+///
+/// The profile records an average, and scheduling to an average covers the
+/// faster half of the accesses and leaves the rest late. Which accesses those
+/// are, and how much longer they take, is what the distribution over the levels
+/// says. A load answered out of L1 nine times in ten and from memory the tenth
+/// averages out near the L1 figure -- and a prefetch placed at that average
+/// covers none of the tenth that are the reason the load is delinquent at all.
+/// The same average over a load answered from L2 every time asks for nothing
+/// beyond itself.
+///
+/// So the target is a point in the tail rather than the mean: far enough for
+/// PrefetchLatencyCoverage of the accesses. Where the slow ones are rarer than
+/// the coverage allows to be missed, the mean stands. Past that the target
+/// moves toward the longest latency the profile saw, and the factor toward the
+/// spread those slow levels carry, both in proportion to how much of the tail
+/// has to be taken in.
 static unsigned latencyInIterations(const LoadProfileEntry &P,
                                     unsigned IterTime) {
   assert(IterTime && "caller rejects a loop with no estimated cost");
-  unsigned D = (unsigned)std::ceil(distanceFactorFor(P.DataSource) *
-                                   P.AvgLatency / IterTime);
+  SlowTail Tail = slowTailOf(P);
+  float Slack = 1.0f - std::clamp(PrefetchLatencyCoverage.getValue(), 0.0f, 1.0f);
+  float Reach = Slack < 1.0f
+                    ? std::clamp((Tail.Share - Slack) / (1.0f - Slack), 0.0f, 1.0f)
+                    : 0.0f;
+
+  // One sample set the maximum, so it is an upper bound on the tail rather than
+  // a description of it; reaching it only as the tail grows to the whole
+  // distribution keeps a lone outlier from setting the distance for a load that
+  // is rarely slow.
+  float Longest = std::max<float>(P.MaxLatency, P.AvgLatency);
+  float Latency = P.AvgLatency + Reach * (Longest - P.AvgLatency);
+  float K = PrefetchDistanceFactor * (1.0f + Reach * (Tail.Spread - 1.0f));
+
+  unsigned D = (unsigned)std::ceil(K * Latency / IterTime);
   return std::max(D, 1u);
 }
 
@@ -1518,12 +1575,26 @@ void UniversalDataPrefetch::dedupCacheLines(
 
     // The surviving prefetch now stands in for both accesses: it is reached as
     // often as the pair, and it has to be issued early enough for whichever of
-    // the two waits longest.
-    Covered->Profile.Count += C.Profile.Count;
-    Covered->Profile.AvgLatency =
-        std::max(Covered->Profile.AvgLatency, C.Profile.AvgLatency);
-    Covered->Profile.MaxLatency =
+    // the two waits longest. The distribution over the levels comes from that
+    // same one, restated against the pair's count -- it and the latency have to
+    // describe one access between them, and pooling the two would dilute the
+    // slower one's tail with the faster one's hits and pull the distance back
+    // in.
+    const LoadProfileEntry &Slower =
+        C.Profile.AvgLatency > Covered->Profile.AvgLatency ? C.Profile
+                                                           : Covered->Profile;
+    LoadProfileEntry Merged;
+    Merged.Count = Covered->Profile.Count + C.Profile.Count;
+    Merged.AvgLatency = Slower.AvgLatency;
+    Merged.MaxLatency =
         std::max(Covered->Profile.MaxLatency, C.Profile.MaxLatency);
+    if (Slower.Count) {
+      for (unsigned I = 0; I < LoadProfileEntry::NumDataSources; ++I)
+        Merged.SourceCounts[I] =
+            Slower.SourceCounts[I] * Merged.Count / Slower.Count;
+      Merged.TlbWalkCount = Slower.TlbWalkCount * Merged.Count / Slower.Count;
+    }
+    Covered->Profile = Merged;
     ++NumSkippedSameCacheLine;
 
     LLVM_DEBUG(dbgs() << "  [Dedup] " << *C.Load

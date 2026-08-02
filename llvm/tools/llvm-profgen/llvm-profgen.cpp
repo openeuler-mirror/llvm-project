@@ -108,24 +108,16 @@ struct AddrStats {
   uint16_t MaxLatency = 0;
   // One bucket per sampleprof::LoadProfileEntry::DataSourceType, with unknown
   // last. A load is served by whatever level happens to hold the line that
-  // time, so the level seen on the last sample says nothing about the load;
-  // what characterizes it is the level that served most of the samples.
-  static constexpr unsigned UnknownBucket = 5;
+  // time, so the level seen on any one sample says nothing about the load; what
+  // characterizes it is how the samples divide across the levels, which is what
+  // is carried through to the profile.
+  static constexpr unsigned UnknownBucket =
+      sampleprof::LoadProfileEntry::NumDataSources;
   std::array<uint64_t, UnknownBucket + 1> SourceCounts = {};
+  uint64_t TlbWalkCount = 0;
 
   static unsigned bucketOf(uint8_t Source) {
     return Source < UnknownBucket ? Source : UnknownBucket;
-  }
-
-  /// The level that served the most samples, or DS_UNKNOWN if that is the
-  /// unknown bucket.
-  uint8_t dominantSource() const {
-    unsigned Best =
-        std::max_element(SourceCounts.begin(), SourceCounts.end()) -
-        SourceCounts.begin();
-    if (Best == UnknownBucket)
-      return sampleprof::LoadProfileEntry::DS_UNKNOWN;
-    return (uint8_t)Best;
   }
 };
 
@@ -189,6 +181,7 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     Stat.TotalLatency += S.Latency;
     Stat.MaxLatency = std::max(Stat.MaxLatency, S.Latency);
     Stat.SourceCounts[AddrStats::bucketOf(S.DataSource)]++;
+    Stat.TlbWalkCount += S.TlbWalk;
   }
 
   // 5. Sort by hotness (count * avg_latency)
@@ -253,13 +246,23 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     Entry.Count = Stat.TotalCount;
     Entry.AvgLatency = Stat.TotalLatency / Stat.TotalCount;
     Entry.MaxLatency = Stat.MaxLatency;
-    Entry.DataSource = Stat.dominantSource();
+    // The whole distribution, not the level that answered most of the samples:
+    // a load answered by DRAM one time in ten and out of L1 the rest is a
+    // different thing from one answered by DRAM every time, and both name DRAM
+    // as their dominant level only in the second case. Samples whose level went
+    // undetermined stay in the unknown bucket and are carried in no share.
+    for (unsigned K = 0; K < LoadProfileEntry::NumDataSources; ++K)
+      Entry.SourceCounts[K] = Stat.SourceCounts[K];
+    Entry.TlbWalkCount = Stat.TlbWalkCount;
     FS.addLoadProfile(LineOffset, Discriminator, Entry);
 
     errs() << "[SPE] " << FuncId << " off=" << LineOffset
            << " lat=" << Entry.AvgLatency
-           << " count=" << Entry.Count
-           << " src=" << (unsigned)Entry.DataSource << "\n";
+           << " count=" << Entry.Count << " src={";
+    for (unsigned K = 0; K < LoadProfileEntry::NumDataSources; ++K)
+      errs() << (K ? "," : "") << Entry.SourceCounts[K];
+    errs() << "} unknown=" << Stat.SourceCounts[AddrStats::UnknownBucket]
+           << " tlbwalk=" << Entry.TlbWalkCount << "\n";
   }
 
   // 7. Write profile

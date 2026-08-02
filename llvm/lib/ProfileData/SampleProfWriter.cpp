@@ -452,8 +452,13 @@ std::error_code SampleProfileWriterExtBinaryBase::writeLoadProfileSection(
       encodeULEB128(Entry.Count, OS);
       encodeULEB128(Entry.AvgLatency, OS);
       encodeULEB128(Entry.MaxLatency, OS);
-      encodeULEB128(Entry.DataSource, OS);
-      encodeULEB128(Entry.Reserved, OS);
+      // The distribution over the levels, written in full rather than collapsed
+      // to the level that answered most of the samples: the shares are what the
+      // consumer weighs, and which level is largest is recoverable from them.
+      encodeULEB128(LoadProfileEntry::NumDataSources, OS);
+      for (uint64_t C : Entry.SourceCounts)
+        encodeULEB128(C, OS);
+      encodeULEB128(Entry.TlbWalkCount, OS);
     }
   }
 
