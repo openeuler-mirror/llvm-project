@@ -868,6 +868,29 @@ bool UniversalDataPrefetch::isMissThroughputSaturated(Loop *L) {
   return true;
 }
 
+/// What a call runs beyond the call instruction itself: the body of the callee,
+/// when it is one this module can see. A call is one instruction to look at and
+/// a whole function to execute, and the two figures it enters -- how long an
+/// iteration takes, and what cloning the call into the loop costs -- are both
+/// about what executes. Left uncharged, a loop whose work is inside a callee
+/// looks cheap enough to ask for a distance of hundreds of iterations.
+///
+/// A callee that calls further is charged only its own body. Following the
+/// whole call graph would price a leaf call and a program alike, and what is
+/// wanted is a figure that is roughly right rather than one that is exact.
+static unsigned calleeBodyCost(const CallBase *CB) {
+  const Function *Callee = CB->getCalledFunction();
+  if (!Callee || Callee->isDeclaration())
+    return 0;
+  unsigned Insts = 0;
+  for (const BasicBlock &BB : *Callee)
+    for (const Instruction &I : BB)
+      if (!I.isDebugOrPseudoInst())
+        ++Insts;
+  // The call and the return are already the call instruction's own cost.
+  return Insts > 2 ? Insts - 2 : 0;
+}
+
 unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
   // What one iteration of L costs to issue, which the distance formula divides
   // the latency by: distance = K * latency / iteration_time, with K
@@ -898,6 +921,8 @@ unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
       if (I.isDebugOrPseudoInst())
         continue;
       BlockCost += TTI->getInstructionCost(&I, TTI::TCK_RecipThroughput);
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        BlockCost += calleeBodyCost(CB);
     }
     if (!BlockCost.isValid())
       return 0;
@@ -2688,6 +2713,28 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     }
   }
 
+  // Which values in the slice were computed from a load the clone reads ahead
+  // of where the loop has got to. Such a value is not one the loop ever holds:
+  // the load it came from was read at an address the loop has not reached, and
+  // the clone keeps it in bounds only well enough not to fault, not well enough
+  // to be right. Anything that would misbehave on a value the loop never
+  // produces may not be run on one. A load whose address is loop-invariant is
+  // read from the same place by the clone as by the loop and taints nothing.
+  //
+  // PostOrder is topological, so one forward walk settles it.
+  DenseSet<const Instruction *> FromSpeculativeLoad;
+  for (Instruction *I : PostOrder) {
+    bool Tainted = any_of(I->operands(), [&](const Use &U) {
+      auto *OpInst = dyn_cast<Instruction>(U.get());
+      return OpInst && FromSpeculativeLoad.count(OpInst);
+    });
+    if (auto *LI = dyn_cast<LoadInst>(I))
+      Tainted |= LI != TargetLoad &&
+                 !SE->isLoopInvariant(SE->getSCEV(LI->getPointerOperand()), L);
+    if (Tainted)
+      FromSpeculativeLoad.insert(I);
+  }
+
   // Now scan PostOrder to find IV, IndexLoad, and classify instructions
   bool FoundIV = false;
 
@@ -2784,14 +2831,35 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     }
 
     if (auto *CB = dyn_cast<CallBase>(I)) {
-      // Only allow pure, nothrow calls (already inlined functions)
-      if (CB->mayReadOrWriteMemory() || !CB->doesNotThrow()) {
+      // A call in the address slice is cloned whole rather than opened up: the
+      // whole callee is the part of it the address is computed by, so slicing
+      // it would extract the same instructions and the call already says them
+      // in one. What it costs is charged as the callee's own body, not as one
+      // instruction, so the distance and the budget see what is really there.
+      //
+      // Running it a second time has to change nothing that the loop can
+      // observe, which is what rules out a call that writes memory or throws,
+      // and it has to finish, which is what rules out one that need not return.
+      if (CB->mayWriteToMemory() || !CB->doesNotThrow() || !CB->willReturn()) {
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call with side effects: "
                           << *I << "\n");
         return false;
       }
-      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Pure call allowed: " << *I
-                        << "\n");
+      // Reading memory is allowed, but only of a call the loop itself makes.
+      // A callee that reads is one that can fault, and nothing here can reach
+      // inside it to bound where it reads; what keeps it in bounds is that its
+      // arguments -- and, for an indirect call, the function it lands on -- are
+      // the ones some iteration of this loop passes it. That holds while every
+      // operand comes from the clamped induction variable or from a value the
+      // loop is holding now, and stops holding the moment one comes from a load
+      // read ahead of the loop, whose value is not one the loop ever passes.
+      if (CB->mayReadFromMemory() && FromSpeculativeLoad.count(CB)) {
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call reads memory on an "
+                             "argument read ahead of the loop: "
+                          << *I << "\n");
+        return false;
+      }
+      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call allowed: " << *I << "\n");
     }
   }
 
@@ -3378,6 +3446,11 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     // or, when it only carries a value, as nothing at all.
     Cost += phiSelectCost(Info) - Info.PhiSelects.size();
     Cost -= std::min<unsigned>(Cost, Info.CarriedPhis.size());
+    // A call in the slice is cloned whole, so what it adds to the loop is the
+    // callee's body and not the one instruction it was counted as above.
+    for (Instruction *I : Info.orderedSlice())
+      if (auto *CB = dyn_cast<CallBase>(I))
+        Cost += calleeBodyCost(CB);
     // Each index prefetch is an address and a call of its own.
     Cost += 2 * P.numIndexPrefetches();
     // A prefetch for a load further down the chain is not one address away: it
