@@ -1630,6 +1630,19 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   return Candidates;
 }
 
+// A target names its line size to tune its own prefetch pass, and one that
+// names none -- the generic subtarget, which is what a compile without -mcpu
+// selects -- has not said that its lines are too small to hold two things.
+// Reading no answer as "no two addresses ever share a line" is not neutral: it
+// makes every field of a record a line of its own, which is the case the
+// question is asked about in the first place.
+//
+// The smallest line on any machine this runs on is 32 bytes. Two addresses
+// closer than that share a line there, and on anything with longer lines they
+// still do, so assuming that much is right wherever the answer is wanted and
+// never joins accesses a real line would have kept apart.
+static constexpr unsigned SmallestCacheLine = 32;
+
 // A difference that is constant rather than merely small on this iteration is
 // the same on every one, so the two addresses never drift apart and one line
 // holds both throughout. Whether that line is the same one depends on an
@@ -1638,7 +1651,7 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
 bool UniversalDataPrefetch::sharesCacheLine(Value *A, Value *B) {
   unsigned LineSize = TTI->getCacheLineSize();
   if (!LineSize)
-    return false;
+    LineSize = SmallestCacheLine;
   auto *Diff =
       dyn_cast<SCEVConstant>(SE->getMinusSCEV(SE->getSCEV(A), SE->getSCEV(B)));
   return Diff &&
@@ -1647,9 +1660,6 @@ bool UniversalDataPrefetch::sharesCacheLine(Value *A, Value *B) {
 
 void UniversalDataPrefetch::dedupCacheLines(
     std::vector<PrefetchCandidate> &Candidates) {
-  if (!TTI->getCacheLineSize())
-    return;
-
   std::vector<PrefetchCandidate> Kept;
   Kept.reserve(Candidates.size());
 
