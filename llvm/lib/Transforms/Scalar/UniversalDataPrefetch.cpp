@@ -3782,12 +3782,16 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // read that prefetch was placed to cover.
     float CloneLoadCost = indexReadCost(P.Indirect, P.IndexDistances);
 
-    // What the ring adds on top of that read is the slot it reads, the slot it
-    // writes and the wrap. What it takes away -- the demand read of a[] -- is
-    // not credited back here, since this is an accounting of what the transform
-    // adds to a loop that already had that read in it.
+    // The ring moves that read rather than duplicating it: the loop reads a[]
+    // once per iteration as it always did, only n iterations earlier, and the
+    // demand read it used to do is gone. So the ahead read is not an addition
+    // at all, and what the ring adds is the slot it reads, the slot it writes
+    // and the wrap. Charging it both -- as an accounting of what is added to a
+    // loop that still had its demand read -- contradicts shouldUseRingBuffer,
+    // which chooses the ring precisely when those three accesses cost less
+    // than the demand read they replace.
     if (P.UseRingBuffer)
-      CloneLoadCost += L1LatencyCycles + RingAccessCycles;
+      CloneLoadCost = L1LatencyCycles + RingAccessCycles;
 
     // Use TTI cost for the computation instructions
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
