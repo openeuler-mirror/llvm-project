@@ -492,6 +492,15 @@ static constexpr float L1LatencyCycles = 4.0f;
 /// index.
 static constexpr float RingAccessCycles = 3.0f;
 
+static cl::opt<float> PrefetchMinExposedStall(
+    "prefetch-min-exposed-stall", cl::init(L1LatencyCycles), cl::Hidden,
+    cl::desc("Skip a load whose accesses expose less than this many cycles of "
+             "wait on average. A prefetch is issued on every iteration while "
+             "only the accesses that missed had anything to hide, so a load "
+             "that misses rarely enough pays for the instruction out of a "
+             "stall it seldom has. The default is the cost of an L1 hit: below "
+             "that, the fetch is worth less than the access it stands in for."));
+
 static cl::opt<float> PrefetchMinPathFrequency(
     "prefetch-min-path-frequency", cl::init(0.1f), cl::Hidden,
     cl::desc("Skip a load whose block runs on a smaller fraction of the loop's "
@@ -547,6 +556,35 @@ static cl::opt<unsigned> PrefetchMinShortLoopDistance(
              "distance, the distance is reduced to half the trip count rather "
              "than the loop being skipped. Give up if that leaves fewer than "
              "this many iterations of lead time."));
+
+/// Whether a load stalls on memory long enough when it stalls, and often
+/// enough, to be worth fetching for.
+///
+/// These are two questions and the profile's average answers neither. An
+/// average is taken over the hits as well as the misses, and the two part
+/// company exactly where the question is interesting: a load answered by L1
+/// nine times in ten and by memory the tenth averages out near the L1 figure,
+/// while the tenth waits as long as any load in the program does. Reading a
+/// latency threshold against that average turns such a load away, and it is the
+/// one with the most stall to remove.
+///
+/// So the depth question is asked of the misses alone -- how long the accesses
+/// that missed actually waited -- and the frequency question of the stall they
+/// expose spread back over every access, which is what a prefetch issued on
+/// every iteration has to pay for. A load can fail either: one answered from
+/// L2 every time is never slow enough, and one that reaches memory a thousandth
+/// of the time is not slow often enough, however far away that thousandth went.
+///
+/// Nothing downstream turns the second sort away. The profitability test
+/// compares a benefit and an overhead both proportional to the sample count,
+/// which cancels the count out and leaves no floor on frequency at all.
+static bool isDelinquentLoad(const LoadProfileEntry &P) {
+  if (!P.Count)
+    return false;
+  if (P.slowLatency(L1LatencyCycles) < (float)PrefetchMinLatency)
+    return false;
+  return P.exposedStall(L1LatencyCycles) >= PrefetchMinExposedStall;
+}
 
 // ============================================================================
 // Statistics
@@ -911,7 +949,7 @@ void UniversalDataPrefetch::precomputeDelinquentInfo() {
       for (Instruction &I : BB) {
         if (auto *LI = dyn_cast<LoadInst>(&I)) {
           if (const LoadProfileEntry *LPE = getLoadProfile(LI)) {
-            if (LPE->isDelinquent(PrefetchMinLatency)) {
+            if (isDelinquentLoad(*LPE)) {
               HasDelinquent = true;
               break;
             }
@@ -1065,7 +1103,7 @@ bool UniversalDataPrefetch::isMissThroughputSaturated(Loop *L) {
       if (!Load)
         continue;
       const LoadProfileEntry *LPE = getLoadProfile(Load);
-      if (!LPE || !LPE->isDelinquent(PrefetchMinLatency))
+      if (!LPE || !isDelinquentLoad(*LPE))
         continue;
       // What saturates the memory system is lines requested, and two delinquent
       // loads on one line request one between them. Counting them separately
@@ -1228,21 +1266,20 @@ struct SlowTail {
 
 static SlowTail slowTailOf(const LoadProfileEntry &P) {
   SlowTail Out;
-  float Weighted = 0.0f;
+  Out.Share = P.slowShare();
+  float Attributed = 0.0f, Weighted = 0.0f;
   for (uint8_t Level : {LoadProfileEntry::DS_L3, LoadProfileEntry::DS_DRAM,
                         LoadProfileEntry::DS_REMOTE}) {
     float Share = P.sourceShare(Level);
-    Out.Share += Share;
+    Attributed += Share;
     Weighted += Share * spreadFactorFor(Level);
   }
-  Out.Spread = Out.Share > 0.0f
-                   ? Weighted / Out.Share
-                   : spreadFactorFor(LoadProfileEntry::DS_DRAM);
-  // A page walk is a chain of memory accesses in its own right, laid on top of
-  // whatever level answered the load itself. A sample that walked is one of the
-  // slow ones whether or not the level it names is, and what it waited on came
-  // from memory.
-  Out.Share = std::max(Out.Share, P.tlbWalkShare());
+  // The spread is an average over the levels the profile names, so it is taken
+  // over the share those levels account for rather than over the whole tail:
+  // samples counted slow only because they walked the page tables name no level
+  // at all, and what they waited on was memory.
+  Out.Spread = Attributed > 0.0f ? Weighted / Attributed
+                                 : spreadFactorFor(LoadProfileEntry::DS_DRAM);
   return Out;
 }
 
@@ -1250,21 +1287,21 @@ static SlowTail slowTailOf(const LoadProfileEntry &P) {
 /// in iterations. At least one, since a prefetch issued in the same iteration
 /// as its use hides nothing.
 ///
-/// The profile records an average, and scheduling to an average covers the
-/// faster half of the accesses and leaves the rest late. Which accesses those
-/// are, and how much longer they take, is what the distribution over the levels
-/// says. A load answered out of L1 nine times in ten and from memory the tenth
-/// averages out near the L1 figure -- and a prefetch placed at that average
-/// covers none of the tenth that are the reason the load is delinquent at all.
-/// The same average over a load answered from L2 every time asks for nothing
-/// beyond itself.
+/// The wait a prefetch is there to hide belongs to the accesses that were not
+/// answered nearby, so the distance is measured against theirs and not against
+/// the profile's average, which is taken over the hits as well. For a load
+/// answered from memory every time the two are the same figure. For one
+/// answered out of L1 nine times in ten they are not: the average sits near the
+/// L1 figure, and a fetch placed at it arrives long after the tenth access --
+/// the only one that needed it -- has already stalled.
 ///
-/// So the target is a point in the tail rather than the mean: far enough for
-/// PrefetchLatencyCoverage of the accesses. Where the slow ones are rarer than
-/// the coverage allows to be missed, the mean stands. Past that the target
-/// moves toward the longest latency the profile saw, and the factor toward the
-/// spread those slow levels carry, both in proportion to how much of the tail
-/// has to be taken in.
+/// The slow accesses are not all alike either, and how far into them to reach
+/// is what the distribution over the levels says: far enough for
+/// PrefetchLatencyCoverage of all the accesses. Where the slow ones are rarer
+/// than the coverage allows to be missed, their own figure stands. Past that
+/// the target moves toward the longest latency the profile saw, and the factor
+/// toward the spread those slow levels carry, both in proportion to how much of
+/// the tail has to be taken in.
 static unsigned latencyInIterations(const LoadProfileEntry &P,
                                     unsigned IterTime) {
   assert(IterTime && "caller rejects a loop with no estimated cost");
@@ -1278,8 +1315,9 @@ static unsigned latencyInIterations(const LoadProfileEntry &P,
   // a description of it; reaching it only as the tail grows to the whole
   // distribution keeps a lone outlier from setting the distance for a load that
   // is rarely slow.
-  float Longest = std::max<float>(P.MaxLatency, P.AvgLatency);
-  float Latency = P.AvgLatency + Reach * (Longest - P.AvgLatency);
+  float Base = P.slowLatency(L1LatencyCycles);
+  float Longest = std::max<float>(P.MaxLatency, Base);
+  float Latency = Base + Reach * (Longest - Base);
   float K = PrefetchDistanceFactor * (1.0f + Reach * (Tail.Spread - 1.0f));
 
   unsigned D = (unsigned)std::ceil(K * Latency / IterTime);
@@ -1580,7 +1618,7 @@ UniversalDataPrefetch::getDelinquentLoadsIn(Function *Callee) {
     for (Instruction &I : BB) {
       if (auto *LI = dyn_cast<LoadInst>(&I)) {
         if (const LoadProfileEntry *LPE = getLoadProfile(LI)) {
-          if (LPE->isDelinquent(PrefetchMinLatency))
+          if (isDelinquentLoad(*LPE))
             Result.push_back(LI);
         }
       }
@@ -1632,7 +1670,7 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
         for (Instruction &I : *BB) {
           if (auto *LI = dyn_cast<LoadInst>(&I)) {
             const LoadProfileEntry *LPE = getLoadProfile(LI);
-            if (LPE && LPE->isDelinquent(PrefetchMinLatency) &&
+            if (LPE && isDelinquentLoad(*LPE) &&
                 !isOnColdPath(LI, L)) {
               PrefetchCandidate C;
               C.Layer = CandidateLayer::LoopLocal;
@@ -3383,7 +3421,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
       if (analyzeIndirectAccess(C, P.Indirect)) {
         const LoadProfileEntry *TargetProfile = getLoadProfile(C.Load);
-        if (!TargetProfile || !TargetProfile->isDelinquent(PrefetchMinLatency)) {
+        if (!TargetProfile || !isDelinquentLoad(*TargetProfile)) {
           LLVM_DEBUG(dbgs() << "  Target load not delinquent, skipping indirect\n");
           ++NumSkippedDistance;
           return P;
@@ -3704,6 +3742,10 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   // The PrefetchDistanceFactor already scales the distance, so we compare
   // coverage against latency * factor (not raw latency) to avoid being
   // too aggressive — the factor includes a safety margin by design.
+  // What has to be covered is the wait of the accesses that missed, not the
+  // average over all of them: a load slow one time in ten has an average a
+  // single iteration of lead time already clears, and clearing it hides
+  // nothing.
   if (P.TargetLoop && C.Profile.AvgLatency > 0) {
     unsigned IterTime = estimateIterationTime(P.TargetLoop);
     if (IterTime > 0) {
@@ -3713,7 +3755,8 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
       unsigned Coverage = Dist * IterTime;
       // Allow coverage >= 50% of latency (prefetch still partially useful
       // even if it doesn't fully cover the latency — it reduces miss penalty)
-      unsigned NeededLatency = (unsigned)(C.Profile.AvgLatency * 0.5f);
+      unsigned NeededLatency =
+          (unsigned)(C.Profile.slowLatency(L1LatencyCycles) * 0.5f);
       if (Coverage < NeededLatency) {
         LLVM_DEBUG(dbgs() << "  [Profitability] Coverage " << Coverage
                           << " < 50% latency " << NeededLatency
@@ -4096,7 +4139,7 @@ void UniversalDataPrefetch::scheduleSliceDistances(PlacementDecision &P,
 
   auto lead = [&](LoadInst *LI) -> unsigned {
     const LoadProfileEntry *E = getLoadProfile(LI);
-    if (E && E->isDelinquent(PrefetchMinLatency))
+    if (E && isDelinquentLoad(*E))
       return latencyInIterations(*E, IterTime);
     LLVM_DEBUG(dbgs() << "  Slice load stays in cache, no prefetch for it: "
                       << *LI << "\n");

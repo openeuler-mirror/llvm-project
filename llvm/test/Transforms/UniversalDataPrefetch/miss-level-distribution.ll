@@ -1,11 +1,11 @@
 ; A load is answered by whatever level happens to hold the line that time, so
 ; what characterizes it is not one level but how its samples divide across them.
 ; Two loads can average the same and reach the same maximum while being quite
-; different things: one that misses to memory once in fifty is a load whose
-; average is nearly the truth, and one that misses two times in five is a load
-; whose average describes almost none of its accesses. The first asks for no
-; more lead time than its mean; the second has to be scheduled into its tail, or
-; the prefetch covers only the hits, which needed no covering.
+; different things, because an average is a mixture and the same mixture can be
+; made two ways: a load that misses two times in five needs the misses to be
+; only somewhat slow to arrive at a given mean, while one that misses once in
+; fifty needs them to be very slow indeed. So the rarer tail is the deeper one,
+; and it is the one that has to be fetched for further ahead.
 ;
 ; Both loops below carry the same average and the same maximum, and in both the
 ; level answering the most samples is L1 -- a profile recording only that level
@@ -47,10 +47,14 @@ exit:
   ret i64 %acc.next
 }
 
-; The slow accesses are rarer than the coverage target allows to be missed, so
-; the average stands: 7 iterations ahead at a 512 byte stride.
+; Two accesses in a hundred wait, and for a mean of 60 to come out of that they
+; have to wait longer than anything the profile recorded -- so they are taken to
+; wait as long as the longest it did record, 300 cycles: 35 iterations ahead at
+; a 512 byte stride. Those two accesses are still frequent enough to be worth
+; the instruction: what they expose, spread over all hundred, is about six
+; cycles an access.
 ; CHECK-LABEL: define i64 @rarely_slow
-; CHECK: add i64 %{{.*}}, 3584
+; CHECK: add i64 %{{.*}}, 17920
 ; CHECK: call void @llvm.prefetch
 
 define i64 @often_slow(ptr noundef %a, i64 noundef %n) !dbg !10 {
@@ -80,11 +84,14 @@ exit:
   ret i64 %acc.next
 }
 
-; Two accesses in five wait on memory, well past what the coverage target lets
-; go late, so the target moves into the tail and the factor with it: 18
-; iterations ahead of the same load, from the same average.
+; Two accesses in five wait, so the same mean is reached with each of them
+; waiting only 144 cycles. That many of them is well past what the coverage
+; target lets go late, so the target moves off their own figure toward the
+; longest one recorded, and the factor with it -- but not as far as where the
+; rarer tail of the load above already sits: 25 iterations, from the same
+; average and the same maximum.
 ; CHECK-LABEL: define i64 @often_slow
-; CHECK: add i64 %{{.*}}, 9216
+; CHECK: add i64 %{{.*}}, 12800
 ; CHECK: call void @llvm.prefetch
 
 !llvm.dbg.cu = !{!0}

@@ -350,10 +350,6 @@ struct LoadProfileEntry {
   /// an otherwise cache-resident load is made of when it is delinquent at all.
   uint64_t TlbWalkCount = 0;
 
-  bool isDelinquent(uint32_t LatencyThreshold) const {
-    return Count > 0 && AvgLatency >= LatencyThreshold;
-  }
-
   /// The number of samples whose level was determined.
   uint64_t attributedCount() const {
     uint64_t Sum = 0;
@@ -374,6 +370,70 @@ struct LoadProfileEntry {
   /// The share of the samples that walked the page tables.
   float tlbWalkShare() const {
     return Count ? (float)TlbWalkCount / Count : 0.0f;
+  }
+
+  /// The share of the accesses that waited on something further away than a
+  /// nearby cache, and so had a wait a fetch issued ahead of them could have
+  /// absorbed.
+  ///
+  /// A page walk is a chain of memory accesses in its own right, laid on top of
+  /// whatever level answered the load; a sample that walked waited on memory
+  /// whether or not the level it names says so.
+  float slowShare() const {
+    float Share = 0.0f;
+    for (uint8_t Level : {DS_L3, DS_DRAM, DS_REMOTE})
+      Share += sourceShare(Level);
+    return std::max(Share, tlbWalkShare());
+  }
+
+  /// What the slow accesses alone cost, recovered from an average taken over
+  /// all of them.
+  ///
+  /// The average is a mixture: \p AvgLatency is slowShare() of the slow figure
+  /// and the rest of \p FastBaseline, the cost of being answered nearby. What a
+  /// prefetch stands to remove is the slow figure, not the mixture, and the two
+  /// part company exactly where the load is worth fetching for -- a load slow
+  /// one time in ten averages out close to a hit while the tenth waits on
+  /// memory for as long as any load does.
+  ///
+  /// Zero where nothing waited. The result is bounded below by the average it
+  /// came from, which it can only exceed, and above by the longest latency the
+  /// profile actually saw, so that a profile whose shares and mean disagree
+  /// cannot recover a figure nothing measured.
+  float slowLatency(float FastBaseline) const {
+    if (!Count)
+      return 0.0f;
+    float Mean = (float)AvgLatency;
+    // A profile that placed none of its samples at any level and saw no page
+    // walk describes nothing beyond its mean, and the mean is then the whole of
+    // what is known about the wait.
+    if (!attributedCount() && !TlbWalkCount)
+      return Mean;
+    float Share = slowShare();
+    if (Share <= 0.0f)
+      return 0.0f;
+    float Slow = (Mean - (1.0f - Share) * FastBaseline) / Share;
+    return std::clamp(Slow, Mean, std::max((float)MaxLatency, Mean));
+  }
+
+  /// The wait a fetch issued ahead of this load could have removed, spread back
+  /// over every one of its accesses.
+  ///
+  /// This is the quantity a prefetch has to pay for, because a prefetch is
+  /// issued on every iteration whether or not that iteration was going to
+  /// stall. It is what separates a load whose slow accesses are worth reaching
+  /// from one whose are simply too rare: both wait as long when they wait, and
+  /// only one of them waits often enough to earn an instruction per iteration.
+  ///
+  /// Where the profile's mean and its distribution agree this is exactly
+  /// \p AvgLatency less \p FastBaseline. Where they do not, the distribution is
+  /// followed, since it is the measurement the mean was summarized from.
+  float exposedStall(float FastBaseline) const {
+    float Slow = slowLatency(FastBaseline);
+    if (Slow <= FastBaseline)
+      return 0.0f;
+    float Share = attributedCount() || TlbWalkCount ? slowShare() : 1.0f;
+    return Share * (Slow - FastBaseline);
   }
 
   /// The level that answered the most samples, or DS_UNKNOWN where none was
