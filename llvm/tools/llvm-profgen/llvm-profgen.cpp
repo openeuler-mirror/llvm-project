@@ -101,6 +101,18 @@ static cl::opt<unsigned> SPETopN(
     cl::desc("Only keep the top N hottest load addresses (0=all)"),
     cl::cat(ProfGenCategory));
 
+static cl::opt<unsigned> SPEMinLatency(
+    "spe-min-latency", cl::init(0),
+    cl::desc("Drop samples that completed in fewer than this many cycles. The "
+             "default keeps all of them, and it should be left there: what a "
+             "load costs is not its slowest access but how often it takes one, "
+             "and discarding the fast accesses leaves no way to tell a load "
+             "that misses every time from one that misses once in fifty. "
+             "The same goes for the hardware's own min_latency filter at "
+             "record time. Provided for reproducing profiles collected that "
+             "way."),
+    cl::cat(ProfGenCategory));
+
 /// SPE samples aggregated for one instruction address.
 struct AddrStats {
   uint64_t TotalCount = 0;
@@ -150,7 +162,6 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
 
   // 3. Load binary for symbolization
   ProfiledBinary Binary(BinaryPath, "");
-  errs() << "[SPE] Binary loaded, 0x7A4 isCode=" << Binary.addressIsCode(0x7A4) << " 0x560 isCode=" << Binary.addressIsCode(0x560) << "\n";
 
   // 3a. Process MMAP2 events to set binary base address
   //     This maps runtime virtual addresses to binary preferred addresses
@@ -174,6 +185,8 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
   // 4. Aggregate samples by address (convert runtime VA to binary address)
   std::unordered_map<uint64_t, AddrStats> Stats;
   for (const auto &S : Samples) {
+    if (S.Latency < SPEMinLatency)
+      continue;
     // Convert runtime virtual address to binary preferred address
     uint64_t CanonicalAddr = Binary.canonicalizeVirtualAddress(S.PC);
     auto &Stat = Stats[CanonicalAddr];
@@ -212,13 +225,7 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     // getCachedFrameLocationStack will return empty if the address
     // is not in the binary's code range, so we don't need a separate
     // addressIsCode check.
-    errs() << "[SPE] Trying Addr=0x" << format_hex(Addr, 0, true) << "\n";
     auto FrameVec = Binary.getCachedFrameLocationStack(Addr);
-    if (!FrameVec.empty()) {
-      errs() << "[SPE] Symbolized: frames=" << FrameVec.size() << " func=" << FrameVec.back().Func.str() << "\n";
-    } else {
-      errs() << "[SPE] No frames for Addr=0x" << format_hex(Addr, 0, true) << "\n";
-    }
     if (FrameVec.empty())
       continue;
 
@@ -256,7 +263,11 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     Entry.TlbWalkCount = Stat.TlbWalkCount;
     FS.addLoadProfile(LineOffset, Discriminator, Entry);
 
+    // The address is printed alongside the source location because several
+    // loads of one line are one entry in the profile and separate ones here,
+    // and telling them apart is what says which of them the samples went to.
     errs() << "[SPE] " << FuncId << " off=" << LineOffset
+           << " at " << format_hex(Addr, 0, true)
            << " lat=" << Entry.AvgLatency
            << " count=" << Entry.Count << " src={";
     for (unsigned K = 0; K < LoadProfileEntry::NumDataSources; ++K)
