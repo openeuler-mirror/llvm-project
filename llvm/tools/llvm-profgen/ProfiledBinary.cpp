@@ -647,6 +647,12 @@ void ProfiledBinary::setUpDisassembler(const ObjectFile *Obj) {
   Expected<SubtargetFeatures> Features = Obj->getFeatures();
   if (!Features)
     exitWithError(Features.takeError(), FileName);
+  // An AArch64 ELF carries no record of what it was built for, so the subtarget
+  // comes out generic and every SVE instruction fails to decode -- the address
+  // maps then have holes exactly where the vectorized loops are. Enable
+  // everything and let the encoding decide, the way llvm-objdump does.
+  if (TheTriple.isAArch64())
+    Features->AddFeature("+all");
   STI.reset(
       TheTarget->createMCSubtargetInfo(TripleName, "", Features->getString()));
   if (!STI)
