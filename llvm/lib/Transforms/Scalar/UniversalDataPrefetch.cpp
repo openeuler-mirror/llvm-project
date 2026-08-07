@@ -501,6 +501,12 @@ static cl::opt<float> PrefetchMinExposedStall(
              "stall it seldom has. The default is the cost of an L1 hit: below "
              "that, the fetch is worth less than the access it stands in for."));
 
+static cl::opt<bool> PrefetchIncludeL2(
+    "prefetch-include-l2", cl::init(false), cl::Hidden,
+    cl::desc("Include L2 misses in the slow-share calculation. By default "
+             "only L3 and beyond count as slow; this lowers the threshold "
+             "so loads that miss mainly in L2 can also be prefetched."));
+
 static cl::opt<float> PrefetchMinPathFrequency(
     "prefetch-min-path-frequency", cl::init(0.1f), cl::Hidden,
     cl::desc("Skip a load whose block runs on a smaller fraction of the loop's "
@@ -578,12 +584,62 @@ static cl::opt<unsigned> PrefetchMinShortLoopDistance(
 /// Nothing downstream turns the second sort away. The profitability test
 /// compares a benefit and an overhead both proportional to the sample count,
 /// which cancels the count out and leaves no floor on frequency at all.
+
+/// slowShare including L2 misses, mirroring LoadProfileEntry::slowShare but
+/// adding DS_L2 to the set of "slow" data sources.
+static float slowShareWithL2(const LoadProfileEntry &P) {
+  float Share = P.sourceShare(LoadProfileEntry::DS_L2);
+  for (uint8_t Level : {LoadProfileEntry::DS_L3, LoadProfileEntry::DS_DRAM,
+                        LoadProfileEntry::DS_REMOTE})
+    Share += P.sourceShare(Level);
+  return std::max(Share, P.tlbWalkShare());
+}
+
+/// slowLatency including L2, mirroring LoadProfileEntry::slowLatency.
+static float slowLatencyWithL2(const LoadProfileEntry &P, float FastBaseline) {
+  if (!P.Count)
+    return 0.0f;
+  float Mean = (float)P.AvgLatency;
+  if (!P.attributedCount() && !P.TlbWalkCount)
+    return Mean;
+  float Share = slowShareWithL2(P);
+  if (Share <= 0.0f)
+    return 0.0f;
+  float Slow = (Mean - (1.0f - Share) * FastBaseline) / Share;
+  return std::clamp(Slow, Mean, std::max((float)P.MaxLatency, Mean));
+}
+
+/// exposedStall including L2, mirroring LoadProfileEntry::exposedStall.
+static float exposedStallWithL2(const LoadProfileEntry &P, float FastBaseline) {
+  float Slow = slowLatencyWithL2(P, FastBaseline);
+  if (Slow <= FastBaseline)
+    return 0.0f;
+  float Share = P.attributedCount() || P.TlbWalkCount ? slowShareWithL2(P)
+                                                       : 1.0f;
+  return Share * (Slow - FastBaseline);
+}
+
+/// Returns the slow share, L2-inclusive when -prefetch-include-l2 is set.
+static float effectiveSlowShare(const LoadProfileEntry &P) {
+  return PrefetchIncludeL2 ? slowShareWithL2(P) : P.slowShare();
+}
+
+/// Returns the slow latency, L2-inclusive when -prefetch-include-l2 is set.
+static float effectiveSlowLatency(const LoadProfileEntry &P,
+                                 float FastBaseline) {
+  return PrefetchIncludeL2 ? slowLatencyWithL2(P, FastBaseline)
+                           : P.slowLatency(FastBaseline);
+}
+
 static bool isDelinquentLoad(const LoadProfileEntry &P) {
   if (!P.Count)
     return false;
-  if (P.slowLatency(L1LatencyCycles) < (float)PrefetchMinLatency)
+  float SL = effectiveSlowLatency(P, L1LatencyCycles);
+  if (SL < (float)PrefetchMinLatency)
     return false;
-  return P.exposedStall(L1LatencyCycles) >= PrefetchMinExposedStall;
+  float ES = PrefetchIncludeL2 ? exposedStallWithL2(P, L1LatencyCycles)
+                               : P.exposedStall(L1LatencyCycles);
+  return ES >= PrefetchMinExposedStall;
 }
 
 // ============================================================================
@@ -1266,13 +1322,23 @@ struct SlowTail {
 
 static SlowTail slowTailOf(const LoadProfileEntry &P) {
   SlowTail Out;
-  Out.Share = P.slowShare();
+  Out.Share = effectiveSlowShare(P);
   float Attributed = 0.0f, Weighted = 0.0f;
-  for (uint8_t Level : {LoadProfileEntry::DS_L3, LoadProfileEntry::DS_DRAM,
-                        LoadProfileEntry::DS_REMOTE}) {
-    float Share = P.sourceShare(Level);
-    Attributed += Share;
-    Weighted += Share * spreadFactorFor(Level);
+  if (PrefetchIncludeL2) {
+    for (uint8_t Level : {LoadProfileEntry::DS_L2, LoadProfileEntry::DS_L3,
+                          LoadProfileEntry::DS_DRAM,
+                          LoadProfileEntry::DS_REMOTE}) {
+      float Share = P.sourceShare(Level);
+      Attributed += Share;
+      Weighted += Share * spreadFactorFor(Level);
+    }
+  } else {
+    for (uint8_t Level : {LoadProfileEntry::DS_L3, LoadProfileEntry::DS_DRAM,
+                          LoadProfileEntry::DS_REMOTE}) {
+      float Share = P.sourceShare(Level);
+      Attributed += Share;
+      Weighted += Share * spreadFactorFor(Level);
+    }
   }
   // The spread is an average over the levels the profile names, so it is taken
   // over the share those levels account for rather than over the whole tail:
@@ -1315,7 +1381,7 @@ static unsigned latencyInIterations(const LoadProfileEntry &P,
   // a description of it; reaching it only as the tail grows to the whole
   // distribution keeps a lone outlier from setting the distance for a load that
   // is rarely slow.
-  float Base = P.slowLatency(L1LatencyCycles);
+  float Base = effectiveSlowLatency(P, L1LatencyCycles);
   float Longest = std::max<float>(P.MaxLatency, Base);
   float Latency = Base + Reach * (Longest - Base);
   float K = PrefetchDistanceFactor * (1.0f + Reach * (Tail.Spread - 1.0f));
