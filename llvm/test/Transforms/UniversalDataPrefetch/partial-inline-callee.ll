@@ -52,12 +52,14 @@ exit:
 
 ; The address arithmetic from @get is rebuilt in @sum's loop, reading from an
 ; induction variable advanced by the prefetch distance rather than the current
-; one, and the prefetch names the pointer that arithmetic produces.
+; one, and the prefetch names the pointer that arithmetic produces. The clone
+; carries neither `nsw` nor `inbounds`: it runs on an index the loop has not
+; reached, so what the original could assume of its operands no longer holds.
 ; CHECK-LABEL: define i32 @sum
 ; CHECK: %iv_advanced = add i64 %i,
 ; CHECK: %[[SAFE:.*]] = select i1 %{{.*}}, i64 %iv_advanced, i64 %{{.*}}
-; CHECK: %[[OFF:.*]] = shl nsw i64 %[[SAFE]], 6
-; CHECK: %[[GEP:.*]] = getelementptr inbounds i32, ptr %b, i64 %[[OFF]]
+; CHECK: %[[OFF:.*]] = shl i64 %[[SAFE]], 6
+; CHECK: %[[GEP:.*]] = getelementptr i32, ptr %b, i64 %[[OFF]]
 ; CHECK: call void @llvm.prefetch.p0(ptr %[[GEP]],
 ; CHECK: call i32 @get(ptr %b, i64 %i)
 

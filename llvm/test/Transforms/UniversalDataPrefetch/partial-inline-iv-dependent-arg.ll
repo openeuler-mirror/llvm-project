@@ -53,14 +53,16 @@ exit:
 }
 
 ; Both the caller's a[i] & mask and the callee's &b[pos] are rebuilt, driven by
-; a clamped IV rather than by the current one.
+; a clamped IV rather than by the current one. Neither rebuilt GEP is
+; `inbounds`: it is computed for an iteration the loop has not reached, so the
+; original's promise that the address stays inside its object no longer holds.
 ; CHECK-LABEL: define i32 @sum
 ; CHECK: %iv_advanced = add i64 %i,
 ; CHECK: %[[SAFE:.*]] = select i1 %{{.*}}, i64 %iv_advanced, i64 %{{.*}}
-; CHECK: %[[AGEP:.*]] = getelementptr inbounds i64, ptr %a, i64 %[[SAFE]]
+; CHECK: %[[AGEP:.*]] = getelementptr i64, ptr %a, i64 %[[SAFE]]
 ; CHECK: %[[H:.*]] = load i64, ptr %[[AGEP]]
 ; CHECK: %[[POS:.*]] = and i64 %[[H]], %mask
-; CHECK: %[[BGEP:.*]] = getelementptr inbounds i32, ptr %b, i64 %[[POS]]
+; CHECK: %[[BGEP:.*]] = getelementptr i32, ptr %b, i64 %[[POS]]
 ; CHECK: call void @llvm.prefetch.p0(ptr %[[BGEP]],
 ; CHECK: call i32 @probe(ptr %b, i64 %pos)
 
