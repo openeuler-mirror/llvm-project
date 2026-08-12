@@ -48,6 +48,7 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsAArch64.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/ProfileData/SampleProf.h"
 #include "llvm/ProfileData/SampleProfReader.h"
@@ -70,6 +71,7 @@
 #define DEBUG_TYPE "universal-prefetch"
 
 using namespace llvm;
+using namespace llvm::PatternMatch;
 using namespace sampleprof;
 
 // ============================================================================
@@ -2877,6 +2879,39 @@ static bool isSanitizableDivision(const Instruction *I) {
   }
 }
 
+/// Whether \p LI's address is held inside \p B by what computes it. A hash
+/// table's index is the hash and-ed with the table's size less one, and that
+/// mask is what keeps the read inside the table however the hash comes out.
+/// Where it is a constant, the clamp a bound would add is a subtract, a compare
+/// and a select that can never change the address, so it is not added.
+static bool maskKeepsAddressInBound(const LoadInst *LI, const DataLayout &DL,
+                                    const IndirectAccessInfo::PointerBound &B) {
+  const auto *GEP = dyn_cast<GEPOperator>(LI->getPointerOperand());
+  if (!GEP || getUnderlyingObject(GEP->getPointerOperand()) != B.Base)
+    return false;
+
+  unsigned BitWidth = DL.getIndexTypeSizeInBits(GEP->getType());
+  APInt ConstOffset(BitWidth, 0);
+  SmallMapVector<Value *, APInt, 4> VarOffsets;
+  if (!GEP->collectOffset(DL, BitWidth, VarOffsets, ConstOffset))
+    return false;
+
+  bool Overflow = false;
+  APInt Max = ConstOffset;
+  for (const auto &VO : VarOffsets) {
+    const APInt *Mask;
+    if (!match(VO.first, m_And(m_Value(), m_APInt(Mask))))
+      return false;
+    APInt Span = Mask->zextOrTrunc(BitWidth).umul_ov(VO.second, Overflow);
+    if (Overflow)
+      return false;
+    Max = Max.uadd_ov(Span, Overflow);
+    if (Overflow)
+      return false;
+  }
+  return Max.ule(B.MaxOffset);
+}
+
 /// Find an object \p LI's address can be held inside of. A load run ahead of
 /// the loop is safe if its address cannot leave an object that is mapped for
 /// its whole extent whatever the loop does, which a global definition and an
@@ -3381,6 +3416,12 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       if (!dependsOnLoopRecurrence(PtrSCEV, L)) {
         IndirectAccessInfo::PointerBound B;
         if (findPointerBound(LI, LI->getDataLayout(), B)) {
+          if (maskKeepsAddressInBound(LI, LI->getDataLayout(), B)) {
+            LLVM_DEBUG(dbgs() << "  [IndirectAccess] Mask already holds the "
+                                 "address inside " << B.Base->getName() << ": "
+                              << *LI << "\n");
+            continue;
+          }
           Info.SanitizePointer[LI] = B;
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will hold address inside "
                             << B.Base->getName() << " for: " << *LI << "\n");
