@@ -97,7 +97,8 @@ static cl::opt<float> PrefetchLatencyCoverage(
 
 static cl::opt<unsigned> PrefetchPartialInlineThreshold(
     "prefetch-partial-inline-threshold", cl::init(50), cl::Hidden,
-    cl::desc("Max callee instruction count for partial inlining"));
+    cl::desc("Max instruction count of the address slice cloned out of a "
+             "callee"));
 
 static cl::opt<unsigned> PrefetchBudgetPerFunction(
     "prefetch-budget-per-function", cl::init(40), cl::Hidden,
@@ -2043,15 +2044,6 @@ bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
   if (!Callee || Callee->isDeclaration() || Callee->empty())
     return false;
 
-  // Check callee size
-  auto It = CachedInfo.FuncInsns.find(Callee);
-  unsigned CalleeSize = (It != CachedInfo.FuncInsns.end()) ? It->second : 0;
-  if (CalleeSize > PrefetchPartialInlineThreshold) {
-    LLVM_DEBUG(dbgs() << "  [PartialInline] Callee too large: " << CalleeSize
-                      << " > " << PrefetchPartialInlineThreshold << "\n");
-    return false;
-  }
-
   // Check for vararg
   if (Callee->isVarArg()) {
     LLVM_DEBUG(dbgs() << "  [PartialInline] Callee is vararg\n");
@@ -2163,6 +2155,18 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
     } else {
       Info.Slice.push_back(I);
     }
+  }
+
+  // What the caller pays for is the slice cloned into it, so that is what the
+  // allowance is spent against. The callee around it is not cloned and its size
+  // says nothing: an address of two instructions is worth lifting out of a
+  // function of any size, which is the usual shape once a hash lookup has had
+  // its probe loop unrolled into it.
+  if (Info.Slice.size() > PrefetchPartialInlineThreshold) {
+    LLVM_DEBUG(dbgs() << "  [CalleeSlice] Address slice too large: "
+                      << Info.Slice.size() << " > "
+                      << PrefetchPartialInlineThreshold << "\n");
+    return false;
   }
 
   // Reject second-level indirection inside the slice.
