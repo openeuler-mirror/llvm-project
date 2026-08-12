@@ -2357,6 +2357,14 @@ Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
     }
 
     Instruction *Clone = I->clone();
+    // The clone runs on values from an iteration the loop has not reached, so
+    // what the original could assume about its operands no longer holds.
+    // Keeping UB-implying metadata (e.g. !invariant.group on vtable loads) or
+    // poison-generating flags (nsw/nuw) would let a later pass fold the clone
+    // to poison or wrongly equate it with the original load, causing
+    // miscompilation.
+    Clone->dropUBImplyingAttrsAndMetadata();
+    Clone->dropPoisonGeneratingFlags();
     bool Tainted = false;
     for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
       Value *Op = I->getOperand(OpIdx);
@@ -2561,6 +2569,14 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
   for (auto *I : Info.Slice) {
     Instruction *Clone = I->clone();
     Clone->setDebugLoc(DebugLoc());
+    // The clone runs speculatively on an advanced IV, so the original
+    // instruction's UB-implying metadata (e.g. !invariant.group on vtable
+    // loads, !tbaa, !noalias) and poison-generating flags (nsw/nuw/exact)
+    // no longer hold. Dropping them prevents later passes from folding the
+    // clone to poison or wrongly equating a cloned vtable load with the
+    // original one (which reads from a different object).
+    Clone->dropUBImplyingAttrsAndMetadata();
+    Clone->dropPoisonGeneratingFlags();
 
     for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
       Value *Op = Clone->getOperand(OpIdx);
@@ -4514,6 +4530,11 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   LoadInst *AheadLoad = cast<LoadInst>(IndexLoad->clone());
   AheadLoad->setDebugLoc(DebugLoc());
+  // The ahead-load runs speculatively on an advanced IV, so drop UB-implying
+  // metadata and poison-generating flags for the same reasons as the other
+  // cloned instructions.
+  AheadLoad->dropUBImplyingAttrsAndMetadata();
+  AheadLoad->dropPoisonGeneratingFlags();
   AheadLoad->setOperand(0, NewIndexPtr);
   Builder.Insert(AheadLoad, IndexLoad->getName() + ".ahead");
   VMap[IndexLoad] = AheadLoad;
