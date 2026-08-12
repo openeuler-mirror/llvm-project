@@ -888,6 +888,17 @@ private:
   const TargetTransformInfo *TTI;
   OptimizationRemarkEmitter *ORE;
 
+  // DT and LI above describe the function being transformed. Deciding whether a
+  // PHI in a callee's address slice is one a loop carries needs the callee's
+  // own, and nothing hands those out for a function this pass is not running
+  // on.
+  struct CalleeAnalyses {
+    DominatorTree DT;
+    LoopInfo LI;
+  };
+  DenseMap<Function *, std::unique_ptr<CalleeAnalyses>> CalleeAnalysisCache;
+  LoopInfo &getCalleeLoopInfo(Function *Callee);
+
   // Module-level cached info
   static DelinquentInfo CachedInfo;
 
@@ -2039,6 +2050,16 @@ void UniversalDataPrefetch::extractAddressSlice(
 // Step 2: Partial inlining for Layer 2 candidates
 // ============================================================================
 
+LoopInfo &UniversalDataPrefetch::getCalleeLoopInfo(Function *Callee) {
+  auto &Slot = CalleeAnalysisCache[Callee];
+  if (!Slot) {
+    Slot = std::make_unique<CalleeAnalyses>();
+    Slot->DT.recalculate(*Callee);
+    Slot->LI.analyze(Slot->DT);
+  }
+  return Slot->LI;
+}
+
 bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
                                                  CallBase *CB) {
   if (!Callee || Callee->isDeclaration() || Callee->empty())
@@ -2136,10 +2157,18 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
         LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject alloca: " << *I << "\n");
         return false;
       }
-      // Reject PHI nodes: indicates inner loop in callee, not supported
-      if (isa<PHINode>(I)) {
-        LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject PHI (inner loop?): " << *I << "\n");
-        return false;
+      // A PHI is not cloned: the block it would be cloned into has none of the
+      // edges it merges. What stands in for it is one of the values it merges,
+      // which is sound only where each of those is a value the callee reaches
+      // on some path from here. A PHI a loop carries is not that -- it holds
+      // what an iteration walked to, and getting there is the walk the prefetch
+      // exists to get ahead of -- so those are still refused.
+      if (auto *PN = dyn_cast<PHINode>(I)) {
+        if (getCalleeLoopInfo(Callee).getLoopFor(PN->getParent())) {
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject PHI carried by a callee "
+                               "loop: " << *I << "\n");
+          return false;
+        }
       }
     }
 
@@ -2571,6 +2600,17 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
   Value *OrigPtr = C.Load->getPointerOperand()->stripPointerCasts();
 
   for (auto *I : Info.Slice) {
+    // See analyzeCalleeSlice: the arms this merges are all addresses the callee
+    // reads on some path, so the clone takes one of them.
+    if (auto *PN = dyn_cast<PHINode>(I)) {
+      Value *Arm = PN->getIncomingValue(0);
+      auto It = VMap.find(Arm);
+      VMap[I] = It != VMap.end() ? It->second : Arm;
+      if (I == OrigPtr)
+        ClonedPtr = VMap[I];
+      continue;
+    }
+
     Instruction *Clone = I->clone();
     Clone->setDebugLoc(DebugLoc());
     // The clone runs speculatively on an advanced IV, so the original
