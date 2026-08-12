@@ -100,6 +100,10 @@ static cl::opt<unsigned> PrefetchPartialInlineThreshold(
     cl::desc("Max instruction count of the address slice cloned out of a "
              "callee"));
 
+static cl::opt<unsigned> PrefetchProbePositions(
+    "prefetch-probe-positions", cl::init(2), cl::Hidden,
+    cl::desc("How many arms of a merged address to prefetch"));
+
 static cl::opt<unsigned> PrefetchBudgetPerFunction(
     "prefetch-budget-per-function", cl::init(40), cl::Hidden,
     cl::desc("How many instructions the pass may add to the loop bodies of one "
@@ -844,6 +848,17 @@ struct PlacementDecision {
     SmallVector<Instruction *, 16> Slice; // topological order
     Argument *IVArg = nullptr;            // callee arg matching caller IV
     bool Safe = false;
+
+    // A PHI in the slice merging two or more different addresses: the arms of a
+    // branch, or the copies an unrolled probe loop left behind. Each arm is an
+    // address the callee reads on some path, so the slice is cloned once per
+    // arm and each clone gets its own prefetch.
+    PHINode *MergedAddr = nullptr;
+    unsigned MergedArms = 0;
+
+    unsigned armCount(unsigned Cap) const {
+      return MergedAddr ? std::min(MergedArms, std::max(Cap, 1u)) : 1;
+    }
   };
   std::optional<CalleeSliceData> CalleeSlice;
 };
@@ -2098,6 +2113,15 @@ bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
 // Callee slice analysis: extract safe address computation chain from callee
 // ============================================================================
 
+/// The values \p PN merges, duplicates dropped, in the order it lists them.
+static SmallVector<Value *, 4> distinctIncoming(const PHINode *PN) {
+  SmallVector<Value *, 4> Vals;
+  for (Value *V : PN->incoming_values())
+    if (!is_contained(Vals, V))
+      Vals.push_back(V);
+  return Vals;
+}
+
 bool UniversalDataPrefetch::analyzeCalleeSlice(
     Function *Callee, LoadInst *CalleeLoad, CallBase *CB, Loop *L,
     PlacementDecision::CalleeSliceData &Info) {
@@ -2168,6 +2192,13 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject PHI carried by a callee "
                                "loop: " << *I << "\n");
           return false;
+        }
+        // Only one merge is spread across prefetches: the clones multiply with
+        // each one that is.
+        unsigned Arms = distinctIncoming(PN).size();
+        if (Arms > 1 && !Info.MergedAddr) {
+          Info.MergedAddr = PN;
+          Info.MergedArms = Arms;
         }
       }
     }
@@ -2599,81 +2630,91 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     }
   }
 
-  // Clone slice instructions in topological order
-  Value *ClonedPtr = nullptr;
   Value *OrigPtr = C.Load->getPointerOperand()->stripPointerCasts();
+  SmallVector<Value *, 4> Arms;
+  if (Info.MergedAddr)
+    Arms = distinctIncoming(Info.MergedAddr);
+  unsigned NumArms = Info.armCount(PrefetchProbePositions);
+  unsigned Emitted = 0;
 
-  for (auto *I : Info.Slice) {
-    // See analyzeCalleeSlice: the arms this merges are all addresses the callee
-    // reads on some path, so the clone takes one of them.
-    if (auto *PN = dyn_cast<PHINode>(I)) {
-      Value *Arm = PN->getIncomingValue(0);
-      auto It = VMap.find(Arm);
-      VMap[I] = It != VMap.end() ? It->second : Arm;
+  for (unsigned Arm = 0; Arm != NumArms; ++Arm) {
+    // The argument mappings are the same for every arm -- the advanced index and
+    // everything rebuilt on it is computed once -- so each arm starts from them
+    // and only the slice below is cloned again.
+    DenseMap<const Value *, Value *> ArmMap = VMap;
+    Value *ClonedPtr = nullptr;
+
+    for (auto *I : Info.Slice) {
+      // See analyzeCalleeSlice: the values this merges are all addresses the
+      // callee reads on some path. This clone takes one of them; the others get
+      // clones of their own.
+      if (auto *PN = dyn_cast<PHINode>(I)) {
+        Value *Taken =
+            PN == Info.MergedAddr ? Arms[Arm] : PN->getIncomingValue(0);
+        auto It = ArmMap.find(Taken);
+        ArmMap[I] = It != ArmMap.end() ? It->second : Taken;
+        if (I == OrigPtr)
+          ClonedPtr = ArmMap[I];
+        continue;
+      }
+
+      Instruction *Clone = I->clone();
+      Clone->setDebugLoc(DebugLoc());
+      // The clone runs speculatively on an advanced IV, so the original
+      // instruction's UB-implying metadata (e.g. !invariant.group on vtable
+      // loads, !tbaa, !noalias) and poison-generating flags (nsw/nuw/exact)
+      // no longer hold. Dropping them prevents later passes from folding the
+      // clone to poison or wrongly equating a cloned vtable load with the
+      // original one (which reads from a different object).
+      Clone->dropUBImplyingAttrsAndMetadata();
+      Clone->dropPoisonGeneratingFlags();
+
+      for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
+        Value *Op = Clone->getOperand(OpIdx);
+        auto It = ArmMap.find(Op);
+        if (It != ArmMap.end())
+          Clone->setOperand(OpIdx, It->second);
+      }
+
+      Builder.Insert(Clone, I->getName() + ".pref");
+      ArmMap[I] = Clone;
+
       if (I == OrigPtr)
-        ClonedPtr = VMap[I];
+        ClonedPtr = Clone;
+
+      LLVM_DEBUG(dbgs() << "  Cloned: " << *Clone << "\n");
+    }
+
+    if (!ClonedPtr) {
+      auto It = ArmMap.find(OrigPtr);
+      ClonedPtr = It != ArmMap.end() ? It->second : OrigPtr;
+    }
+    if (!ClonedPtr->getType()->isPointerTy()) {
+      LLVM_DEBUG(dbgs() << "  Prefetch address is not a pointer: " << *ClonedPtr
+                        << "\n");
       continue;
     }
 
-    Instruction *Clone = I->clone();
-    Clone->setDebugLoc(DebugLoc());
-    // The clone runs speculatively on an advanced IV, so the original
-    // instruction's UB-implying metadata (e.g. !invariant.group on vtable
-    // loads, !tbaa, !noalias) and poison-generating flags (nsw/nuw/exact)
-    // no longer hold. Dropping them prevents later passes from folding the
-    // clone to poison or wrongly equating a cloned vtable load with the
-    // original one (which reads from a different object).
-    Clone->dropUBImplyingAttrsAndMetadata();
-    Clone->dropPoisonGeneratingFlags();
+    Value *PrefetchAddr = Builder.CreatePointerBitCastOrAddrSpaceCast(
+        ClonedPtr, Builder.getPtrTy());
+    CallInst *PrefetchCI = Builder.CreateCall(
+        PrefetchFunc,
+        {PrefetchAddr, Builder.getInt32(0),  // read
+         Builder.getInt32(3),                 // high locality
+         Builder.getInt32(1)});               // data cache
+    ++Emitted;
 
-    for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-      Value *Op = Clone->getOperand(OpIdx);
-      auto It = VMap.find(Op);
-      if (It != VMap.end())
-        Clone->setOperand(OpIdx, It->second);
-    }
+    if (L)
+      ++NumPrefetchesDirB;
+    else
+      ++NumPrefetchesDirA;
 
-    Builder.Insert(Clone, I->getName() + ".pref");
-    VMap[I] = Clone;
-
-    if (I == OrigPtr)
-      ClonedPtr = Clone;
-
-    LLVM_DEBUG(dbgs() << "  Cloned: " << *Clone << "\n");
+    LLVM_DEBUG(dbgs() << "  Inserted prefetch: " << *PrefetchCI << "\n");
   }
 
-  // Find the prefetch address
-  if (!ClonedPtr) {
-    auto It = VMap.find(OrigPtr);
-    ClonedPtr = (It != VMap.end()) ? It->second : OrigPtr;
-  }
-  if (!ClonedPtr) {
-    LLVM_DEBUG(dbgs() << "  Cannot determine prefetch address\n");
+  if (Emitted == 0)
     return false;
-  }
-  if (!ClonedPtr->getType()->isPointerTy()) {
-    LLVM_DEBUG(dbgs() << "  Prefetch address is not a pointer: " << *ClonedPtr
-                      << "\n");
-    return false;
-  }
-
-  // Insert prefetch
-  Value *PrefetchAddr = Builder.CreatePointerBitCastOrAddrSpaceCast(
-      ClonedPtr, Builder.getPtrTy());
-  CallInst *PrefetchCI = Builder.CreateCall(
-      PrefetchFunc,
-      {PrefetchAddr, Builder.getInt32(0),  // read
-       Builder.getInt32(3),                 // high locality
-       Builder.getInt32(1)});               // data cache
-
-  if (L) {
-    ++NumPrefetchesDirB;
-  } else {
-    ++NumPrefetchesDirA;
-  }
   ++NumPartialInlined;
-
-  LLVM_DEBUG(dbgs() << "  Inserted prefetch: " << *PrefetchCI << "\n");
 
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "PartialInlined", C.CallSite)
             << "Partially inlined address slice from "
@@ -3957,7 +3998,8 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     // Partial inlining (Layer 2 or Direction A): TTI-based cost
     // Apply IPC degradation multiplier for loop body expansion.
-    unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice);
+    unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice) *
+                           P.CalleeSlice->armCount(PrefetchProbePositions);
     Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
   } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
     // These run once per outer iteration, which is once per span rather than
