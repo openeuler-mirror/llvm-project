@@ -2269,9 +2269,13 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           Value *ActualArg = CB->getArgOperand(ArgNo);
           if (!isa<Instruction>(ActualArg))
             continue;
-          // Only check integer args — IV is integer, and the offset code
-          // only handles integer types (trunc/zext).
-          if (!ActualArg->getType()->isIntegerTy())
+          // A pointer is as much a function of the index as an integer is:
+          // rebuilding `gep arr, i` on the advanced index gives the element a
+          // later iteration passes. What the argument is not allowed to be is
+          // anything the clone cannot recompute at the header, which is what
+          // cloneCallerChain decides for itself.
+          if (!ActualArg->getType()->isIntegerTy() &&
+              !ActualArg->getType()->isPointerTy())
             continue;
           // Trace def-use chain from IV to ActualArg.
           // If any operand of ActualArg (transitively) reaches IV, this arg
