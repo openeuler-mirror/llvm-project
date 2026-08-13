@@ -2231,33 +2231,6 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
     return false;
   }
 
-  // Reject second-level indirection inside the slice.
-  //
-  // The clone runs speculatively with an advanced IV, so a load in the slice
-  // can return a value belonging to a different iteration, or garbage past the
-  // end of its array. Only the final address is safe to get wrong, because it
-  // is merely handed to llvm.prefetch; feeding such a value into the address of
-  // *another* load in the slice turns it into a real faulting dereference.
-  // Info.Slice is in topological order, so a single forward walk suffices.
-  {
-    SmallPtrSet<const Value *, 16> DerivedFromLoad;
-    for (Instruction *I : Info.Slice) {
-      bool Tainted = any_of(I->operands(), [&](const Use &U) {
-        return DerivedFromLoad.contains(U.get());
-      });
-      if (isa<LoadInst>(I)) {
-        if (Tainted) {
-          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject second-level load: "
-                            << *I << "\n");
-          return false;
-        }
-        DerivedFromLoad.insert(I);
-      } else if (Tainted) {
-        DerivedFromLoad.insert(I);
-      }
-    }
-  }
-
   // Identify IV argument (only for Layer 2, when L != null)
   if (L) {
     PHINode *IV = L->getInductionVariable(*SE);
@@ -2348,6 +2321,55 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
     }
   }
 
+  // Reject second-level indirection inside the slice.
+  //
+  // One argument is advanced -- the one the caller computes from its induction
+  // variable -- and every other is passed through as it stands. So what the
+  // clone computes differently from the callee is exactly what it reaches from
+  // that argument, and a load reached from it returns the value belonging to a
+  // later iteration. The advance is clamped to the loop bound, so the load
+  // stays inside its own array and the value is merely the wrong one, which the
+  // final address is allowed to be: it is only handed to llvm.prefetch. Feeding
+  // it into the address of *another* load makes it a real faulting dereference,
+  // since nothing bounds a value read out of memory.
+  //
+  // A load the advanced argument does not reach is not that. Its address is the
+  // one the callee itself computes and it returns the same value, so nothing
+  // below it is speculative either. This is the pointer chase a hash lookup
+  // opens with -- this->rep_->mask, off a parameter no iteration changes -- and
+  // reading it as an indirection would take the whole candidate with it.
+  //
+  // With no advanced argument nothing is speculative at all, and the same holds
+  // of Direction A, where the clone runs at the call site on the very arguments
+  // the call is about to pass. Info.Slice is in topological order, so a single
+  // forward walk suffices.
+  if (Info.IVArg) {
+    SmallPtrSet<const Value *, 16> Advanced{Info.IVArg};
+    SmallPtrSet<const Value *, 16> Speculative;
+    for (Instruction *I : Info.Slice) {
+      auto ReachedBy = [&](const SmallPtrSetImpl<const Value *> &S) {
+        return any_of(I->operands(),
+                      [&](const Use &U) { return S.contains(U.get()); });
+      };
+      bool FromAdvanced = ReachedBy(Advanced);
+      bool FromSpeculative = ReachedBy(Speculative);
+      if (isa<LoadInst>(I)) {
+        if (FromSpeculative) {
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject second-level load: "
+                            << *I << "\n");
+          return false;
+        }
+        if (FromAdvanced)
+          Speculative.insert(I);
+        continue;
+      }
+      if (FromAdvanced)
+        Advanced.insert(I);
+      if (FromSpeculative)
+        Speculative.insert(I);
+    }
+  }
+
   Info.Safe = true;
 
   LLVM_DEBUG({
@@ -2376,8 +2398,10 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
 // program's state or fault: calls, stores, non-simple loads and PHIs (which
 // would need their predecessors rewritten) are all refused. A load in the chain
 // is fine because SafeIV is clamped to the loop bound, but a load whose address
-// came out of another cloned load is not -- that address is a speculatively
-// read value with no bound on it at all.
+// came out of a load the advanced induction variable reached is not -- that
+// address is a speculatively read value with no bound on it at all. A cloned
+// load the induction variable does not reach reads where the original reads and
+// returns the same value, so it starts no such chain.
 /// Build `IV + Offset`, clamped to \p Bound -- the last induction value the
 /// loop reaches.
 ///
@@ -2403,7 +2427,8 @@ Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
                                                IRBuilder<> &Builder) {
   Instruction *InsertPt = &*Builder.GetInsertPoint();
   DenseMap<Value *, Value *> Cloned;
-  SmallPtrSet<Value *, 16> DerivedFromClonedLoad;
+  SmallPtrSet<Value *, 16> Advanced{IV};
+  SmallPtrSet<Value *, 16> Speculative;
   SmallVector<Instruction *, 8> Inserted;
   Cloned[IV] = SafeIV;
   bool Failed = false;
@@ -2435,7 +2460,7 @@ Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
     // miscompilation.
     Clone->dropUBImplyingAttrsAndMetadata();
     Clone->dropPoisonGeneratingFlags();
-    bool Tainted = false;
+    bool FromAdvanced = false, FromSpeculative = false;
     for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
       Value *Op = I->getOperand(OpIdx);
       Value *New = Rebuild(Op);
@@ -2443,18 +2468,26 @@ Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
         Clone->deleteValue();
         return nullptr;
       }
-      Tainted |= DerivedFromClonedLoad.contains(Op);
+      FromAdvanced |= Advanced.contains(Op);
+      FromSpeculative |= Speculative.contains(Op);
       Clone->setOperand(OpIdx, New);
     }
-    if (LI && Tainted) {
+    if (LI && FromSpeculative) {
       LLVM_DEBUG(dbgs() << "  [PartialInline] Second-level load in caller "
                            "chain: " << *I << "\n");
       Failed = true;
       Clone->deleteValue();
       return nullptr;
     }
-    if (LI || Tainted)
-      DerivedFromClonedLoad.insert(I);
+    if (LI) {
+      if (FromAdvanced)
+        Speculative.insert(I);
+    } else {
+      if (FromAdvanced)
+        Advanced.insert(I);
+      if (FromSpeculative)
+        Speculative.insert(I);
+    }
 
     Clone->setDebugLoc(DebugLoc());
     Builder.Insert(Clone, I->getName() + ".pref");
