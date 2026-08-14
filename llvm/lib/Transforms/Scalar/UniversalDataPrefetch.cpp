@@ -2088,13 +2088,10 @@ bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
     return false;
   }
 
-  // Check for exceptions (invoke instructions in callee)
-  for (BasicBlock &BB : *Callee) {
-    if (isa<InvokeInst>(BB.getTerminator())) {
-      LLVM_DEBUG(dbgs() << "  [PartialInline] Callee has invoke\n");
-      return false;
-    }
-  }
+  // An invoke elsewhere in the callee is not the clone's concern. What crosses
+  // into the caller is the address slice, and analyzeCalleeSlice decides what
+  // may be in that -- an invoke may not, nor a landing pad, which is the part
+  // of exception handling that could not be copied out of place.
 
   // Check for recursive calls
   for (BasicBlock &BB : *Callee) {
@@ -2165,9 +2162,11 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           return false;
         }
       }
-      // Reject calls with side effects
+      // Reject calls with side effects, and calls that name the funclet they
+      // belong to -- the clone belongs to none.
       if (auto *CB2 = dyn_cast<CallBase>(I)) {
-        if (CB2->mayReadOrWriteMemory() || !CB2->doesNotThrow()) {
+        if (CB2->mayReadOrWriteMemory() || !CB2->doesNotThrow() ||
+            CB2->hasOperandBundles()) {
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject side-effect call: " << *I << "\n");
           return false;
         }
@@ -2175,6 +2174,15 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       // Reject invoke instructions
       if (isa<InvokeInst>(I)) {
         LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject invoke: " << *I << "\n");
+        return false;
+      }
+      // A pad names the point an unwind edge arrives at. It is not a value that
+      // can be recomputed elsewhere, and a copy of one outside a landing pad is
+      // not well-formed IR. An address built from a pad's value belongs to a
+      // load the pad dominates, i.e. to the handler rather than to the path
+      // worth prefetching, so there is nothing to lose by refusing it.
+      if (I->isEHPad() || I->getParent()->isEHPad()) {
+        LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject EH pad: " << *I << "\n");
         return false;
       }
       // Reject alloca: its initialization store is not in the def-use chain,
