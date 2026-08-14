@@ -2609,11 +2609,6 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       Value *EndVal = &LoopLB->getFinalIVValue();
       Value *StepVal = LoopLB->getStepValue();
 
-      // The cloned code may contain loads, so the clamp is mandatory and the
-      // end value must be usable from the preheader.
-      if (!canUseLoopEndValue(L, EndVal))
-        return false;
-
       // Compute advanced IV: iv + Distance * step
       Type *IVTy = IV->getType();
       if (!IVTy->isIntegerTy())
@@ -2632,6 +2627,18 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
           IVTy, PositiveStep ? (int64_t)Distance * Step
                               : -(int64_t)Distance * Step);
       Instruction *HeaderPt = &*Builder.GetInsertPoint();
+      // The cloned code may contain loads, so the clamp is mandatory and the
+      // end value has to be available where the clamp is built. Preferably it
+      // is computed once before the loop; failing that it is rebuilt at the
+      // header from the values the previous iteration handed over, which is the
+      // only way to clamp against a bound the body recomputes -- a loop over a
+      // container whose size a call in the body may have changed. This is the
+      // same fallback the Direction B path takes.
+      if (!canUseLoopEndValue(L, EndVal)) {
+        EndVal = rebuildAtHeader(L, EndVal, &Builder, HeaderPt);
+        if (!EndVal)
+          return false;
+      }
       if (!DT->dominates(EndVal, HeaderPt))
         return false;
       Constant *StepC = ConstantInt::getSigned(IVTy, Step);
