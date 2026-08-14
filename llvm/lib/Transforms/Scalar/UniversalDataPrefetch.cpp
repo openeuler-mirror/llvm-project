@@ -34,6 +34,7 @@
 #include "llvm/Analysis/CodeMetrics.h"
 #include "llvm/Analysis/LazyBlockFrequencyInfo.h"
 #include "llvm/Analysis/IVDescriptors.h"
+#include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
@@ -857,6 +858,22 @@ struct PlacementDecision {
     // arm and each clone gets its own prefetch.
     PHINode *MergedAddr = nullptr;
     unsigned MergedArms = 0;
+
+    // Loads the slice reads out of the callee's own stack slots, each mapped to
+    // the value the callee stored there. Neither the load nor the slot is in
+    // Slice: everywhere an operand names one of these loads, the value it maps
+    // to is what stands in for it.
+    DenseMap<const Value *, Value *> Forwarded;
+
+    Value *resolve(Value *V) const {
+      for (unsigned Hops = 0; Hops != 8; ++Hops) {
+        auto It = Forwarded.find(V);
+        if (It == Forwarded.end())
+          return V;
+        V = It->second;
+      }
+      return V;
+    }
 
     unsigned armCount(unsigned Cap) const {
       return MergedAddr ? std::min(MergedArms, std::max(Cap, 1u)) : 1;
@@ -2121,6 +2138,41 @@ static SmallVector<Value *, 4> distinctIncoming(const PHINode *PN) {
   return Vals;
 }
 
+/// The value \p LI is known to read, where the callee stored it itself and a
+/// backwards scan can reach the store. Null when it cannot.
+///
+/// The scan is the one the inliner uses, run without alias analysis: it steps
+/// over stores that provably fall on other fields of the same object -- which
+/// is how an aggregate built a field at a time is seen past -- and stops at
+/// anything else that writes. Blocks are walked back only through a single
+/// predecessor, so whatever it finds is what the load reads on every path.
+static Value *findValueStoredInCallee(LoadInst *LI) {
+  // Long enough for an aggregate to be filled in and read back; short enough
+  // that a slice near the size threshold cannot make this quadratic.
+  constexpr unsigned MaxScan = 64;
+
+  BasicBlock *BB = LI->getParent();
+  BasicBlock::iterator ScanFrom = LI->getIterator();
+  unsigned Scanned = 0;
+  while (Scanned < MaxScan) {
+    // An earlier load of the same location is as good an answer as the store:
+    // it is visited in turn and stands for whatever it reads.
+    if (Value *V = FindAvailableLoadedValue(LI, BB, ScanFrom, MaxScan - Scanned,
+                                            /*AA=*/nullptr, /*IsLoadCSE=*/nullptr,
+                                            &Scanned))
+      return V;
+    // Stopping short of the top of the block means the scan hit a write it
+    // could not see past.
+    if (ScanFrom != BB->begin())
+      return nullptr;
+    BB = BB->getSinglePredecessor();
+    if (!BB)
+      return nullptr;
+    ScanFrom = BB->end();
+  }
+  return nullptr;
+}
+
 bool UniversalDataPrefetch::analyzeCalleeSlice(
     Function *Callee, LoadInst *CalleeLoad, CallBase *CB, Loop *L,
     PlacementDecision::CalleeSliceData &Info) {
@@ -2185,8 +2237,34 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
         LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject EH pad: " << *I << "\n");
         return false;
       }
-      // Reject alloca: its initialization store is not in the def-use chain,
-      // so cloning the load would read uninitialized memory
+      // A load out of one of the callee's own stack slots cannot be cloned:
+      // the caller has no such slot, and a copy of the alloca is a fresh one
+      // holding nothing. What the load returns is a value the callee stored
+      // there, though, and where the store can be found the load stands for
+      // that value exactly -- so take the value and leave the slot, its
+      // addressing, and the load itself out of the slice.
+      //
+      // The allocas that reach the backend at all are the ones SROA could not
+      // promote, which in C++ means aggregate temporaries whose address
+      // escapes: an iterator or a small string, built on the stack and read
+      // back for the pointer the delinquent load goes on to chase.
+      if (auto *LI2 = dyn_cast<LoadInst>(I)) {
+        if (isa<AllocaInst>(getUnderlyingObject(LI2->getPointerOperand()))) {
+          Value *Fwd = findValueStoredInCallee(LI2);
+          if (!Fwd) {
+            LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject load from a stack slot "
+                                 "with no reachable store: " << *I << "\n");
+            return false;
+          }
+          Info.Forwarded[LI2] = Fwd;
+          if (auto *FwdInst = dyn_cast<Instruction>(Fwd))
+            if (!Visited.count(FwdInst))
+              Worklist.push_back({FwdInst, false});
+          continue;
+        }
+      }
+      // Any other use of a stack slot is an address into it, which is not
+      // worth prefetching and cannot be rebuilt in the caller either.
       if (isa<AllocaInst>(I)) {
         LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject alloca: " << *I << "\n");
         return false;
@@ -2273,8 +2351,9 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
         SmallSet<unsigned, 8> UsedArgNos;
         for (Instruction *SI : Info.Slice) {
           for (Use &U : SI->operands()) {
+            Value *Op = Info.resolve(U.get());
             for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
-              if (U.get() == Callee->getArg(ArgNo))
+              if (Op == Callee->getArg(ArgNo))
                 UsedArgNos.insert(ArgNo);
             }
           }
@@ -2356,8 +2435,9 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
     SmallPtrSet<const Value *, 16> Speculative;
     for (Instruction *I : Info.Slice) {
       auto ReachedBy = [&](const SmallPtrSetImpl<const Value *> &S) {
-        return any_of(I->operands(),
-                      [&](const Use &U) { return S.contains(U.get()); });
+        return any_of(I->operands(), [&](const Use &U) {
+          return S.contains(Info.resolve(U.get()));
+        });
       };
       bool FromAdvanced = ReachedBy(Advanced);
       bool FromSpeculative = ReachedBy(Speculative);
@@ -2545,8 +2625,9 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     SmallSet<unsigned, 8> SliceArgNos;
     for (Instruction *SI : Info.Slice) {
       for (Use &U : SI->operands()) {
+        Value *Op = Info.resolve(U.get());
         for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
-          if (U.get() == Callee->getArg(ArgNo))
+          if (Op == Callee->getArg(ArgNo))
             SliceArgNos.insert(ArgNo);
         }
       }
@@ -2680,7 +2761,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     }
   }
 
-  Value *OrigPtr = C.Load->getPointerOperand()->stripPointerCasts();
+  Value *OrigPtr = Info.resolve(C.Load->getPointerOperand()->stripPointerCasts());
   SmallVector<Value *, 4> Arms;
   if (Info.MergedAddr)
     Arms = distinctIncoming(Info.MergedAddr);
@@ -2699,8 +2780,8 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       // callee reads on some path. This clone takes one of them; the others get
       // clones of their own.
       if (auto *PN = dyn_cast<PHINode>(I)) {
-        Value *Taken =
-            PN == Info.MergedAddr ? Arms[Arm] : PN->getIncomingValue(0);
+        Value *Taken = Info.resolve(
+            PN == Info.MergedAddr ? Arms[Arm] : PN->getIncomingValue(0));
         auto It = ArmMap.find(Taken);
         ArmMap[I] = It != ArmMap.end() ? It->second : Taken;
         if (I == OrigPtr)
@@ -2720,10 +2801,9 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       Clone->dropPoisonGeneratingFlags();
 
       for (unsigned OpIdx = 0; OpIdx < Clone->getNumOperands(); ++OpIdx) {
-        Value *Op = Clone->getOperand(OpIdx);
+        Value *Op = Info.resolve(Clone->getOperand(OpIdx));
         auto It = ArmMap.find(Op);
-        if (It != ArmMap.end())
-          Clone->setOperand(OpIdx, It->second);
+        Clone->setOperand(OpIdx, It != ArmMap.end() ? It->second : Op);
       }
 
       Builder.Insert(Clone, I->getName() + ".pref");
