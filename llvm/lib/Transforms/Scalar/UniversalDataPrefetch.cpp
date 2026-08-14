@@ -5225,6 +5225,16 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 // ============================================================================
 
 bool UniversalDataPrefetch::run() {
+  // An imported definition is here only so that callers can inline it; code
+  // generation drops it in favour of the module that owns it, the same way
+  // MachineFunctionPass::runOnFunction does. A prefetch put in one reaches no
+  // binary. Under ThinLTO that is most of what this pass would otherwise do,
+  // every called function being imported once per calling module. Nothing is
+  // lost by leaving it alone: where the callee survives uninlined, the address
+  // is cloned out of it by the caller's own run.
+  if (F.hasAvailableExternallyLinkage())
+    return false;
+
   bool Changed = false;
   Budget = PrefetchBudgetPerFunction;
 
