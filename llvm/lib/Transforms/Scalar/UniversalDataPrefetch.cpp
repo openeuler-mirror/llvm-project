@@ -1487,8 +1487,18 @@ unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
   unsigned Average =
       (unsigned)std::min<uint64_t>(Iterations / Entries, UINT_MAX);
   // Where both are available the loop cannot run past the maximum, and on
-  // average does not reach it.
-  return Known ? std::min(Known, Average) : Average;
+  // average does not reach it. But SCEV's constant max can be wrong after
+  // aggressive transformations -- ThinLTO inlining can reshape a loop so
+  // that SCEV sees a single iteration where the profile shows thousands --
+  // so where the average exceeds the supposed maximum the profile is the
+  // more trustworthy witness: a prefetch placed for a loop that truly runs
+  // once is harmless, while dropping one for a loop that runs thousands is
+  // not.
+  if (!Known)
+    return Average;
+  if (Average > Known)
+    return Average;
+  return Known;
 }
 
 bool UniversalDataPrefetch::fitDistanceToTripCount(Loop *L,
