@@ -38,6 +38,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+#include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -929,9 +930,12 @@ private:
   struct CalleeAnalyses {
     DominatorTree DT;
     LoopInfo LI;
+    PostDominatorTree PDT;
+    bool PDTComputed = false;
   };
   DenseMap<Function *, std::unique_ptr<CalleeAnalyses>> CalleeAnalysisCache;
   LoopInfo &getCalleeLoopInfo(Function *Callee);
+  PostDominatorTree &getCalleePDT(Function *Callee);
 
   // Module-level cached info
   static DelinquentInfo CachedInfo;
@@ -2104,6 +2108,20 @@ LoopInfo &UniversalDataPrefetch::getCalleeLoopInfo(Function *Callee) {
   return Slot->LI;
 }
 
+PostDominatorTree &UniversalDataPrefetch::getCalleePDT(Function *Callee) {
+  auto &Slot = CalleeAnalysisCache[Callee];
+  if (!Slot) {
+    Slot = std::make_unique<CalleeAnalyses>();
+    Slot->DT.recalculate(*Callee);
+    Slot->LI.analyze(Slot->DT);
+  }
+  if (!Slot->PDTComputed) {
+    Slot->PDT.recalculate(*Callee);
+    Slot->PDTComputed = true;
+  }
+  return Slot->PDT;
+}
+
 bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
                                                  CallBase *CB) {
   if (!Callee || Callee->isDeclaration() || Callee->empty())
@@ -2469,6 +2487,35 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
   }
 
   Info.Safe = true;
+
+  // A load in the slice is cloned into the caller and executed on every
+  // iteration, including those where the original callee would have skipped
+  // it. The slice is a pure data-flow extraction -- it drops the control
+  // flow that guarded those loads (e.g. `if (queue non-empty) { p = head;
+  // ... p->next ... }`). A load the callee guards with a branch may read
+  // state that is only valid under that guard: a pointer that is null until
+  // the container is populated, dereferenced unconditionally by the clone,
+  // faults. The hash-table lookup -- the shape this partial inline exists
+  // for -- is straight-line code in the callee's entry block, so every load
+  // in its slice runs on every call. The predicate that separates them is
+  // post-dominance: a load is safe to clone only if its block post-dominates
+  // the callee entry, i.e. every path from entry to exit runs it.
+  {
+    PostDominatorTree &PDT = getCalleePDT(Callee);
+    BasicBlock *Entry = &Callee->getEntryBlock();
+    for (Instruction *I : Info.Slice) {
+      if (auto *LI = dyn_cast<LoadInst>(I)) {
+        if (!PDT.dominates(LI->getParent(), Entry)) {
+          LLVM_DEBUG({
+            dbgs() << "  [CalleeSlice] Reject load not on every call path ("
+                   << LI->getParent()->getName()
+                   << " does not post-dominate entry): " << *LI << "\n";
+          });
+          return false;
+        }
+      }
+    }
+  }
 
   LLVM_DEBUG({
     dbgs() << "  [CalleeSlice] Analysis succeeded for " << Callee->getName()
