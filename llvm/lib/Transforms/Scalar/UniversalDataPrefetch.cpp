@@ -2175,6 +2175,41 @@ static SmallVector<Value *, 4> distinctIncoming(const PHINode *PN) {
   return Vals;
 }
 
+/// The value \p PN holds when \p L is entered, where the loop reaches its
+/// later values without reading memory. Null when it cannot: when the loop has
+/// to dereference something to advance, or when the PHI merges more than one
+/// value from outside the loop.
+///
+/// Only a natural loop's header has predecessors outside the loop, so a PHI
+/// anywhere else in \p L finds no entry value and is refused here.
+static Value *valueEnteringProbeLoop(PHINode *PN, Loop *L) {
+  Value *Entry = nullptr;
+  SmallVector<Value *, 8> Advancing;
+  for (unsigned Idx = 0, E = PN->getNumIncomingValues(); Idx != E; ++Idx) {
+    Value *In = PN->getIncomingValue(Idx);
+    if (L->contains(PN->getIncomingBlock(Idx))) {
+      Advancing.push_back(In);
+      continue;
+    }
+    if (Entry && Entry != In)
+      return nullptr;
+    Entry = In;
+  }
+  if (!Entry)
+    return nullptr;
+
+  SmallPtrSet<Value *, 16> Seen{PN};
+  while (!Advancing.empty()) {
+    auto *In = dyn_cast<Instruction>(Advancing.pop_back_val());
+    if (!In || !L->contains(In->getParent()) || !Seen.insert(In).second)
+      continue;
+    if (In->mayReadFromMemory())
+      return nullptr;
+    append_range(Advancing, In->operand_values());
+  }
+  return Entry;
+}
+
 /// The value \p LI is known to read, where the callee stored it itself and a
 /// backwards scan can reach the store. Null when it cannot.
 ///
@@ -2311,12 +2346,37 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       // which is sound only where each of those is a value the callee reaches
       // on some path from here. A PHI a loop carries is not that -- it holds
       // what an iteration walked to, and getting there is the walk the prefetch
-      // exists to get ahead of -- so those are still refused.
+      // exists to get ahead of.
+      //
+      // Unless the loop does no walking and the load is inside it. Where the
+      // value the back edge brings is arithmetic over the PHI and things the
+      // loop does not change, no iteration had to read anything to get where
+      // it is, and every value the PHI takes is a bounded offset from the one
+      // it entered with. Where the load is in that loop, the first iteration
+      // reads at exactly that value: it is not a place the callee walked to
+      // but the first address it touches, and the line the prefetch wants.
+      // This is the probe index of a linear-probing lookup, whose first bucket
+      // is the cold one.
+      //
+      // A load below the loop is not that. It reads what the last iteration
+      // left, and the entry value is an address the callee never asks for.
       if (auto *PN = dyn_cast<PHINode>(I)) {
-        if (getCalleeLoopInfo(Callee).getLoopFor(PN->getParent())) {
-          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject PHI carried by a callee "
-                               "loop: " << *I << "\n");
-          return false;
+        if (Loop *PL = getCalleeLoopInfo(Callee).getLoopFor(PN->getParent())) {
+          Value *Entry = PL->contains(CalleeLoad->getParent())
+                             ? valueEnteringProbeLoop(PN, PL)
+                             : nullptr;
+          if (!Entry) {
+            LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject PHI carried by a callee "
+                                 "loop: " << *I << "\n");
+            return false;
+          }
+          Info.Forwarded[PN] = Entry;
+          if (auto *EntryInst = dyn_cast<Instruction>(Entry))
+            if (!Visited.count(EntryInst))
+              Worklist.push_back({EntryInst, false});
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Probe loop PHI stands for its "
+                               "entry value: " << *Entry << "\n");
+          continue;
         }
         // Only one merge is spread across prefetches: the clones multiply with
         // each one that is.
