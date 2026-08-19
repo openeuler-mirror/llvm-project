@@ -959,6 +959,7 @@ private:
   std::vector<PrefetchCandidate> identifyCandidates();
   void dedupCacheLines(std::vector<PrefetchCandidate> &Candidates);
   bool sharesCacheLine(Value *A, Value *B);
+  bool sharesCalleeCacheLine(const LoadInst *A, const LoadInst *B);
 
   // --- Step 2: Partial inlining for Layer 2 candidates ---
   bool shouldPartialInline(Function *Callee, CallBase *CB);
@@ -2043,25 +2044,62 @@ bool UniversalDataPrefetch::sharesCacheLine(Value *A, Value *B) {
          (uint64_t)std::abs(Diff->getValue()->getSExtValue()) < LineSize;
 }
 
+// The same question for two loads a callee reaches through one call. Their
+// addresses cannot be phrased in the caller yet -- the slice that rebuilds them
+// is not built until much later -- but they do not have to be. What the clones
+// compute is a function of the callee's arguments, so two callee addresses that
+// sit a fixed distance apart on the same base sit that same distance apart in
+// whatever the clones produce, and one line holds both there too.
+//
+// Asking it as a constant offset from a common base rather than through SCEV
+// keeps it to what is available: the pass holds no ScalarEvolution for a
+// function other than the one it is running on, and building one per callee
+// would be a large price for a question about two GEPs.
+//
+// Dropping one of the pair is right even though the surviving prefetch is
+// issued at the slower access's distance rather than at both. Each iteration's
+// two accesses land on one line, so covering that line once, early enough for
+// the slower of the two, is what the pair asked for between them.
+bool UniversalDataPrefetch::sharesCalleeCacheLine(const LoadInst *A,
+                                                  const LoadInst *B) {
+  const DataLayout &DL = A->getDataLayout();
+  unsigned Width = DL.getIndexTypeSizeInBits(A->getPointerOperandType());
+  if (Width != DL.getIndexTypeSizeInBits(B->getPointerOperandType()))
+    return false;
+
+  APInt OffA(Width, 0), OffB(Width, 0);
+  const Value *BaseA = A->getPointerOperand()->stripAndAccumulateConstantOffsets(
+      DL, OffA, /*AllowNonInbounds=*/true);
+  const Value *BaseB = B->getPointerOperand()->stripAndAccumulateConstantOffsets(
+      DL, OffB, /*AllowNonInbounds=*/true);
+  if (BaseA != BaseB)
+    return false;
+
+  unsigned LineSize = TTI->getCacheLineSize();
+  if (!LineSize)
+    LineSize = SmallestCacheLine;
+  return (OffA - OffB).abs().ult(LineSize);
+}
+
 void UniversalDataPrefetch::dedupCacheLines(
     std::vector<PrefetchCandidate> &Candidates) {
   std::vector<PrefetchCandidate> Kept;
   Kept.reserve(Candidates.size());
 
   for (PrefetchCandidate &C : Candidates) {
-    // Only a loop-local load has an address expressible here; a callee's load
-    // is reached through a slice that is not built until much later.
-    if (C.Layer != CandidateLayer::LoopLocal) {
-      Kept.push_back(C);
-      continue;
-    }
-
     PrefetchCandidate *Covered = nullptr;
     for (PrefetchCandidate &K : Kept) {
-      if (K.Layer != CandidateLayer::LoopLocal || K.L != C.L)
+      if (K.Layer != C.Layer)
         continue;
-      if (sharesCacheLine(C.Load->getPointerOperand(),
-                          K.Load->getPointerOperand())) {
+      // A loop-local address is phrased against the loop it is read in; a
+      // callee's is phrased against the arguments one call site passes.
+      bool Shares = C.Layer == CandidateLayer::LoopLocal
+                        ? K.L == C.L && sharesCacheLine(
+                                            C.Load->getPointerOperand(),
+                                            K.Load->getPointerOperand())
+                        : K.CallSite == C.CallSite &&
+                              sharesCalleeCacheLine(C.Load, K.Load);
+      if (Shares) {
         Covered = &K;
         break;
       }
