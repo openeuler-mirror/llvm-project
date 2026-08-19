@@ -866,6 +866,10 @@ struct PlacementDecision {
     // to is what stands in for it.
     DenseMap<const Value *, Value *> Forwarded;
 
+    // Loads in the slice the callee reaches only under a branch, to be emitted
+    // as the non-faulting sequence rather than as loads.
+    SmallPtrSet<const Instruction *, 4> NonFaultingLoads;
+
     Value *resolve(Value *V) const {
       for (unsigned Hops = 0; Hops != 8; ++Hops) {
         auto It = Forwarded.find(V);
@@ -900,6 +904,11 @@ struct DelinquentInfo {
 // ============================================================================
 
 namespace {
+
+/// Defined below, next to the other slice codegen; declared here because the
+/// partial-inline clone reaches it first.
+static Value *emitNonFaultingLoad(Value *Ptr, IntegerType *Ty,
+                                  IRBuilder<> &Builder, const Twine &Name);
 
 /// The core implementation class for universal data prefetching.
 class UniversalDataPrefetch {
@@ -2500,12 +2509,33 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
   // in its slice runs on every call. The predicate that separates them is
   // post-dominance: a load is safe to clone only if its block post-dominates
   // the callee entry, i.e. every path from entry to exit runs it.
+  //
+  // What the guard withheld is a load, and SVE has one that cannot fault:
+  // ldnf1 answers zero where an ordinary load would raise. Emitting the
+  // guarded load that way keeps the candidate without reinstating the branch.
+  // The zero is a wrong value, and the address built on it is a wrong address,
+  // but the only thing downstream of the slice is llvm.prefetch, which does
+  // not fault on one.
+  //
+  // Nothing else in the slice can dereference that wrong address either. A
+  // load consuming the value must be dominated by the guarded block, and a
+  // block that block dominates cannot post-dominate entry -- the path that
+  // skips the guard reaches the exit without it. So every such load arrives
+  // here too, and is either made non-faulting in turn or takes the candidate
+  // down with it.
   {
     PostDominatorTree &PDT = getCalleePDT(Callee);
     BasicBlock *Entry = &Callee->getEntryBlock();
     for (Instruction *I : Info.Slice) {
       if (auto *LI = dyn_cast<LoadInst>(I)) {
         if (!PDT.dominates(LI->getParent(), Entry)) {
+          if (canUseNonFaultingLoad(LI)) {
+            Info.NonFaultingLoads.insert(LI);
+            LLVM_DEBUG(dbgs() << "  [CalleeSlice] Load not on every path, "
+                                 "using non-faulting load: "
+                              << *LI << "\n");
+            continue;
+          }
           LLVM_DEBUG({
             dbgs() << "  [CalleeSlice] Reject load not on every call path ("
                    << LI->getParent()->getName()
@@ -2861,6 +2891,21 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
         Value *Op = Info.resolve(Clone->getOperand(OpIdx));
         auto It = ArmMap.find(Op);
         Clone->setOperand(OpIdx, It != ArmMap.end() ? It->second : Op);
+      }
+
+      // A load the callee only reaches under a branch comes out as the
+      // sequence that answers zero rather than raising.
+      if (Info.NonFaultingLoads.count(I)) {
+        auto *LoadClone = cast<LoadInst>(Clone);
+        Value *V = emitNonFaultingLoad(LoadClone->getPointerOperand(),
+                                       cast<IntegerType>(LoadClone->getType()),
+                                       Builder, I->getName() + ".nf");
+        LoadClone->deleteValue();
+        ArmMap[I] = V;
+        if (I == OrigPtr)
+          ClonedPtr = V;
+        LLVM_DEBUG(dbgs() << "  Non-faulting load: " << *V << "\n");
+        continue;
       }
 
       Builder.Insert(Clone, I->getName() + ".pref");
