@@ -1107,6 +1107,51 @@ UniversalDataPrefetch::getLoadProfile(const Instruction *I) {
   return Profiles.insert({I, std::move(E)}).first->second.get();
 }
 
+// The loop's induction variable, asked without requiring dedicated exit blocks.
+//
+// Loop::getInductionVariable refuses any loop not in loop-simplify form, which
+// is a preheader, a single latch, and exits reached only from inside the loop.
+// The first two are what identifying an induction variable rests on -- the
+// preheader carries its initial value and the latch its step -- and are also
+// the only parts this pass needs, since everything it emits goes into the
+// header or the preheader and it never inserts into an exit block at all.
+//
+// Dedicated exits are not preserved to the end of the pipeline, and the shape
+// that loses them is the ordinary one: a counted loop under a guard leaves its
+// exit block reachable from the guard as well as from the latch. Asking for
+// them here rejected such a loop, and with it every candidate whose address
+// has to be rebuilt on an advanced induction variable -- which for a call in
+// the body is all of them.
+//
+// The rest mirrors Loop::getInductionVariable: the header PHI that SCEV reads
+// as an induction and that the latch comparison tests, either directly or
+// through its step.
+static PHINode *findInductionVariable(Loop *L, ScalarEvolution &SE) {
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!L->getLoopPreheader() || !Latch)
+    return nullptr;
+  ICmpInst *Cmp = L->getLatchCmpInst();
+  if (!Cmp)
+    return nullptr;
+
+  Value *Op0 = Cmp->getOperand(0), *Op1 = Cmp->getOperand(1);
+  for (PHINode &IndVar : L->getHeader()->phis()) {
+    InductionDescriptor IndDesc;
+    if (!InductionDescriptor::isInductionPHI(&IndVar, L, &SE, IndDesc))
+      continue;
+    Value *Step = IndVar.getIncomingValueForBlock(Latch);
+    if (Step == Op0 || Step == Op1 || &IndVar == Op0 || &IndVar == Op1)
+      return &IndVar;
+  }
+  return nullptr;
+}
+
+static std::optional<Loop::LoopBounds> findLoopBounds(Loop *L,
+                                                      ScalarEvolution &SE) {
+  if (PHINode *IV = findInductionVariable(L, SE))
+    return Loop::LoopBounds::getBounds(*L, *IV, SE);
+  return std::nullopt;
+}
 
 // Every clamped-IV computation reads the loop's final IV value from a point
 // that the preheader dominates, so the value has to be available there. After
@@ -2416,7 +2461,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
 
   // Identify IV argument (only for Layer 2, when L != null)
   if (L) {
-    PHINode *IV = L->getInductionVariable(*SE);
+    PHINode *IV = findInductionVariable(L, *SE);
     if (IV) {
       // First pass: check if any callee argument IS the IV (directly or through casts)
       for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
@@ -2834,12 +2879,12 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       // passing the unmodified argument: the clone would then compute the exact
       // address the demand load is about to use, i.e. a zero-distance prefetch
       // that costs instructions and hides nothing.
-      PHINode *IV = L->getInductionVariable(*SE);
+      PHINode *IV = findInductionVariable(L, *SE);
       if (!IV)
         return false;
 
       // Get loop bounds for boundary check
-      auto LoopLB = L->getBounds(*SE);
+      auto LoopLB = findLoopBounds(L, *SE);
       if (!LoopLB)
         return false;
       Value *EndVal = &LoopLB->getFinalIVValue();
@@ -3997,7 +4042,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
         // to rebuild it at the header from the previous iteration's values.
         // If neither works, we skip the boundary check — llvm.prefetch
         // is non-faulting, so out-of-bounds prefetches are harmless.
-        auto LoopLB = C.L->getBounds(*SE);
+        auto LoopLB = findLoopBounds(C.L, *SE);
         if (!LoopLB) {
           ++NumSkippedSafety;
           return P;
@@ -4482,7 +4527,7 @@ bool UniversalDataPrefetch::canUseRingBuffer(const PlacementDecision &P) {
   }
 
   // Check loop bounds are available
-  auto LoopLB = L->getBounds(*SE);
+  auto LoopLB = findLoopBounds(L, *SE);
   if (!LoopLB)
     return false;
 
@@ -5092,7 +5137,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
       M, Intrinsic::prefetch, Builder.getPtrTy());
 
   // Get loop bounds for boundary checking
-  auto LoopLB = L->getBounds(*SE);
+  auto LoopLB = findLoopBounds(L, *SE);
   if (!LoopLB) {
     LLVM_DEBUG(dbgs() << "  Cannot get loop bounds for boundary check\n");
     ++NumSkippedSafety;
