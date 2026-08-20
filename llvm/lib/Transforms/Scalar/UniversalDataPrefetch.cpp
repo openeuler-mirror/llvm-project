@@ -2401,11 +2401,12 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           return false;
         }
       }
-      // Reject calls with side effects, and calls that name the funclet they
-      // belong to -- the clone belongs to none.
+      // Reject calls with side effects, calls that need not return -- the
+      // clone runs in the caller's loop and has to give it back -- and calls
+      // that name the funclet they belong to, since the clone belongs to none.
       if (auto *CB2 = dyn_cast<CallBase>(I)) {
         if (CB2->mayReadOrWriteMemory() || !CB2->doesNotThrow() ||
-            CB2->hasOperandBundles()) {
+            !CB2->willReturn() || CB2->hasOperandBundles()) {
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject side-effect call: " << *I << "\n");
           return false;
         }
