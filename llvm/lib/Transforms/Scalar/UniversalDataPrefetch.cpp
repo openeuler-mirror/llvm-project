@@ -468,8 +468,17 @@ static void annotateLoadProfiles(Module &M, StringRef ProfileFile) {
     LoadProfileAnnotator(*Reader).annotateModule(M);
 }
 
+/// Defined below with the function pass that holds it. The prefetch pass scans
+/// the whole module once and keeps what it found for the rest of that module's
+/// functions; this is the module boundary the new pass manager gives the pair,
+/// and what the cache holds is worthless past it.
+namespace {
+void invalidateDelinquentInfoCache();
+} // end anonymous namespace
+
 PreservedAnalyses UniversalPrefetchAnnotationPass::run(Module &M,
                                                        ModuleAnalysisManager &) {
+  invalidateDelinquentInfoCache();
   annotateLoadProfiles(M, "");
   // Metadata only; nothing an analysis is derived from.
   return PreservedAnalyses::all();
@@ -894,7 +903,19 @@ struct DelinquentInfo {
   // The module the pointers above belong to. This is a function pass, so the
   // scan is cached across the functions of one module; the pointers are
   // meaningless once a different module is being compiled.
+  //
+  // The pointer is a guard against recomputing, not against staleness: a
+  // destroyed module frees an address the next one is free to be allocated at,
+  // which an LTO link does for every backend module it compiles. The cache is
+  // dropped at each module boundary instead, and this only answers whether the
+  // module in hand has been scanned yet.
   const Module *ForModule = nullptr;
+
+  void clear() {
+    FuncsWithDelinquentLoads.clear();
+    FuncInsns.clear();
+    ForModule = nullptr;
+  }
 };
 
 } // end anonymous namespace
@@ -922,6 +943,12 @@ public:
 
   bool run();
 
+  /// Drop what the last module's scan found. An LTO link compiles one module
+  /// per backend thread and destroys it before the next, so the cache has to
+  /// be given up at every module boundary rather than left for a pointer
+  /// comparison to notice.
+  static void invalidateDelinquentInfo() { CachedInfo.clear(); }
+
 private:
   Function &F;
   AliasAnalysis *AA;
@@ -946,8 +973,9 @@ private:
   LoopInfo &getCalleeLoopInfo(Function *Callee);
   PostDominatorTree &getCalleePDT(Function *Callee);
 
-  // Module-level cached info
-  static DelinquentInfo CachedInfo;
+  // Module-level cached info. An LTO link runs one backend per thread, each
+  // over a module of its own, so the scan is per thread as well.
+  static thread_local DelinquentInfo CachedInfo;
 
   // Budget tracking
   unsigned Budget = 0;
@@ -1032,7 +1060,11 @@ private:
   std::vector<LoadInst *> getDelinquentLoadsIn(Function *Callee);
 };
 
-DelinquentInfo UniversalDataPrefetch::CachedInfo;
+thread_local DelinquentInfo UniversalDataPrefetch::CachedInfo;
+
+void invalidateDelinquentInfoCache() {
+  UniversalDataPrefetch::invalidateDelinquentInfo();
+}
 
 static SmallVector<Instruction *, 16>
 sliceClosure(const IndirectAccessInfo &Info, Value *Upto);
@@ -5762,6 +5794,11 @@ public:
     AU.addRequired<OptimizationRemarkEmitterWrapperPass>();
     AU.addRequired<ScalarEvolutionWrapperPass>();
     AU.addRequired<TargetTransformInfoWrapperPass>();
+  }
+
+  bool doInitialization(Module &M) override {
+    UniversalDataPrefetch::invalidateDelinquentInfo();
+    return false;
   }
 
   bool runOnFunction(Function &F) override {
