@@ -928,7 +928,7 @@ namespace {
 
 /// Defined below, next to the other slice codegen; declared here because the
 /// partial-inline clone reaches it first.
-static Value *emitNonFaultingLoad(Value *Ptr, IntegerType *Ty,
+static Value *emitNonFaultingLoad(Value *Ptr, Type *ValTy,
                                   IRBuilder<> &Builder, const Twine &Name);
 
 /// The core implementation class for universal data prefetching.
@@ -3074,7 +3074,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       if (Info.NonFaultingLoads.count(I)) {
         auto *LoadClone = cast<LoadInst>(Clone);
         Value *V = emitNonFaultingLoad(LoadClone->getPointerOperand(),
-                                       cast<IntegerType>(LoadClone->getType()),
+                                       LoadClone->getType(),
                                        Builder, I->getName() + ".nf");
         LoadClone->deleteValue();
         ArmMap[I] = V;
@@ -3395,10 +3395,17 @@ bool UniversalDataPrefetch::canUseNonFaultingLoad(const LoadInst *LI) const {
   // cannot address at all.
   if (LI->getPointerAddressSpace() != 0)
     return false;
-  auto *Ty = dyn_cast<IntegerType>(LI->getType());
-  if (!Ty)
+  // The instruction has integer forms only. A pointer is read as the integer
+  // of its own width and cast back, which is what lets a pointer chase be
+  // followed a step further than the loop has validated.
+  Type *ValTy = LI->getType();
+  unsigned Bits;
+  if (auto *ITy = dyn_cast<IntegerType>(ValTy))
+    Bits = ITy->getBitWidth();
+  else if (ValTy->isPointerTy())
+    Bits = F.getDataLayout().getPointerTypeSizeInBits(ValTy);
+  else
     return false;
-  unsigned Bits = Ty->getBitWidth();
   if (Bits != 8 && Bits != 16 && Bits != 32 && Bits != 64)
     return false;
   if (!Triple(F.getParent()->getTargetTriple()).isAArch64())
@@ -3414,11 +3421,19 @@ bool UniversalDataPrefetch::canUseNonFaultingLoad(const LoadInst *LI) const {
 /// Read \p Ptr without faulting: set every first-fault bit, then load one
 /// element under a predicate that leaves only that element active. A fault
 /// clears the bit rather than raising, and the element reads as zero.
-static Value *emitNonFaultingLoad(Value *Ptr, IntegerType *Ty,
+static Value *emitNonFaultingLoad(Value *Ptr, Type *ValTy,
                                   IRBuilder<> &Builder, const Twine &Name) {
+  // The instruction has integer element forms only, so a pointer is read as
+  // the integer of its own width and cast back.
+  bool WasPtr = ValTy->isPointerTy();
+  IntegerType *IntTy =
+      WasPtr ? Builder.getIntNTy(Builder.GetInsertBlock()
+                                     ->getDataLayout()
+                                     .getPointerTypeSizeInBits(ValTy))
+             : cast<IntegerType>(ValTy);
   // One element of this width per 128 bits, which is the vector's minimum size.
-  unsigned MinElts = 128 / Ty->getBitWidth();
-  auto *VecTy = ScalableVectorType::get(Ty, MinElts);
+  unsigned MinElts = 128 / IntTy->getBitWidth();
+  auto *VecTy = ScalableVectorType::get(IntTy, MinElts);
   auto *PredTy = ScalableVectorType::get(Builder.getInt1Ty(), MinElts);
 
   Builder.CreateIntrinsic(Intrinsic::aarch64_sve_setffr, {}, {});
@@ -3427,7 +3442,10 @@ static Value *emitNonFaultingLoad(Value *Ptr, IntegerType *Ty,
                                         {Builder.getInt32(1)});
   Value *Vec = Builder.CreateIntrinsic(Intrinsic::aarch64_sve_ldnf1, {VecTy},
                                        {Pred, Ptr});
-  return Builder.CreateExtractElement(Vec, uint64_t(0), Name);
+  Value *Elt = Builder.CreateExtractElement(Vec, uint64_t(0), Name);
+  if (WasPtr)
+    Elt = Builder.CreateIntToPtr(Elt, ValTy, Name + ".ptr");
+  return Elt;
 }
 
 /// The address a cloned slice load reads from, whether it came out as a load or
@@ -3435,6 +3453,9 @@ static Value *emitNonFaultingLoad(Value *Ptr, IntegerType *Ty,
 static Value *clonedLoadAddress(Value *Clone) {
   if (auto *LI = dyn_cast<LoadInst>(Clone))
     return LI->getPointerOperand();
+  // A pointer result is inttoptr'd on top of the extractelement.
+  if (auto *I2P = dyn_cast<IntToPtrInst>(Clone))
+    Clone = I2P->getOperand(0);
   auto *Vec = cast<ExtractElementInst>(Clone)->getVectorOperand();
   return cast<IntrinsicInst>(Vec)->getArgOperand(1);
 }
@@ -3552,7 +3573,7 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
   if (Info.NonFaultingLoads.count(I)) {
     auto *LoadClone = cast<LoadInst>(Clone);
     Value *V = emitNonFaultingLoad(LoadClone->getPointerOperand(),
-                                   cast<IntegerType>(LoadClone->getType()),
+                                   LoadClone->getType(),
                                    Builder, I->getName() + Suffix);
     LoadClone->deleteValue();
     VMap[I] = V;
