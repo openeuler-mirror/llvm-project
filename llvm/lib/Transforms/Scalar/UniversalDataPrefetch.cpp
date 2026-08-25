@@ -1005,6 +1005,7 @@ private:
 
   // --- Step 4: Placement decision ---
   PlacementDecision findPlacement(PrefetchCandidate &C);
+  bool tryIndirectPlacement(PrefetchCandidate &C, PlacementDecision &P);
   bool analyzeIndirectAccess(PrefetchCandidate &C, IndirectAccessInfo &Info);
   bool buildPhiSelectRecipe(PHINode *PN, Loop *L,
                             IndirectAccessInfo::SelectRecipe &R);
@@ -3660,10 +3661,19 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     if (!Expanded)
       Visited.insert(I);
 
-    // Skip instructions not in the loop (e.g., epilogue blocks after
-    // unrolling). We can only clone instructions that are in the loop
-    // and dominate the insertion point.
+    // An instruction outside the loop is not cloned: the clone uses the value
+    // itself, which is the same value on every iteration. That works only where
+    // the value is already computed by the time the clone runs, and an
+    // instruction outside this loop need not be -- a sibling loop's, or one in
+    // a block reached only on the way out. Cloning cannot rescue it either,
+    // since what it is built from is outside the slice, so the candidate goes.
     if (!Expanded && !L->contains(I->getParent())) {
+      if (!DT->dominates(I, &*L->getHeader()->getFirstInsertionPt())) {
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Slice operand from outside "
+                             "the loop is not available at the header: "
+                          << *I << "\n");
+        return false;
+      }
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Skip non-loop instruction: "
                         << *I << "\n");
       continue;
@@ -4043,6 +4053,134 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   return true;
 }
 
+/// Settle a candidate as a cloned-slice prefetch: analyse the address as an
+/// indirection, pick the distances the clone and its reads run at, and fill in
+/// \p P. Returns false with \p P untouched where the address does not decompose
+/// or the schedule does not come out.
+bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
+                                                 PlacementDecision &P) {
+  if (!analyzeIndirectAccess(C, P.Indirect)) {
+    LLVM_DEBUG(dbgs() << "  Indirect access analysis failed, skipping\n");
+    ++NumSkippedDistance;
+    return false;
+  }
+
+  const LoadProfileEntry *TargetProfile = getLoadProfile(C.Load);
+  if (!TargetProfile || !isDelinquentLoad(*TargetProfile)) {
+    LLVM_DEBUG(dbgs() << "  Target load not delinquent, skipping indirect\n");
+    ++NumSkippedDistance;
+    return false;
+  }
+
+  unsigned IterTime = estimateIterationTime(C.L);
+  if (IterTime == 0) {
+    ++NumSkippedDistance;
+    return false;
+  }
+
+  // The data prefetch is always worth issuing: reaching &b[...] means
+  // reading a[iv+n], which both codegen paths do ahead of time. What
+  // covers the reads the clone itself makes is scheduled below, once the
+  // distance it runs at is settled.
+  unsigned n = latencyInIterations(*TargetProfile, IterTime);
+
+  unsigned MaxAhead = PrefetchMaxIterationsAhead;
+  if (n > MaxAhead) {
+    LLVM_DEBUG(dbgs() << "  Data distance " << n << " capped at " << MaxAhead
+                      << "\n");
+    n = MaxAhead;
+  }
+
+  // Fit the distance to the trip count before the ring is sized, so that
+  // the power-of-two rounding below applies to the result rather than
+  // being undone by it.
+  if (!fitDistanceToTripCount(C.L, n))
+    return false;
+
+  // The ring buffer is indexed once per iteration by the iteration number
+  // modulo its size. A size that is not a power of two makes that a real
+  // udiv/msub pair, which on Neoverse costs about as much as the miss the
+  // prefetch is meant to hide; a power of two makes it an AND.
+  //
+  // Size and distance cannot be picked independently: slot i%n is read and
+  // then rewritten in the same iteration, so the value it yields was
+  // stored exactly n iterations earlier. Rounding the ring means rounding
+  // the distance.
+  {
+    PlacementDecision RingProbe = P;
+    RingProbe.TargetLoop = C.L;
+    RingProbe.DataDistance = n;
+    P.UseRingBuffer = shouldUseRingBuffer(RingProbe);
+    if (P.UseRingBuffer) {
+      unsigned Up = (unsigned)PowerOf2Ceil(n);
+      // Growing must not push the candidate past the distance limit, nor
+      // past what the trip count leaves covered. Shrinking instead only
+      // costs coverage, which isProfitable rechecks.
+      unsigned TripCount = estimateTripCount(C.L);
+      bool GrowthFits = Up <= MaxAhead && (!TripCount || Up < TripCount);
+      unsigned Before = n;
+      n = GrowthFits ? Up : (1u << Log2_32(n));
+      LLVM_DEBUG(dbgs() << "  Ring buffer: distance " << Before
+                        << " rounded to " << n << "\n");
+    }
+  }
+
+  P.IterTime = IterTime;
+  scheduleSliceDistances(P, n, IterTime, MaxAhead);
+
+  BasicBlock *Preheader = C.L->getLoopPreheader();
+  if (!Preheader) {
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  // Check that loop bounds values dominate the preheader.
+  // After unrolling/optimization, EndVal might be computed inside
+  // the loop body. Try to hoist it to the preheader, and failing that
+  // to rebuild it at the header from the previous iteration's values.
+  // If neither works, we skip the boundary check — llvm.prefetch
+  // is non-faulting, so out-of-bounds prefetches are harmless.
+  auto LoopLB = findLoopBounds(C.L, *SE);
+  if (!LoopLB) {
+    ++NumSkippedSafety;
+    return false;
+  }
+  Value *EndVal = &LoopLB->getFinalIVValue();
+  bool CanBoundCheck =
+      canUseLoopEndValue(C.L, EndVal) ||
+      rebuildAtHeader(C.L, EndVal, /*Builder=*/nullptr,
+                      &*C.L->getHeader()->getFirstInsertionPt());
+
+  // Running the slice unclamped is harmless for the prefetch itself,
+  // which does not fault, but not for a cloned index load: that is a
+  // real dereference, at an address built from an induction variable
+  // the loop may never reach.
+  if (!CanBoundCheck && !P.Indirect.IndexLoads.empty()) {
+    LLVM_DEBUG(dbgs() << "  No loop bound to clamp the index load's "
+                         "address to, skipping\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  P.Dir = PrefetchDirection::DirectionBIndirect;
+  P.TargetLoop = C.L;
+  P.DataDistance = n;
+  P.CanBoundCheck = CanBoundCheck;
+
+  LLVM_DEBUG({
+    dbgs() << "  [DirectionBIndirect] n=" << n << " IterTime=" << IterTime
+           << " DataLat=" << TargetProfile->AvgLatency << "\n";
+    for (auto [Idx, IndexLoad] : enumerate(P.Indirect.IndexLoads)) {
+      const LoadProfileEntry *IP = getLoadProfile(IndexLoad);
+      dbgs() << "    index k=" << P.IndexDistances[Idx]
+             << " lat=" << (IP ? IP->AvgLatency : 0) << " " << *IndexLoad
+             << "\n";
+    }
+  });
+
+  return true;
+}
+
 PlacementDecision UniversalDataPrefetch::findPlacement(
     PrefetchCandidate &C) {
   PlacementDecision P;
@@ -4058,126 +4196,9 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       // SCEV can't analyze this load - try indirect access analysis
       LLVM_DEBUG(dbgs() << "  Load pointer not affine, trying indirect access...\n");
 
-      if (analyzeIndirectAccess(C, P.Indirect)) {
-        const LoadProfileEntry *TargetProfile = getLoadProfile(C.Load);
-        if (!TargetProfile || !isDelinquentLoad(*TargetProfile)) {
-          LLVM_DEBUG(dbgs() << "  Target load not delinquent, skipping indirect\n");
-          ++NumSkippedDistance;
-          return P;
-        }
-
-        unsigned IterTime = estimateIterationTime(C.L);
-        if (IterTime == 0) {
-          ++NumSkippedDistance;
-          return P;
-        }
-
-        // The data prefetch is always worth issuing: reaching &b[...] means
-        // reading a[iv+n], which both codegen paths do ahead of time. What
-        // covers the reads the clone itself makes is scheduled below, once the
-        // distance it runs at is settled.
-        unsigned n = latencyInIterations(*TargetProfile, IterTime);
-
-        unsigned MaxAhead = PrefetchMaxIterationsAhead;
-        if (n > MaxAhead) {
-          LLVM_DEBUG(dbgs() << "  Data distance " << n << " capped at "
-                            << MaxAhead << "\n");
-          n = MaxAhead;
-        }
-
-        // Fit the distance to the trip count before the ring is sized, so that
-        // the power-of-two rounding below applies to the result rather than
-        // being undone by it.
-        if (!fitDistanceToTripCount(C.L, n))
-          return P;
-
-        // The ring buffer is indexed once per iteration by the iteration number
-        // modulo its size. A size that is not a power of two makes that a real
-        // udiv/msub pair, which on Neoverse costs about as much as the miss the
-        // prefetch is meant to hide; a power of two makes it an AND.
-        //
-        // Size and distance cannot be picked independently: slot i%n is read and
-        // then rewritten in the same iteration, so the value it yields was
-        // stored exactly n iterations earlier. Rounding the ring means rounding
-        // the distance.
-        {
-          PlacementDecision RingProbe = P;
-          RingProbe.TargetLoop = C.L;
-          RingProbe.DataDistance = n;
-          P.UseRingBuffer = shouldUseRingBuffer(RingProbe);
-          if (P.UseRingBuffer) {
-            unsigned Up = (unsigned)PowerOf2Ceil(n);
-            // Growing must not push the candidate past the distance limit, nor
-            // past what the trip count leaves covered. Shrinking instead only
-            // costs coverage, which isProfitable rechecks.
-            unsigned TripCount = estimateTripCount(C.L);
-            bool GrowthFits = Up <= MaxAhead && (!TripCount || Up < TripCount);
-            unsigned Before = n;
-            n = GrowthFits ? Up : (1u << Log2_32(n));
-            LLVM_DEBUG(dbgs() << "  Ring buffer: distance " << Before
-                              << " rounded to " << n << "\n");
-          }
-        }
-
-        P.IterTime = IterTime;
-        scheduleSliceDistances(P, n, IterTime, MaxAhead);
-
-        BasicBlock *Preheader = C.L->getLoopPreheader();
-        if (!Preheader) {
-          ++NumSkippedSafety;
-          return P;
-        }
-
-        // Check that loop bounds values dominate the preheader.
-        // After unrolling/optimization, EndVal might be computed inside
-        // the loop body. Try to hoist it to the preheader, and failing that
-        // to rebuild it at the header from the previous iteration's values.
-        // If neither works, we skip the boundary check — llvm.prefetch
-        // is non-faulting, so out-of-bounds prefetches are harmless.
-        auto LoopLB = findLoopBounds(C.L, *SE);
-        if (!LoopLB) {
-          ++NumSkippedSafety;
-          return P;
-        }
-        Value *EndVal = &LoopLB->getFinalIVValue();
-        bool CanBoundCheck =
-            canUseLoopEndValue(C.L, EndVal) ||
-            rebuildAtHeader(C.L, EndVal, /*Builder=*/nullptr,
-                            &*C.L->getHeader()->getFirstInsertionPt());
-
-        // Running the slice unclamped is harmless for the prefetch itself,
-        // which does not fault, but not for a cloned index load: that is a
-        // real dereference, at an address built from an induction variable
-        // the loop may never reach.
-        if (!CanBoundCheck && !P.Indirect.IndexLoads.empty()) {
-          LLVM_DEBUG(dbgs() << "  No loop bound to clamp the index load's "
-                               "address to, skipping\n");
-          ++NumSkippedSafety;
-          return P;
-        }
-
-        P.Dir = PrefetchDirection::DirectionBIndirect;
-        P.TargetLoop = C.L;
-        P.DataDistance = n;
-        P.CanBoundCheck = CanBoundCheck;
-
-        LLVM_DEBUG({
-          dbgs() << "  [DirectionBIndirect] n=" << n
-                 << " IterTime=" << IterTime
-                 << " DataLat=" << TargetProfile->AvgLatency << "\n";
-          for (auto [Idx, IndexLoad] : enumerate(P.Indirect.IndexLoads)) {
-            const LoadProfileEntry *IP = getLoadProfile(IndexLoad);
-            dbgs() << "    index k=" << P.IndexDistances[Idx]
-                   << " lat=" << (IP ? IP->AvgLatency : 0) << " " << *IndexLoad
-                   << "\n";
-          }
-        });
-
+      if (tryIndirectPlacement(C, P))
         return P;
-      }
 
-      LLVM_DEBUG(dbgs() << "  Indirect access analysis failed, skipping\n");
-      ++NumSkippedDistance;
       return P;
     }
 
@@ -4244,6 +4265,31 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     if (!Expander.isSafeToExpand(PrefetchAddrSCEV)) {
       LLVM_DEBUG(dbgs() << "  Prefetch address not safe to expand, skipping\n");
       ++NumSkippedSafety;
+      return P;
+    }
+
+    // The address is rebuilt where the prefetch goes, at the top of the loop
+    // body, so every value it names has to be there already. That the
+    // expression is an affine recurrence does not say so: SCEV names a value by
+    // the instruction that computes it and says nothing about where that
+    // instruction stands, and the pass has been rewriting this loop for the
+    // candidates ahead of this one. An operand the header does not dominate
+    // expands into a use of a definition that comes later, which is not IR.
+    //
+    // That is an argument against expanding the expression, not against
+    // prefetching the load. The instructions the loop computes the address with
+    // are still there to be copied, and copying them onto an advanced induction
+    // variable is what the indirect path does for an address SCEV cannot
+    // describe at all -- so the candidate goes there rather than being dropped.
+    Instruction *HeaderPt = &*C.L->getHeader()->getFirstInsertionPt();
+    if (!Expander.isSafeToExpandAt(PrefetchAddrSCEV, HeaderPt)) {
+      LLVM_DEBUG(dbgs() << "  Prefetch address is built from values "
+                        << C.L->getHeader()->getName()
+                        << " does not have, cloning the slice instead\n");
+      if (tryIndirectPlacement(C, P))
+        return P;
+      LLVM_DEBUG(dbgs() << "  ... and the address does not decompose either, "
+                           "skipping\n");
       return P;
     }
 
@@ -5158,7 +5204,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     const SCEV *IndexPrefetchAddrSCEV =
         SE->getAddExpr(IndexPtrSCEV, IndexOffsetSCEV);
 
-    if (Expander.isSafeToExpand(IndexPrefetchAddrSCEV)) {
+    if (Expander.isSafeToExpandAt(IndexPrefetchAddrSCEV, InsertPt)) {
       Value *IndexPrefetchAddr = Expander.expandCodeFor(
           IndexPrefetchAddrSCEV, Builder.getPtrTy(), InsertPt);
       CallInst *IndexPrefetch = Builder.CreateCall(
@@ -5437,7 +5483,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
         SE->getAddExpr(IndexPtrSCEV, IndexOffsetSCEV);
 
     SCEVExpander Expander(*SE, M->getDataLayout(), "prefetch");
-    if (!Expander.isSafeToExpand(IndexPrefetchAddrSCEV)) {
+    if (!Expander.isSafeToExpandAt(IndexPrefetchAddrSCEV, InsertPt)) {
       LLVM_DEBUG(dbgs() << "  Index prefetch addr not safe to expand\n");
       --Needed;
       continue;
