@@ -2361,6 +2361,30 @@ static Value *findValueStoredInCallee(LoadInst *LI) {
   return nullptr;
 }
 
+/// The parameters of \p Callee that a clone of \p Info's slice takes from the
+/// caller, as the numbers of the call's operands standing for them.
+///
+/// Those are the ones the slice reads, and also the one the prefetched address
+/// itself stands for. The latter is not always among the former: where the
+/// address is forwarded straight through -- a parameter stored into one of the
+/// callee's stack slots and read back, which is what an escaping aggregate
+/// temporary leaves behind -- neither the slot nor the load reading it is in
+/// the slice, and nothing in the slice names the parameter. The clone still
+/// needs it: it is the address the prefetch is issued on.
+static void collectSliceArgNos(Function *Callee, LoadInst *CalleeLoad,
+                               const PlacementDecision::CalleeSliceData &Info,
+                               SmallSet<unsigned, 8> &ArgNos) {
+  auto Note = [&](Value *V) {
+    for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo)
+      if (V == Callee->getArg(ArgNo))
+        ArgNos.insert(ArgNo);
+  };
+  for (Instruction *SI : Info.Slice)
+    for (const Use &U : SI->operands())
+      Note(Info.resolve(U.get()));
+  Note(Info.resolve(CalleeLoad->getPointerOperand()->stripPointerCasts()));
+}
+
 bool UniversalDataPrefetch::analyzeCalleeSlice(
     Function *Callee, LoadInst *CalleeLoad, CallBase *CB, Loop *L,
     PlacementDecision::CalleeSliceData &Info) {
@@ -2559,19 +2583,10 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       // on IV through a computation chain in the caller (e.g., pbpos = hash_values[i] & mask).
       // This handles the pattern: callee takes a computed value, not IV directly.
       // We trace from IV through the caller's instructions to find which arg it feeds.
-      // Only check arguments that are actually used in the cloned slice.
+      // Only check arguments the clone actually needs.
       if (!Info.IVArg) {
-        // Collect args used in the slice
         SmallSet<unsigned, 8> UsedArgNos;
-        for (Instruction *SI : Info.Slice) {
-          for (Use &U : SI->operands()) {
-            Value *Op = Info.resolve(U.get());
-            for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
-              if (Op == Callee->getArg(ArgNo))
-                UsedArgNos.insert(ArgNo);
-            }
-          }
-        }
+        collectSliceArgNos(Callee, CalleeLoad, Info, UsedArgNos);
         for (unsigned ArgNo : UsedArgNos) {
           Value *ActualArg = CB->getArgOperand(ArgNo);
           if (!isa<Instruction>(ActualArg))
@@ -2877,25 +2892,19 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
 
   // Determine insertion point
   IRBuilder<> Builder(C.CallSite);
+  Instruction *InsertPt = C.CallSite;
   if (L) {
     // Layer 2: insert in loop header
     BasicBlock *Header = L->getHeader();
-    Instruction *InsertPt = &*Header->getFirstInsertionPt();
+    InsertPt = &*Header->getFirstInsertionPt();
     Builder.SetInsertPoint(InsertPt);
-    // Check that call arguments used in the slice dominate the loop header.
-    // Arguments computed in if-then blocks don't dominate the header.
-    // Only check args that are actually used in the cloned slice (and not
-    // the IVArg, which will be replaced by the offset IV).
+    // Check that the call arguments the clone needs dominate the loop header.
+    // Arguments computed in if-then blocks, or anywhere else in the loop body,
+    // don't dominate the header. Only the arguments the clone takes as they
+    // stand are checked -- not the IVArg, which is replaced by the offset IV
+    // rebuilt at the header.
     SmallSet<unsigned, 8> SliceArgNos;
-    for (Instruction *SI : Info.Slice) {
-      for (Use &U : SI->operands()) {
-        Value *Op = Info.resolve(U.get());
-        for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
-          if (Op == Callee->getArg(ArgNo))
-            SliceArgNos.insert(ArgNo);
-        }
-      }
-    }
+    collectSliceArgNos(Callee, C.Load, Info, SliceArgNos);
     for (unsigned ArgNo : SliceArgNos) {
       if (Info.IVArg && Callee->getArg(ArgNo) == Info.IVArg)
         continue;
@@ -2914,7 +2923,6 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     // Check that all call arguments dominate the insertion point.
     // If not (e.g., arguments computed in an if-then block), skip —
     // the cloned instructions would reference undefined values.
-    Instruction *InsertPt = C.CallSite;
     for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
       Value *ActualArg = C.CallSite->getArgOperand(ArgNo);
       if (auto *ArgInst = dyn_cast<Instruction>(ActualArg)) {
@@ -3101,6 +3109,26 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     if (!ClonedPtr->getType()->isPointerTy()) {
       LLVM_DEBUG(dbgs() << "  Prefetch address is not a pointer: " << *ClonedPtr
                         << "\n");
+      continue;
+    }
+
+    // The address is not always a value this clone built: an arm the slice
+    // forwards straight through leaves the caller's own value standing, and
+    // the loop case issues its prefetch at the header, which a value the body
+    // computes above the call does not reach. The checks above cover the
+    // arguments; this covers everything else that can arrive unmapped, a
+    // callee value nothing stood in for included.
+    auto ReachesInsertPt = [&](Value *V) {
+      if (auto *I = dyn_cast<Instruction>(V))
+        return I->getFunction() == &F && DT->dominates(I, InsertPt);
+      if (auto *A = dyn_cast<Argument>(V))
+        return A->getParent() == &F;
+      return true;
+    };
+    if (!ReachesInsertPt(ClonedPtr)) {
+      LLVM_DEBUG(dbgs() << "  Prefetch address does not reach the insertion "
+                           "point: " << *ClonedPtr << "\n");
+      ++NumSkippedSafety;
       continue;
     }
 
