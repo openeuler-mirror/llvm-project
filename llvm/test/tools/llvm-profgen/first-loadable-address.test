@@ -8,8 +8,7 @@
 
 ## The first PT_LOAD has a valid zero virtual address. Ensure it is not treated
 ## as an unset value and overwritten by the following executable PT_LOAD.
-## With the default 4K page size, the text segment file offset is 0x1000, so the
-## mmap event uses that offset rather than zero.
+## The mmap event maps the executable segment at its file offset of 0x1000.
 # CHECK:      0
 # CHECK-NEXT: 1
 # CHECK-NEXT: 11008->11000:1
