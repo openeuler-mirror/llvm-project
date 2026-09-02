@@ -99,6 +99,10 @@ static cl::opt<float> PrefetchLatencyCoverage(
              "nothing for a load the profile says is answered from one level "
              "every time."));
 
+static cl::opt<float> PrefetchIndirectThreshold(
+    "prefetch-indirect-threshold", cl::init(1.5), cl::Hidden,
+    cl::desc("Threshold is a factor of Benefit over Overhead."));
+
 static cl::opt<unsigned> PrefetchPartialInlineThreshold(
     "prefetch-partial-inline-threshold", cl::init(50), cl::Hidden,
     cl::desc("Max instruction count of the address slice cloned out of a "
@@ -1185,6 +1189,48 @@ static std::optional<Loop::LoopBounds> findLoopBounds(Loop *L,
   if (PHINode *IV = findInductionVariable(L, SE))
     return Loop::LoopBounds::getBounds(*L, *IV, SE);
   return std::nullopt;
+}
+
+// The value \p IV stops at, i.e. what the loop's exit comparison holds it below.
+//
+// Loop::LoopBounds::getBounds, which findLoopBounds asks, answers this only for
+// an induction variable stepped by a binary operator. A pointer is stepped by a
+// GEP, so InductionDescriptor::isInductionPHI builds its descriptor without an
+// induction binary operator at all, and getBounds refuses for want of one. That
+// is what left every `for (p = a; p != a + n; ++p)` without a bound, and with no
+// bound there is no clamp, so the candidate was dropped before anything about it
+// had been looked at.
+//
+// The value is in the latch's comparison either way, which is where getBounds
+// reads it from once it has the step instruction it insisted on: the loop stops
+// when the induction variable, or the value it hands to the next iteration,
+// reaches what it is tested against. Taking the PHI's latch incoming value as
+// that step instruction asks the same question of a pointer.
+//
+// The loop's own bound is preferred where it is available and counts the same
+// thing, so that nothing changes for the integer induction variables this used
+// to be asked about. It cannot stand in for \p IV's when the two are of
+// different types: the bound is compared against \p IV and advanced by \p IV's
+// step, neither of which an integer count can do for a pointer.
+static Value *findIVEndValue(Loop *L, PHINode *IV, ScalarEvolution &SE) {
+  if (auto LB = findLoopBounds(L, SE)) {
+    Value *End = &LB->getFinalIVValue();
+    if (End->getType() == IV->getType())
+      return End;
+  }
+
+  BasicBlock *Latch = L->getLoopLatch();
+  ICmpInst *Cmp = L->getLatchCmpInst();
+  if (!Latch || !Cmp || IV->getBasicBlockIndex(Latch) < 0)
+    return nullptr;
+
+  Value *Next = IV->getIncomingValueForBlock(Latch);
+  Value *Op0 = Cmp->getOperand(0), *Op1 = Cmp->getOperand(1);
+  if (Op0 == IV || Op0 == Next)
+    return Op1;
+  if (Op1 == IV || Op1 == Next)
+    return Op0;
+  return nullptr;
 }
 
 // Every clamped-IV computation reads the loop's final IV value from a point
@@ -2754,6 +2800,43 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
 // Generate partial inline prefetch: clone callee slice into caller
 // ============================================================================
 
+/// Move an induction value \p IV on by \p Off, a whole number of iterations'
+/// worth of its step: `IV + Off`.
+///
+/// An integer induction variable counts in whatever unit the loop counts in, so
+/// the move is an add. A pointer one is stepped by SCEV in bytes -- the step of
+/// a pointer recurrence is the byte offset between successive iterations -- so
+/// the move is a byte GEP, and the offsets this pass computes from
+/// IndirectAccessInfo::Step are already in those units.
+///
+/// The GEP is deliberately not `inbounds`. The addresses built here are held
+/// inside the object by the clamp around them rather than by the GEP, and the
+/// two operands the clamp compares are allowed to be outside it -- see
+/// retreatIV -- which inbounds would make poison.
+static Value *advanceIV(Value *IV, int64_t Off, IRBuilder<> &Builder,
+                        const Twine &Name) {
+  if (IV->getType()->isPointerTy())
+    return Builder.CreateGEP(Builder.getInt8Ty(), IV, Builder.getInt64(Off),
+                             Name);
+  return Builder.CreateAdd(IV, ConstantInt::getSigned(IV->getType(), Off),
+                           Name);
+}
+
+/// The same move backwards: `V - Off`.
+///
+/// This is what walks a loop's end value back to the last induction value it
+/// actually reaches, and the clamp's limit back from that bound by the advance,
+/// so the result may well be an address before the object -- it is compared
+/// against and never read. Kept beside advanceIV rather than folded into it by
+/// negating the offset, so that each stays the operation it reads as.
+static Value *retreatIV(Value *V, int64_t Off, IRBuilder<> &Builder,
+                        const Twine &Name) {
+  if (V->getType()->isPointerTy())
+    return Builder.CreateGEP(Builder.getInt8Ty(), V, Builder.getInt64(-Off),
+                             Name);
+  return Builder.CreateSub(V, ConstantInt::getSigned(V->getType(), Off), Name);
+}
+
 // Rebuild, at the loop header, the caller's computation of \p V from the
 // induction variable, with \p SafeIV standing in for the IV. Returns the
 // rebuilt value, \p V itself when it is already available at the header, or
@@ -2779,13 +2862,20 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
 /// read from before the array. `Bound - Offset` cannot wrap in turn -- both are
 /// within the range the loop's own exit comparison already holds them in -- and
 /// is loop-invariant, so it leaves the loop body no more expensive.
-static Value *clampAdvancedIV(Value *IV, Constant *Offset, Value *Bound,
+///
+/// A pointer induction variable is compared unsigned. Signed comparison would
+/// order two addresses by the sign bit, which for a pointer is part of the
+/// address rather than a sign, and an object straddling that boundary would
+/// have its clamp inverted.
+static Value *clampAdvancedIV(Value *IV, int64_t Offset, Value *Bound,
                               bool PositiveStep, IRBuilder<> &Builder) {
-  Value *Advanced = Builder.CreateAdd(IV, Offset, "iv_advanced");
-  Value *Limit = Builder.CreateSub(Bound, Offset, "iv_limit");
-  Value *Cmp = Builder.CreateICmp(PositiveStep ? CmpInst::ICMP_SLE
-                                               : CmpInst::ICMP_SGE,
-                                  IV, Limit, "bound_check");
+  Value *Advanced = advanceIV(IV, Offset, Builder, "iv_advanced");
+  Value *Limit = retreatIV(Bound, Offset, Builder, "iv_limit");
+  CmpInst::Predicate Pred =
+      IV->getType()->isPointerTy()
+          ? (PositiveStep ? CmpInst::ICMP_ULE : CmpInst::ICMP_UGE)
+          : (PositiveStep ? CmpInst::ICMP_SLE : CmpInst::ICMP_SGE);
+  Value *Cmp = Builder.CreateICmp(Pred, IV, Limit, "bound_check");
   return Builder.CreateSelect(Cmp, Advanced, Bound, "safe_iv");
 }
 
@@ -2984,9 +3074,8 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       bool PositiveStep = Step > 0;
       if (!PositiveStep) Step = -Step;
 
-      Constant *OffsetVal = ConstantInt::getSigned(
-          IVTy, PositiveStep ? (int64_t)Distance * Step
-                              : -(int64_t)Distance * Step);
+      int64_t OffsetVal = PositiveStep ? (int64_t)Distance * Step
+                                       : -(int64_t)Distance * Step;
       Instruction *HeaderPt = &*Builder.GetInsertPoint();
       // The cloned code may contain loads, so the clamp is mandatory and the
       // end value has to be available where the clamp is built. Preferably it
@@ -4168,12 +4257,18 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   // to rebuild it at the header from the previous iteration's values.
   // If neither works, we skip the boundary check — llvm.prefetch
   // is non-faulting, so out-of-bounds prefetches are harmless.
-  auto LoopLB = findLoopBounds(C.L, *SE);
-  if (!LoopLB) {
+  // The bound is what the clone's advanced induction variable is clamped to, so
+  // it is the end value of the induction variable the slice is actually built
+  // on -- P.Indirect.IV -- that is wanted, and not merely some end value of the
+  // loop. For a loop walked by a pointer the two are the same PHI and the value
+  // is a pointer; asking findLoopBounds alone got nothing back, because the
+  // bounds it reads are only derived for an induction variable stepped by a
+  // binary operator.
+  Value *EndVal = findIVEndValue(C.L, P.Indirect.IV, *SE);
+  if (!EndVal) {
     ++NumSkippedSafety;
     return false;
   }
-  Value *EndVal = &LoopLB->getFinalIVValue();
   bool CanBoundCheck =
       canUseLoopEndValue(C.L, EndVal) ||
       rebuildAtHeader(C.L, EndVal, /*Builder=*/nullptr,
@@ -4553,7 +4648,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     Overhead = 1.0f * C.Profile.Count;
   }
 
-  float Threshold = 1.5f;
+  float Threshold = PrefetchIndirectThreshold;
   bool Profitable = Benefit > Overhead * Threshold;
 
   LLVM_DEBUG(dbgs() << "  [Profitability] Dir=" << (int)P.Dir
@@ -5059,6 +5154,10 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   PHINode *IV = Info.IV;
   Type *IVTy = IV->getType();
+  // The ring's own counter is built in the induction variable's type, which a
+  // pointer cannot be: it is counted from zero and masked, neither of which a
+  // pointer does. A pointer-walked loop therefore takes the clone-load path,
+  // which generateIndirectPrefetchCode falls back to when this returns false.
   if (!IVTy->isIntegerTy()) {
     ++NumSkippedSafety;
     return false;
@@ -5106,9 +5205,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // to know whether the latch tests the induction variable or its increment,
   // which differs between a counting-up and a counting-down loop; evaluating
   // the recurrence at the backedge-taken count does not have to know.
-  Constant *OffsetVal = ConstantInt::getSigned(
-      IVTy, Info.PositiveStep ? (int64_t)n * Info.Step
-                               : -(int64_t)n * Info.Step);
+  int64_t OffsetVal = Info.PositiveStep ? (int64_t)n * Info.Step
+                                        : -(int64_t)n * Info.Step;
 
   const auto *IVAddRec = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(IV));
   if (!IVAddRec || IVAddRec->getLoop() != L || !IVAddRec->isAffine()) {
@@ -5302,51 +5400,61 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
       M, Intrinsic::prefetch, Builder.getPtrTy());
 
-  // Get loop bounds for boundary checking
-  auto LoopLB = findLoopBounds(L, *SE);
-  if (!LoopLB) {
+  // ========================================================================
+  // Part 1: Data prefetch (distance n, needs boundary check)
+  // ========================================================================
+
+  // The induction variable the slice is built on, which is what everything
+  // below is advanced from and clamped on. It counts either in the loop's own
+  // units, when it is an integer, or in bytes, when the loop walks a pointer;
+  // Info.Step is in the same units either way, being read off the recurrence
+  // SCEV built for this very PHI. Anything else -- a floating-point recurrence
+  // is the only other thing a header PHI can be -- has no such arithmetic and
+  // never reaches here, analyzeIndirectAccess having required a constant-step
+  // integer or pointer recurrence.
+  PHINode *IV = Info.IV;
+  Type *IVTy = IV->getType();
+  if (!IVTy->isIntegerTy() && !IVTy->isPointerTy()) {
+    LLVM_DEBUG(dbgs() << "  IV is neither an integer nor a pointer\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  // Where the induction variable stops, in its own domain. findLoopBounds alone
+  // answers this only for an integer induction variable stepped by a binary
+  // operator, which is what kept a pointer-walked loop out of this path.
+  Value *EndVal = findIVEndValue(L, IV, *SE);
+  if (!EndVal) {
     LLVM_DEBUG(dbgs() << "  Cannot get loop bounds for boundary check\n");
     ++NumSkippedSafety;
     return false;
   }
 
-  Value *EndVal = &LoopLB->getFinalIVValue();
-
-  // ========================================================================
-  // Part 1: Data prefetch (distance n, needs boundary check)
-  // ========================================================================
-
-  // Get IV type
-  PHINode *IV = Info.IV;
-  Type *IVTy = IV->getType();
-  if (!IVTy->isIntegerTy()) {
-    LLVM_DEBUG(dbgs() << "  IV is not integer type\n");
-    ++NumSkippedSafety;
-    return false;
-  }
-
   // Boundary check: clamp to bound
-  // bound = EndVal - Step (for positive step) or EndVal + Step (for negative)
+  // bound = EndVal - Step (for positive step) or EndVal + Step (for negative),
+  // which for a pointer induction variable is that many bytes back rather than
+  // a subtraction.
   // Without a bound there is no clamp, which the prefetch itself survives --
   // it does not fault -- but a cloned index load does not, being a real
   // dereference of an address the loop may never reach. findPlacement rejects
   // that combination; this is the second line of defence.
   Value *Bound = nullptr;
   if (P.CanBoundCheck) {
-    Constant *StepC = ConstantInt::getSigned(IVTy, Info.Step);
+    // One step back from where the induction variable stops, whichever way it
+    // runs -- a subtraction for an integer, that many bytes back for a pointer.
+    auto stepBack = [&](Value *End, IRBuilder<> &B) {
+      return Info.PositiveStep ? retreatIV(End, Info.Step, B, "loop_bound")
+                               : advanceIV(End, Info.Step, B, "loop_bound");
+    };
     // Preferably the bound is computed once, before the loop. Failing that it
     // is rebuilt at the header from the values the previous iteration handed
     // over, which costs a few instructions per iteration but is the only way to
     // clamp against a bound the body recomputes.
     if (canUseLoopEndValue(L, EndVal)) {
       IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
-      Bound = Info.PositiveStep
-                  ? PreBuilder.CreateSub(EndVal, StepC, "loop_bound")
-                  : PreBuilder.CreateAdd(EndVal, StepC, "loop_bound");
+      Bound = stepBack(EndVal, PreBuilder);
     } else if (Value *HdrEnd = rebuildAtHeader(L, EndVal, &Builder, InsertPt)) {
-      Bound = Info.PositiveStep
-                  ? Builder.CreateSub(HdrEnd, StepC, "loop_bound")
-                  : Builder.CreateAdd(HdrEnd, StepC, "loop_bound");
+      Bound = stepBack(HdrEnd, Builder);
     }
   }
   if (!Bound && !Info.IndexLoads.empty()) {
@@ -5378,13 +5486,12 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     DenseMap<Value *, Value *> &VMap = Stage->second;
 
     if (IsNewStage) {
-      Constant *OffsetVal = ConstantInt::getSigned(
-          IVTy, Info.PositiveStep ? (int64_t)Distance * Info.Step
-                                  : -(int64_t)Distance * Info.Step);
+      int64_t OffsetVal = Info.PositiveStep ? (int64_t)Distance * Info.Step
+                                            : -(int64_t)Distance * Info.Step;
       Value *SafeIV =
           Bound ? clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep,
                                   Builder)
-                : Builder.CreateAdd(IV, OffsetVal, "iv_advanced");
+                : advanceIV(IV, OffsetVal, Builder, "iv_advanced");
       LLVM_DEBUG(dbgs() << "  Advanced IV for " << Distance
                         << " iterations ahead: " << *SafeIV << "\n");
       VMap[IV] = SafeIV;
