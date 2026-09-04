@@ -1207,17 +1207,19 @@ static std::optional<Loop::LoopBounds> findLoopBounds(Loop *L,
 // reaches what it is tested against. Taking the PHI's latch incoming value as
 // that step instruction asks the same question of a pointer.
 //
-// The loop's own bound is preferred where it is available and counts the same
-// thing, so that nothing changes for the integer induction variables this used
-// to be asked about. It cannot stand in for \p IV's when the two are of
-// different types: the bound is compared against \p IV and advanced by \p IV's
-// step, neither of which an integer count can do for a pointer.
+// The loop's own bound is preferred where it is available, so that nothing
+// changes for the integer induction variables this used to be asked about --
+// but only where it is this induction variable's. findLoopBounds answers for
+// the PHI the latch tests, and a loop may step several and read through one its
+// exit condition never mentions. Another PHI's bound says nothing about where
+// this one stops, and the clamp built from it is not merely a worse prefetch:
+// it addresses a load the clone really performs. Two i64 induction variables of
+// one loop can run over entirely different ranges, so agreeing in type settles
+// nothing; the question is which PHI the bound was derived for.
 static Value *findIVEndValue(Loop *L, PHINode *IV, ScalarEvolution &SE) {
-  if (auto LB = findLoopBounds(L, SE)) {
-    Value *End = &LB->getFinalIVValue();
-    if (End->getType() == IV->getType())
-      return End;
-  }
+  if (findInductionVariable(L, SE) == IV)
+    if (auto LB = findLoopBounds(L, SE))
+      return &LB->getFinalIVValue();
 
   BasicBlock *Latch = L->getLoopLatch();
   ICmpInst *Cmp = L->getLatchCmpInst();
