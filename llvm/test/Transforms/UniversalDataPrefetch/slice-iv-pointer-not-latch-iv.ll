@@ -46,9 +46,13 @@ exit:
 ; The clamp is in the pointer's domain: a byte GEP for the advance, and an
 ; unsigned comparison, an address not being ordered by its sign bit. The bound
 ; is %p's own last value, expanded in the preheader from %p's own base %a --
-; and so is what the clamp saturates to.
+; and so is what the clamp saturates to. The byte offset is pinned to 4*%n - 4,
+; i.e. &a[%n - 1], the last element %p reads; an unpinned index operand would
+; bind just as happily to &a[%n], one element past the end.
 ; CHECK-LABEL: define i32 @ptr_not_latch
-; CHECK:       %[[END:[a-zA-Z0-9_.]+]] = getelementptr i8, ptr %a, i64
+; CHECK:       %[[SHL:[a-zA-Z0-9_.]+]] = shl i64 %n, 2
+; CHECK:       %[[OFF:[a-zA-Z0-9_.]+]] = add i64 %[[SHL]], -4
+; CHECK:       %[[END:[a-zA-Z0-9_.]+]] = getelementptr i8, ptr %a, i64 %[[OFF]]
 ; CHECK:       %iv_advanced = getelementptr i8, ptr %p, i64
 ; CHECK:       %bound_check = icmp ule ptr %p,
 ; CHECK:       %safe_iv = select i1 %bound_check, ptr %iv_advanced, ptr %[[END]]

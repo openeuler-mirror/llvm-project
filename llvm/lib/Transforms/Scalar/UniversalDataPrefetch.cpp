@@ -1191,15 +1191,16 @@ static std::optional<Loop::LoopBounds> findLoopBounds(Loop *L,
   return std::nullopt;
 }
 
-// The value \p IV stops at, i.e. what the loop's exit comparison holds it below.
+// The value \p IV stops at, i.e. what the loop's exit comparison holds it
+// below.
 //
-// Loop::LoopBounds::getBounds, which findLoopBounds asks, answers this only for
+// Loop::LoopBounds::getBounds, which this asks first, answers this only for
 // an induction variable stepped by a binary operator. A pointer is stepped by a
 // GEP, so InductionDescriptor::isInductionPHI builds its descriptor without an
 // induction binary operator at all, and getBounds refuses for want of one. That
-// is what left every `for (p = a; p != a + n; ++p)` without a bound, and with no
-// bound there is no clamp, so the candidate was dropped before anything about it
-// had been looked at.
+// is what left every `for (p = a; p != a + n; ++p)` without a bound, and with
+// no bound there is no clamp, so the candidate was dropped before anything
+// about it had been looked at.
 //
 // The value is in the latch's comparison either way, which is where getBounds
 // reads it from once it has the step instruction it insisted on: the loop stops
@@ -1209,16 +1210,19 @@ static std::optional<Loop::LoopBounds> findLoopBounds(Loop *L,
 //
 // The loop's own bound is preferred where it is available, so that nothing
 // changes for the integer induction variables this used to be asked about --
-// but only where it is this induction variable's. findLoopBounds answers for
-// the PHI the latch tests, and a loop may step several and read through one its
-// exit condition never mentions. Another PHI's bound says nothing about where
-// this one stops, and the clamp built from it is not merely a worse prefetch:
-// it addresses a load the clone really performs. Two i64 induction variables of
-// one loop can run over entirely different ranges, so agreeing in type settles
-// nothing; the question is which PHI the bound was derived for.
+// but only where it is this induction variable's. findInductionVariable answers
+// with the PHI the latch tests, and a loop may step several and read through
+// one its exit condition never mentions. Another PHI's bound says nothing about
+// where this one stops, and the clamp built from it is not merely a worse
+// prefetch: it addresses a load the clone really performs. Two i64 induction
+// variables of one loop can run over entirely different ranges, so agreeing in
+// type settles nothing; the question is which PHI the bound was derived for.
 static Value *findIVEndValue(Loop *L, PHINode *IV, ScalarEvolution &SE) {
+  // Asking Loop::LoopBounds::getBounds here rather than findLoopBounds: the
+  // latch's induction variable has just been found, and findLoopBounds would
+  // only find it a second time to ask getBounds the very same question.
   if (findInductionVariable(L, SE) == IV)
-    if (auto LB = findLoopBounds(L, SE))
+    if (auto LB = Loop::LoopBounds::getBounds(*L, *IV, SE))
       return &LB->getFinalIVValue();
 
   BasicBlock *Latch = L->getLoopLatch();
@@ -1286,6 +1290,16 @@ enum class IVBoundRoute {
 /// The latch route is preferred where it is available. It is often a value
 /// already standing in the preheader, needing no expansion at all, and it is
 /// what every loop whose exit condition names its own induction variable takes.
+///
+/// That preference is a cost choice and not a precision one: the latch route
+/// answers with where the variable stops, one past the last value it takes, so
+/// its callers walk it back a step and may end up a step short of what the
+/// recurrence would have said exactly. For a prefetch that costs at worst one
+/// element of reach. For a caller whose clamped value is handed back into the
+/// loop as data -- generateIndirectPrefetchCodeWithRingBuffer, where the
+/// clamped read becomes an index a later iteration really uses -- a bound short
+/// by one step is wrong data rather than a missed prefetch. Such a caller must
+/// ask findIVLastValueSCEV directly and must not be routed through here.
 static IVBoundRoute classifyIVBound(Loop *L, PHINode *IV, ScalarEvolution &SE,
                                     SCEVExpander &Exp, Value *&EndVal,
                                     const SCEV *&LastVal) {
@@ -4342,8 +4356,7 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
     return false;
   }
   bool CanBoundCheck =
-      Route == IVBoundRoute::BTC ||
-      canUseLoopEndValue(C.L, EndVal) ||
+      Route == IVBoundRoute::BTC || canUseLoopEndValue(C.L, EndVal) ||
       rebuildAtHeader(C.L, EndVal, /*Builder=*/nullptr,
                       &*C.L->getHeader()->getFirstInsertionPt());
 
@@ -5497,10 +5510,12 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     return false;
   }
 
-  // Boundary check: clamp to bound
-  // bound = EndVal - Step (for positive step) or EndVal + Step (for negative),
-  // which for a pointer induction variable is that many bytes back rather than
-  // a subtraction.
+  // Boundary check: clamp to bound. What the bound is depends on which route
+  // answered. The recurrence gives the last value the induction variable takes,
+  // which is already the bound; a latch-derived end value is where it stops, so
+  // that one is bound = EndVal - Step (for positive step) or EndVal + Step (for
+  // negative), which for a pointer induction variable is that many bytes back
+  // rather than a subtraction.
   // Without a bound there is no clamp, which the prefetch itself survives --
   // it does not fault -- but a cloned index load does not, being a real
   // dereference of an address the loop may never reach. findPlacement rejects
@@ -5513,16 +5528,18 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
       return Info.PositiveStep ? retreatIV(End, Info.Step, B, "loop_bound")
                                : advanceIV(End, Info.Step, B, "loop_bound");
     };
-    // Preferably the bound is computed once, before the loop. Failing that it
-    // is rebuilt at the header from the values the previous iteration handed
-    // over, which costs a few instructions per iteration but is the only way to
-    // clamp against a bound the body recomputes.
-    // The recurrence gives the last value the induction variable takes, which
-    // is already the bound. Walking it back a step the way a latch-derived end
-    // value has to be walked back would clamp one element short.
+    // Three arms, in order. First the recurrence, whose value is the last one
+    // the induction variable takes and so is already the bound: walking it back
+    // a step the way a latch-derived end value has to be walked back would
+    // clamp one element short. Failing that -- the latch route having answered
+    // instead -- preferably the bound is computed once, before the loop. And
+    // failing that it is rebuilt at the header from the values the previous
+    // iteration handed over, which costs a few instructions per iteration but
+    // is the only way to clamp against a bound the body recomputes.
     if (Route == IVBoundRoute::BTC) {
-      Bound = BoundExp.expandCodeFor(LastVal, IVTy,
-                                     L->getLoopPreheader()->getTerminator());
+      if (BasicBlock *Preheader = L->getLoopPreheader())
+        Bound =
+            BoundExp.expandCodeFor(LastVal, IVTy, Preheader->getTerminator());
     } else if (canUseLoopEndValue(L, EndVal)) {
       IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
       Bound = stepBack(EndVal, PreBuilder);

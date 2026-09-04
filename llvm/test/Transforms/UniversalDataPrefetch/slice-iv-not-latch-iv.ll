@@ -61,17 +61,20 @@ exit:
 
 ; The cloned read of the index array is clamped to a bound that belongs to %j
 ; itself, and never to %n + 1, which is the latch IV's business and a value %j
-; does not take.
+; does not take. The CHECK-NOT has to stand before the first CHECK: a
+; latch-derived bound would be emitted in the preheader, ahead of the loop body
+; the rest of the pattern matches, and FileCheck only scans forward.
 ; CHECK-LABEL: define i32 @two_ivs
+; CHECK-NOT:   add i64 %n, 1
 ; CHECK:       %iv_advanced = add i64 %j,
 ; CHECK:       %bound_check = icmp sge i64 %j,
 ; CHECK:       %safe_iv = select i1 %bound_check, i64 %iv_advanced, i64 0
 ; CHECK:       call void @llvm.prefetch.p0
-; CHECK-NOT:   add i64 %n, 1
 
 ; The same indirection read through the induction variable the latch does test.
-; The bound is that variable's own, and the prefetch stays -- the check turns
-; away the bound it cannot vouch for, not every bound.
+; Nothing changes for it: the latch route still answers first, and its answer --
+; where %i stops -- is still walked back a step to the last value %i takes,
+; which is the %loop_bound = sub i64 %n, 1 standing in the preheader below.
 define i32 @one_iv(ptr noundef %a, ptr noundef %b, i64 noundef %n) !dbg !14 {
 entry:
   %cmp = icmp sgt i64 %n, 0
