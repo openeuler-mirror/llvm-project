@@ -9,8 +9,11 @@
 ; %i up to %n while the slice reads a[%j], counting down from %n-1 to 0. The
 ; bound came out as %n + 1, a value %j never takes, so the clamp's comparison
 ; was false on every iteration and the cloned load read a[%n + 1] -- two
-; elements past the end of the array, unconditionally, every iteration -- while
-; the prefetch address it fed degenerated to a constant.
+; elements past the end of the array, unconditionally, every iteration.
+;
+; The bound is now %j's own: its recurrence evaluated at the backedge-taken
+; count, which for {n-1,+,-1} over n-1 iterations is 0. The clamp saturates to
+; a[0], in bounds and a value the loop does reach.
 
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=two_ivs:4:200:10000 --function=one_iv:4:200:10000
@@ -22,7 +25,8 @@ target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
 target triple = "aarch64-unknown-linux-gnu"
 
 ; The latch tests %i; the address slice is built on %j. No bound for %j can be
-; had -- the exit comparison says nothing about it -- so the candidate goes.
+; had from the exit comparison, which says nothing about it, so the bound comes
+; from %j's own recurrence instead.
 define i32 @two_ivs(ptr noundef %a, ptr noundef %b, i64 noundef %n) !dbg !4 {
 entry:
   %cmp = icmp sgt i64 %n, 0
@@ -55,11 +59,15 @@ exit:
   ret i32 %res
 }
 
-; No prefetch, and above all no cloned read of the index array at an address
-; clamped to a bound that belongs to another induction variable.
+; The cloned read of the index array is clamped to a bound that belongs to %j
+; itself, and never to %n + 1, which is the latch IV's business and a value %j
+; does not take.
 ; CHECK-LABEL: define i32 @two_ivs
-; CHECK-NOT:   call void @llvm.prefetch
-; CHECK-NOT:   loop_bound
+; CHECK:       %iv_advanced = add i64 %j,
+; CHECK:       %bound_check = icmp sge i64 %j,
+; CHECK:       %safe_iv = select i1 %bound_check, i64 %iv_advanced, i64 0
+; CHECK:       call void @llvm.prefetch.p0
+; CHECK-NOT:   add i64 %n, 1
 
 ; The same indirection read through the induction variable the latch does test.
 ; The bound is that variable's own, and the prefetch stays -- the check turns
