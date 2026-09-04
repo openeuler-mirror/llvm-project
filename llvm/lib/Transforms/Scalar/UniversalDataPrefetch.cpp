@@ -1235,6 +1235,39 @@ static Value *findIVEndValue(Loop *L, PHINode *IV, ScalarEvolution &SE) {
   return nullptr;
 }
 
+/// The last value \p IV takes: its own recurrence evaluated at the
+/// backedge-taken count.
+///
+/// This answers for any induction variable of \p L, whether or not the latch
+/// comparison tests it, and for a pointer as for an integer -- the coefficient
+/// of an affine recurrence comes back unchanged where the widths agree, and the
+/// add that follows is ordinary SCEV pointer arithmetic.
+///
+/// What it returns is the last value taken, not the value the loop stops at.
+/// The two differ by one step, and a caller that walks the result back by a
+/// step the way it must walk back a latch-derived end value clamps one element
+/// short.
+///
+/// Null where the backedge-taken count cannot be computed or expanded, where
+/// \p IV is not an affine recurrence of this loop, or where the result cannot
+/// be expanded.
+static const SCEV *findIVLastValueSCEV(Loop *L, PHINode *IV,
+                                       ScalarEvolution &SE, SCEVExpander &Exp) {
+  const SCEV *BTC = SE.getBackedgeTakenCount(L);
+  if (isa<SCEVCouldNotCompute>(BTC) || !Exp.isSafeToExpand(BTC))
+    return nullptr;
+
+  const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(IV));
+  if (!AR || AR->getLoop() != L || !AR->isAffine())
+    return nullptr;
+
+  const SCEV *Last = AR->evaluateAtIteration(
+      SE.getTruncateOrZeroExtend(BTC, AR->getType()), SE);
+  if (isa<SCEVCouldNotCompute>(Last) || !Exp.isSafeToExpand(Last))
+    return nullptr;
+  return Last;
+}
+
 // Every clamped-IV computation reads the loop's final IV value from a point
 // that the preheader dominates, so the value has to be available there. After
 // unrolling it is often computed inside the body instead; hoist it when
@@ -5210,17 +5243,9 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   int64_t OffsetVal = Info.PositiveStep ? (int64_t)n * Info.Step
                                         : -(int64_t)n * Info.Step;
 
-  const auto *IVAddRec = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(IV));
-  if (!IVAddRec || IVAddRec->getLoop() != L || !IVAddRec->isAffine()) {
-    LLVM_DEBUG(dbgs() << "  Ring buffer: induction variable is not an affine "
-                      << "recurrence of this loop\n");
-    ++NumSkippedSafety;
-    return false;
-  }
-  const SCEV *LastIVSCEV = IVAddRec->evaluateAtIteration(
-      SE->getTruncateOrZeroExtend(BTCSCEV, IVAddRec->getType()), *SE);
-  if (!Expander.isSafeToExpand(LastIVSCEV)) {
-    LLVM_DEBUG(dbgs() << "  Ring buffer: last induction value not expandable\n");
+  const SCEV *LastIVSCEV = findIVLastValueSCEV(L, IV, *SE, Expander);
+  if (!LastIVSCEV) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: last induction value unavailable\n");
     ++NumSkippedSafety;
     return false;
   }
