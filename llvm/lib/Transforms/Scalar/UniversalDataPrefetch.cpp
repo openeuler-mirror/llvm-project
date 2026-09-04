@@ -1268,6 +1268,39 @@ static const SCEV *findIVLastValueSCEV(Loop *L, PHINode *IV,
   return Last;
 }
 
+/// Which route, if any, yields a bound for \p IV -- the value its advanced copy
+/// is clamped against before the cloned slice dereferences it.
+enum class IVBoundRoute {
+  Latch, ///< The loop's own end value, in \p EndVal. Where \p IV stops.
+  BTC,   ///< \p IV's recurrence at the backedge-taken count, in \p LastVal.
+         ///< The last value \p IV takes, which is one step nearer.
+  None,  ///< Neither. A cloned index load cannot be bounded and must not run.
+};
+
+/// Decide how \p IV can be bounded, without emitting anything.
+///
+/// Placement and codegen both ask, and must get the same answer: a candidate
+/// accepted by one and refused by the other is work done for nothing. \p Exp is
+/// borrowed for its isSafeToExpand queries only; nothing is expanded here.
+///
+/// The latch route is preferred where it is available. It is often a value
+/// already standing in the preheader, needing no expansion at all, and it is
+/// what every loop whose exit condition names its own induction variable takes.
+static IVBoundRoute classifyIVBound(Loop *L, PHINode *IV, ScalarEvolution &SE,
+                                    SCEVExpander &Exp, Value *&EndVal,
+                                    const SCEV *&LastVal) {
+  EndVal = nullptr;
+  LastVal = nullptr;
+
+  if ((EndVal = findIVEndValue(L, IV, SE)))
+    return IVBoundRoute::Latch;
+
+  if ((LastVal = findIVLastValueSCEV(L, IV, SE, Exp)))
+    return IVBoundRoute::BTC;
+
+  return IVBoundRoute::None;
+}
+
 // Every clamped-IV computation reads the loop's final IV value from a point
 // that the preheader dominates, so the value has to be available there. After
 // unrolling it is often computed inside the body instead; hoist it when
@@ -4295,16 +4328,21 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   // The bound is what the clone's advanced induction variable is clamped to, so
   // it is the end value of the induction variable the slice is actually built
   // on -- P.Indirect.IV -- that is wanted, and not merely some end value of the
-  // loop. For a loop walked by a pointer the two are the same PHI and the value
-  // is a pointer; asking findLoopBounds alone got nothing back, because the
-  // bounds it reads are only derived for an induction variable stepped by a
-  // binary operator.
-  Value *EndVal = findIVEndValue(C.L, P.Indirect.IV, *SE);
-  if (!EndVal) {
+  // loop. Where the latch does not name that variable there is still its own
+  // recurrence to evaluate, which is what classifyIVBound falls back to; what
+  // codegen will do has to be decided here too, or a candidate is accepted now
+  // and refused later.
+  SCEVExpander BoundProbe(*SE, C.L->getHeader()->getDataLayout(), "prefetch");
+  Value *EndVal = nullptr;
+  const SCEV *LastVal = nullptr;
+  IVBoundRoute Route =
+      classifyIVBound(C.L, P.Indirect.IV, *SE, BoundProbe, EndVal, LastVal);
+  if (Route == IVBoundRoute::None) {
     ++NumSkippedSafety;
     return false;
   }
   bool CanBoundCheck =
+      Route == IVBoundRoute::BTC ||
       canUseLoopEndValue(C.L, EndVal) ||
       rebuildAtHeader(C.L, EndVal, /*Builder=*/nullptr,
                       &*C.L->getHeader()->getFirstInsertionPt());
@@ -5447,11 +5485,13 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     return false;
   }
 
-  // Where the induction variable stops, in its own domain. findLoopBounds alone
-  // answers this only for an integer induction variable stepped by a binary
-  // operator, which is what kept a pointer-walked loop out of this path.
-  Value *EndVal = findIVEndValue(L, IV, *SE);
-  if (!EndVal) {
+  // Where the induction variable stands at the end, by whichever route can say.
+  // The same question placement asked, and it must come back the same way.
+  SCEVExpander BoundExp(*SE, M->getDataLayout(), "prefetch_bound");
+  Value *EndVal = nullptr;
+  const SCEV *LastVal = nullptr;
+  IVBoundRoute Route = classifyIVBound(L, IV, *SE, BoundExp, EndVal, LastVal);
+  if (Route == IVBoundRoute::None) {
     LLVM_DEBUG(dbgs() << "  Cannot get loop bounds for boundary check\n");
     ++NumSkippedSafety;
     return false;
@@ -5477,7 +5517,13 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     // is rebuilt at the header from the values the previous iteration handed
     // over, which costs a few instructions per iteration but is the only way to
     // clamp against a bound the body recomputes.
-    if (canUseLoopEndValue(L, EndVal)) {
+    // The recurrence gives the last value the induction variable takes, which
+    // is already the bound. Walking it back a step the way a latch-derived end
+    // value has to be walked back would clamp one element short.
+    if (Route == IVBoundRoute::BTC) {
+      Bound = BoundExp.expandCodeFor(LastVal, IVTy,
+                                     L->getLoopPreheader()->getTerminator());
+    } else if (canUseLoopEndValue(L, EndVal)) {
       IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
       Bound = stepBack(EndVal, PreBuilder);
     } else if (Value *HdrEnd = rebuildAtHeader(L, EndVal, &Builder, InsertPt)) {
