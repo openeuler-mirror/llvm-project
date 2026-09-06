@@ -54,12 +54,14 @@ exit:
 ; The prefetch is in the outer loop's body, not the inner loop's, and the row it
 ; covers is a whole number of outer iterations ahead of the one being read: four
 ; rows of 256 bytes each. The eight iterations of the inner loop read 32 bytes,
-; which is within one line, so one prefetch covers the row.
+; which is within one line, so one prefetch covers the row. The profile puts
+; every one of this load's accesses in DRAM, so the line it fetches is one
+; nothing will find still resident and the prefetch is told to drop it early.
 ; CHECK-LABEL: define i32 @nest
 ; CHECK: outer:
 ; CHECK: %[[OFF:.*]] = add i64 %{{.*}}, 1024
 ; CHECK: %[[ADDR:.*]] = getelementptr i8, ptr %a, i64 %[[OFF]]
-; CHECK: call void @llvm.prefetch.p0(ptr %[[ADDR]], i32 0, i32 3, i32 1)
+; CHECK: call void @llvm.prefetch.p0(ptr %[[ADDR]], i32 0, i32 0, i32 1)
 ; CHECK: inner:
 ; CHECK-NOT: call void @llvm.prefetch
 ; CHECK: latch:
