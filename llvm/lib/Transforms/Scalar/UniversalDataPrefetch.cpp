@@ -5057,6 +5057,15 @@ bool UniversalDataPrefetch::canUseRingBuffer(const PlacementDecision &P) {
   if (IndexLoad->isVolatile())
     return false;
 
+  // The ring's own counter is built in the induction variable's type, which a
+  // pointer cannot be: it is counted from zero and masked, neither of which a
+  // pointer does. Codegen refuses a pointer for exactly that reason; asking
+  // here too keeps the ring from being selected for a pointer walk and then
+  // abandoned, which is what the ring-vs-clone cost comparison decided
+  // between two things that cannot both happen.
+  if (!Info.IV || !Info.IV->getType()->isIntegerTy())
+    return false;
+
   // Reject if anything in the loop may write to a[].
   // The ring buffer is the only transform here that changes program semantics:
   // it replaces the original index load with a value read n iterations
@@ -5364,6 +5373,31 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     return false;
   }
 
+  // The ring's own counter is built in the induction variable's type, which a
+  // pointer cannot be: it is counted from zero and masked, neither of which a
+  // pointer does. A pointer-walked loop therefore takes the clone-load path,
+  // which generateIndirectPrefetchCode falls back to when this returns false.
+  //
+  // This refusal and the one below it must precede the first instruction
+  // emitted: the alloca and the warm-up that follow are not undone by a
+  // return, and a refusal after them leaves a dead buffer and up to n loads
+  // and stores in the preheader of a loop that then prefetches by cloning
+  // instead.
+  PHINode *IV = Info.IV;
+  Type *IVTy = IV->getType();
+  if (!IVTy->isIntegerTy()) {
+    ++NumSkippedSafety;
+    return false;
+  }
+
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!Latch || pred_size(Header) != 2 || !isPowerOf2_32(n)) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: need a simplified loop and a "
+                       << "power-of-two size (n=" << n << ")\n");
+    ++NumSkippedSafety;
+    return false;
+  }
+
   // Number of the last valid iteration. The warm-up needs it to clamp its
   // speculative reads: without it a loop that runs fewer than n iterations
   // would read past the end of a[].
@@ -5438,28 +5472,10 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   Instruction *InsertPt = &*Header->getFirstInsertionPt();
   IRBuilder<> Builder(InsertPt);
 
-  PHINode *IV = Info.IV;
-  Type *IVTy = IV->getType();
-  // The ring's own counter is built in the induction variable's type, which a
-  // pointer cannot be: it is counted from zero and masked, neither of which a
-  // pointer does. A pointer-walked loop therefore takes the clone-load path,
-  // which generateIndirectPrefetchCode falls back to when this returns false.
-  if (!IVTy->isIntegerTy()) {
-    ++NumSkippedSafety;
-    return false;
-  }
-
   // Ring buffer index. Recovering the iteration number from the IV would need a
   // division by the IV step, so carry a dedicated 0,1,2,... counter instead; it
   // costs one add in the latch. findPlacement rounds the distance to a power of
   // two so the wrap is an AND rather than a urem.
-  BasicBlock *Latch = L->getLoopLatch();
-  if (!Latch || pred_size(Header) != 2 || !isPowerOf2_32(n)) {
-    LLVM_DEBUG(dbgs() << "  Ring buffer: need a simplified loop and a "
-                      << "power-of-two size (n=" << n << ")\n");
-    ++NumSkippedSafety;
-    return false;
-  }
 
   PHINode *Counter =
       PHINode::Create(IVTy, 2, "ring_counter", Header->getFirstNonPHIIt());
