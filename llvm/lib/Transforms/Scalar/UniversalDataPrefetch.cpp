@@ -545,6 +545,23 @@ static cl::opt<float> PrefetchMaxMissDensity(
              "by any single load's latency, so prefetches only add pressure. "
              "Set to 0 to disable the filter."));
 
+static cl::opt<bool> PrefetchUseStreamingHint(
+    "prefetch-use-streaming-hint", cl::init(true), cl::Hidden,
+    cl::desc("Ask the hardware to drop a line early where the profile says the "
+             "load that reads it finds nothing in cache. A line that is gone "
+             "before it is read again is not kept by holding it; it only "
+             "occupies the cache in place of a line that would have been "
+             "reused. Off restores a single hint for every prefetch."));
+
+static cl::opt<float> PrefetchStreamingShare(
+    "prefetch-streaming-share", cl::init(0.9f), cl::Hidden,
+    cl::desc("The share of a load's attributed accesses that must have been "
+             "answered by memory rather than by any cache before its line is "
+             "treated as one that will not be reused. High because the costs "
+             "are not symmetric: dropping a line that would have been read "
+             "again spends a miss, while keeping a streaming line only leaves "
+             "things as they were."));
+
 // How far ahead a prefetch can usefully run is bounded by what the cache holds:
 // the lines between a prefetch and the load that consumes it have to stay
 // resident for the whole distance, and once that working set outgrows the cache
@@ -651,6 +668,31 @@ static float effectiveSlowLatency(const LoadProfileEntry &P,
                                  float FastBaseline) {
   return PrefetchIncludeL2 ? slowLatencyWithL2(P, FastBaseline)
                            : P.slowLatency(FastBaseline);
+}
+
+/// The share of the accesses that came from memory rather than from any cache.
+///
+/// L3 is excluded, which is what separates this from slowShare(): an access
+/// answered by the last-level cache found the line still resident, and that is
+/// the thing being asked about. slowShare() counts L3 as slow because in
+/// latency terms it is, but here it points the other way.
+static float memoryShare(const LoadProfileEntry &P) {
+  return P.sourceShare(LoadProfileEntry::DS_DRAM) +
+         P.sourceShare(LoadProfileEntry::DS_REMOTE);
+}
+
+/// Whether the line this load reads is gone by the time it is read again.
+///
+/// Not a question about the source, which would have to be answered across
+/// call boundaries and would answer the wrong thing anyway -- a line
+/// re-referenced after it has been evicted was fetched twice, not reused. The
+/// profile records where each access was answered, which settles it directly.
+///
+/// False where no sample's level was determined: sourceShare divides by the
+/// attributed count, so absent evidence reads as no evidence rather than as
+/// evidence of reuse, and the line is kept.
+static bool isStreamingLoad(const LoadProfileEntry &P) {
+  return P.attributedCount() && memoryShare(P) >= PrefetchStreamingShare;
 }
 
 static bool isDelinquentLoad(const LoadProfileEntry &P) {
@@ -1881,8 +1923,8 @@ bool UniversalDataPrefetch::promoteToEnclosingLoop(const PrefetchCandidate &C,
 /// than at each of the nine sites that used to spell it out.
 CallInst *UniversalDataPrefetch::emitPrefetch(IRBuilder<> &B, Value *Addr,
                                               const LoadProfileEntry *P) {
-  (void)P;
-  unsigned Locality = 3;
+  unsigned Locality =
+      PrefetchUseStreamingHint && P && isStreamingLoad(*P) ? 0 : 3;
   Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
       F.getParent(), Intrinsic::prefetch, Addr->getType());
   return B.CreateCall(PrefetchFunc, {Addr, B.getInt32(0), // read
@@ -5825,7 +5867,6 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
     Value *PrefetchAddr = Expander.expandCodeFor(PrefetchAddrSCEV, I8PtrTy,
                                                   InsertPt);
 
-    // llvm.prefetch(addr, read=0, locality=3, data=1)
     CallInst *PrefetchCI = emitPrefetch(Builder, PrefetchAddr, &C.Profile);
 
     ++NumPrefetchesDirB;
