@@ -4009,12 +4009,21 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   if (!DT->dominates(L->getHeader(), TargetLoad->getParent()))
     return false;
 
-  // Collect store pointers in the loop for alias checking
+  // Collect the loop's memory writers. The unvarying walk below asks all of
+  // them: a call that writes the chased pointer out from under the clone is
+  // the fault that walk exists to refuse, and it is not a StoreInst. The
+  // index-load check further down keeps asking the stores alone -- its
+  // question is about a wrong prefetch, which only a store to the exact
+  // element can cause.
+  SmallVector<Instruction *, 4> LoopWriters;
   SmallVector<StoreInst *, 4> LoopStores;
   for (BasicBlock *BB : L->blocks())
     for (Instruction &I : *BB)
-      if (auto *SI = dyn_cast<StoreInst>(&I))
-        LoopStores.push_back(SI);
+      if (I.mayWriteToMemory()) {
+        LoopWriters.push_back(&I);
+        if (auto *SI = dyn_cast<StoreInst>(&I))
+          LoopStores.push_back(SI);
+      }
 
   auto isLoopIV = [&](PHINode *PN) {
     if (!SE->isSCEVable(PN->getType()))
@@ -4154,8 +4163,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       if (LI == TargetLoad || !LI->isSimple())
         continue;
       MemoryLocation Loc = MemoryLocation::get(LI);
-      if (any_of(LoopStores, [&](StoreInst *SI) {
-            return !AA->isNoAlias(Loc, MemoryLocation::get(SI));
+      if (any_of(LoopWriters, [&](Instruction *W) {
+            return isModSet(AA->getModRefInfo(W, Loc));
           }))
         continue;
     }
