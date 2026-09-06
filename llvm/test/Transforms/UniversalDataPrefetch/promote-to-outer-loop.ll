@@ -11,7 +11,13 @@
 ; leaves the inner loop: it is issued once per outer iteration, from the inner
 ; loop's preheader, and covers a whole row the inner loop has yet to reach.
 
-; RUN: llvm-create-load-profile --output=%t.afdo --function=nest:4:400:100000
+; The profile's data sources are written out rather than left to the tool's
+; default, which is that an omitted SOURCE means every sample came from DRAM.
+; The hint this test checks for depends on that -- an all-DRAM load is one whose
+; line is dropped -- so leaving it implicit would make the expectation below
+; turn on a default spelled somewhere else.
+; RUN: llvm-create-load-profile --output=%t.afdo \
+; RUN:     --function=nest:4:400:100000:400:0/0/0/100000/0
 ; RUN: opt -mtriple=aarch64-unknown-linux-gnu -mcpu=hip09 \
 ; RUN:     -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -prefetch-max-miss-density=0 -prefetch-distance-factor=1.0 \

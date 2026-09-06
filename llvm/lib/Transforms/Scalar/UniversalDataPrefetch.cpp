@@ -57,6 +57,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/Support/WithColor.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils.h"
@@ -564,12 +565,14 @@ static cl::opt<float> PrefetchStreamingShare(
 
 static cl::opt<int> PrefetchAArch64StreamingLevel(
     "prefetch-aarch64-streaming-level", cl::init(-1), cl::Hidden,
-    cl::desc("Which cache a dropped line is staged in: 0=L1, 1=L2, 2=L3. "
-             "AArch64 only, and unset by default, because reaching it means "
-             "leaving llvm.prefetch -- that intrinsic sets the stream bit only "
-             "for locality zero and locality zero also pins the level to L1, "
-             "so pldl2strm cannot be spelled through it. Ignored on other "
-             "targets and for prefetches that are keeping their line."));
+    cl::desc("Which cache a dropped line is staged in: 0=L1, 1=L2, 2=L3, and "
+             "-1 (the default) to leave it to the portable intrinsic. AArch64 "
+             "only, and unset by default, because reaching it means leaving "
+             "llvm.prefetch -- that intrinsic sets the stream bit only for "
+             "locality zero and locality zero also pins the level to L1, so "
+             "pldl2strm cannot be spelled through it. Ignored on other "
+             "targets, for prefetches that are keeping their line, and for any "
+             "other value, which is warned about once and then treated as -1."));
 
 // How far ahead a prefetch can usefully run is bounded by what the cache holds:
 // the lines between a prefetch and the load that consumes it have to stay
@@ -738,6 +741,8 @@ STATISTIC(NumPreLoopPrefetches, "Prefetches inserted in a loop preheader");
 STATISTIC(NumPromotedPrefetches,
           "Prefetches for a short inner loop issued from the enclosing loop");
 STATISTIC(NumSkippedSameCacheLine, "Candidates already covered by another's line");
+STATISTIC(NumStreamingPrefetches,
+          "Prefetches asking the hardware to drop the line");
 
 // ============================================================================
 // Data structures
@@ -1926,28 +1931,73 @@ bool UniversalDataPrefetch::promoteToEnclosingLoop(const PrefetchCandidate &C,
   return true;
 }
 
+/// The AArch64 cache level a dropped line should be staged in, or nothing when
+/// no usable level was named.
+///
+/// The option is an int so that -1 can mean "unset", which leaves a range of
+/// values that name no level the pass will emit. The verifier accepts 0-3 for
+/// llvm.aarch64.prefetch's target argument, but 3 is pldslcstrm, which an
+/// assembler only spells with FeaturePRFM_SLC, so the documented range stops at
+/// 2 and anything outside it is refused here.
+///
+/// Refused rather than clamped: the level is the entire reason for leaving the
+/// portable intrinsic, so silently substituting a different one answers a
+/// question the user did not ask. Refusing falls back to llvm.prefetch, which
+/// still says "drop it" -- only into L1 -- so a mistyped level costs a
+/// placement rather than the hint, and never an ill-formed module. Warned once
+/// because this is a build-wide flag and one line per prefetch would bury it.
+static std::optional<unsigned> aarch64StreamingLevel() {
+  int Level = PrefetchAArch64StreamingLevel;
+  if (Level >= 0 && Level <= 2)
+    return static_cast<unsigned>(Level);
+  if (Level != -1) {
+    // Function-local static: initialised once, and thread-safely.
+    static const bool Warned = [Level] {
+      WithColor::warning()
+          << "-prefetch-aarch64-streaming-level=" << Level
+          << " names no cache level (expected 0, 1 or 2); ignoring it and "
+             "letting the portable prefetch stage dropped lines in L1\n";
+      return true;
+    }();
+    (void)Warned;
+  }
+  return std::nullopt;
+}
+
 /// One place builds every prefetch the pass emits. The hint is not the same for
 /// every load -- a line read once should not be kept -- and on AArch64 the
 /// streaming form needs a different intrinsic, so the call is built here rather
 /// than at each of the nine sites that used to spell it out.
 CallInst *UniversalDataPrefetch::emitPrefetch(IRBuilder<> &B, Value *Addr,
                                               const LoadProfileEntry *P) {
+  // The two paths below do not accept the same addresses. llvm.prefetch is
+  // overloaded on its pointer and would follow Addr into any address space,
+  // while llvm.aarch64.prefetch takes a plain ptr and is not overloaded, so an
+  // address outside AS 0 would build a call that does not match the intrinsic's
+  // signature. Every caller passes a Builder.getPtrTy() address; hold them to
+  // it rather than letting the hint decide which addresses are legal.
+  assert(Addr->getType()->isPointerTy() &&
+         cast<PointerType>(Addr->getType())->getAddressSpace() == 0 &&
+         "emitPrefetch expects a generic (address space 0) pointer");
+
   unsigned Locality =
       PrefetchUseStreamingHint && P && isStreamingLoad(*P) ? 0 : 3;
+  if (Locality == 0)
+    ++NumStreamingPrefetches;
 
   // The portable intrinsic can say "drop it", but only into L1: it derives the
   // stream bit from a zero locality, which is also what selects the nearest
   // level. Staging a dropped line further out needs the target's own.
-  if (Locality == 0 && PrefetchAArch64StreamingLevel >= 0 &&
-      Triple(F.getParent()->getTargetTriple()).isAArch64()) {
-    Function *AArch64PrefetchFunc = Intrinsic::getOrInsertDeclaration(
-        F.getParent(), Intrinsic::aarch64_prefetch);
-    return B.CreateCall(
-        AArch64PrefetchFunc,
-        {Addr, B.getInt32(0), // read
-         B.getInt32((unsigned)PrefetchAArch64StreamingLevel),
-         B.getInt32(1),  // stream
-         B.getInt32(1)}); // data cache
+  if (Locality == 0 && Triple(F.getParent()->getTargetTriple()).isAArch64()) {
+    if (std::optional<unsigned> Level = aarch64StreamingLevel()) {
+      Function *AArch64PrefetchFunc = Intrinsic::getOrInsertDeclaration(
+          F.getParent(), Intrinsic::aarch64_prefetch);
+      return B.CreateCall(AArch64PrefetchFunc,
+                          {Addr, B.getInt32(0), // read
+                           B.getInt32(*Level),
+                           B.getInt32(1),  // stream
+                           B.getInt32(1)}); // data cache
+    }
   }
 
   Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
