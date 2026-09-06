@@ -16,6 +16,15 @@
 ; RUN:     -prefetch-preloop-count=0 -prefetch-aarch64-streaming-level=1 \
 ; RUN:     -S < %s | llc -mtriple=aarch64-unknown-linux-gnu -o - \
 ; RUN:     | FileCheck %s --check-prefix=ASM
+;
+; A named level says where a dropped line is staged, not that lines should be
+; dropped. With the streaming hint off this load is keeping its line, so there
+; is nothing for the level to place and the portable intrinsic still serves.
+; RUN: opt -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
+; RUN:     -prefetch-profile-file=%t.afdo -prefetch-max-miss-density=0 \
+; RUN:     -prefetch-preloop-count=0 -prefetch-aarch64-streaming-level=1 \
+; RUN:     -prefetch-use-streaming-hint=false \
+; RUN:     -S < %s | FileCheck %s --check-prefix=KEEP
 
 target triple = "aarch64-unknown-linux-gnu"
 
@@ -42,6 +51,12 @@ exit:
 
 ; ASM-LABEL: from_memory:
 ; ASM: prfm{{u?}} pldl2strm
+
+; The option is set and the target is AArch64; only the dropped-line condition
+; is missing, and that alone must keep the prefetch on the portable path.
+; KEEP-LABEL: define i64 @from_memory
+; KEEP: call void @llvm.prefetch.p0(ptr %{{[^,]*}}, i32 0, i32 3, i32 1)
+; KEEP-NOT: llvm.aarch64.prefetch
 
 !llvm.dbg.cu = !{!0}
 !llvm.module.flags = !{!2, !3}
