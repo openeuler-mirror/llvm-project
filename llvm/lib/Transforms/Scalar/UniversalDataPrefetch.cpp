@@ -562,6 +562,15 @@ static cl::opt<float> PrefetchStreamingShare(
              "again spends a miss, while keeping a streaming line only leaves "
              "things as they were."));
 
+static cl::opt<int> PrefetchAArch64StreamingLevel(
+    "prefetch-aarch64-streaming-level", cl::init(-1), cl::Hidden,
+    cl::desc("Which cache a dropped line is staged in: 0=L1, 1=L2, 2=L3. "
+             "AArch64 only, and unset by default, because reaching it means "
+             "leaving llvm.prefetch -- that intrinsic sets the stream bit only "
+             "for locality zero and locality zero also pins the level to L1, "
+             "so pldl2strm cannot be spelled through it. Ignored on other "
+             "targets and for prefetches that are keeping their line."));
+
 // How far ahead a prefetch can usefully run is bounded by what the cache holds:
 // the lines between a prefetch and the load that consumes it have to stay
 // resident for the whole distance, and once that working set outgrows the cache
@@ -1925,6 +1934,22 @@ CallInst *UniversalDataPrefetch::emitPrefetch(IRBuilder<> &B, Value *Addr,
                                               const LoadProfileEntry *P) {
   unsigned Locality =
       PrefetchUseStreamingHint && P && isStreamingLoad(*P) ? 0 : 3;
+
+  // The portable intrinsic can say "drop it", but only into L1: it derives the
+  // stream bit from a zero locality, which is also what selects the nearest
+  // level. Staging a dropped line further out needs the target's own.
+  if (Locality == 0 && PrefetchAArch64StreamingLevel >= 0 &&
+      Triple(F.getParent()->getTargetTriple()).isAArch64()) {
+    Function *AArch64PrefetchFunc = Intrinsic::getOrInsertDeclaration(
+        F.getParent(), Intrinsic::aarch64_prefetch);
+    return B.CreateCall(
+        AArch64PrefetchFunc,
+        {Addr, B.getInt32(0), // read
+         B.getInt32((unsigned)PrefetchAArch64StreamingLevel),
+         B.getInt32(1),  // stream
+         B.getInt32(1)}); // data cache
+  }
+
   Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
       F.getParent(), Intrinsic::prefetch, Addr->getType());
   return B.CreateCall(PrefetchFunc, {Addr, B.getInt32(0), // read
