@@ -2993,11 +2993,79 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           LLVM_DEBUG({
             dbgs() << "  [CalleeSlice] Reject load not on every call path ("
                    << LI->getParent()->getName()
-                   << " does not post-dominate entry): " << *LI << "\n";
+                   << " does not post-dominate entry): " << *I << "\n";
           });
           return false;
         }
       }
+    }
+  }
+
+  // What the clone reads has to be what the callee reads at the load's own
+  // position. Post-dominance above says the load runs on every call; it says
+  // nothing about the memory it reads being the same where the clone runs.
+  // The callee may store to it between its entry and the load, and at Layer 2
+  // the caller's loop -- the callsite included -- runs D more times before
+  // the iteration the prefetch is for, so a store after the load in program
+  // order is still in the window: it precedes the load of a later execution.
+  // Direction A, where the clone sits immediately before the call, is
+  // over-approximated by the callee's set; the refinement is recorded in the
+  // spec as out of scope.
+  //
+  // A value read ahead of such a write is one the callee never sees, and an
+  // address built on it is one the callee never computes. A plain faulting
+  // load at that address is the 502.gcc_r segfault: the callee pushes onto a
+  // VEC and then pops it, the push is what makes the count nonzero by the
+  // time the pop reads it, and the clone at the loop header reads the count
+  // as it was -- vec[-1], zero-extended to a wild offset.
+  //
+  // The candidate is refused rather than degraded to the non-faulting load:
+  // where the write actually happens the prefetch address is garbage and
+  // every instruction of the slice is pure overhead, and this branch's SPEC
+  // data is damaged more by over-insertion than by missed prefetches. A load
+  // whose own address is fine and whose stale value feeds only the final
+  // prefetch address is not refused: llvm.prefetch does not fault on any
+  // address, so that one costs a wasted prefetch and nothing more.
+  SmallVector<Instruction *, 16> WindowWrites;
+  for (BasicBlock &BB : *Callee)
+    for (Instruction &I : BB)
+      if (I.mayWriteToMemory())
+        WindowWrites.push_back(&I);
+  // The caller's loop may-writes are also in the window at Layer 2 -- the
+  // callsite among them, which covers the callee's effect at AA granularity.
+  // But AA cannot query a caller instruction against a callee-local location
+  // (BasicAA asserts on cross-function queries), and the callsite's effect
+  // on a callee location is exactly the callee's own may-writes, which are
+  // collected above and queried in-function below. Caller stores to globals
+  // the callee reads are not represented here; that conservatism is accepted
+  // and recorded in the spec as a refinement left out of scope.
+  if (!WindowWrites.empty()) {
+    SmallPtrSet<const Value *, 16> Tainted;
+    for (Instruction *I : Info.Slice) {
+      bool FromTainted =
+          any_of(I->operands(), [&](const Use &U) {
+            return Tainted.count(Info.resolve(U.get()));
+          });
+      if (auto *LI = dyn_cast<LoadInst>(I)) {
+        if (FromTainted) {
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Load's address is computed "
+                               "from a value a write may replace: "
+                            << *I << "\n");
+          return false;
+        }
+        MemoryLocation Loc = MemoryLocation::get(LI);
+        if (any_of(WindowWrites, [&](Instruction *W) {
+              return isModSet(AA->getModRefInfo(W, Loc));
+            })) {
+          Tainted.insert(LI);
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Load reads a location a "
+                               "write may replace: "
+                            << *I << "\n");
+        }
+        continue;
+      }
+      if (FromTainted)
+        Tainted.insert(I);
     }
   }
 
