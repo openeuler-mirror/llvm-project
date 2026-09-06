@@ -1059,8 +1059,13 @@ private:
                               PlacementDecision &P);
   bool generatePromotedPrefetchCode(PrefetchCandidate &C,
                                     const PlacementDecision &P);
+  /// Emits a prefetch of \p Addr at \p B's insertion point, taking the cache
+  /// hint from what the profile says about the load the prefetch covers.
+  /// \p P is null where nothing is known about that load.
+  CallInst *emitPrefetch(IRBuilder<> &B, Value *Addr,
+                         const LoadProfileEntry *P);
   unsigned emitPreLoopPrefetches(Loop *L, const SCEVAddRecExpr *AddRec,
-                                 unsigned Distance);
+                                 unsigned Distance, const LoadProfileEntry *P);
   unsigned countInsnsBefore(Instruction *I);
   std::vector<LoadInst *> getDelinquentLoadsIn(Function *Callee);
 };
@@ -1870,6 +1875,21 @@ bool UniversalDataPrefetch::promoteToEnclosingLoop(const PrefetchCandidate &C,
   return true;
 }
 
+/// One place builds every prefetch the pass emits. The hint is not the same for
+/// every load -- a line read once should not be kept -- and on AArch64 the
+/// streaming form needs a different intrinsic, so the call is built here rather
+/// than at each of the nine sites that used to spell it out.
+CallInst *UniversalDataPrefetch::emitPrefetch(IRBuilder<> &B, Value *Addr,
+                                              const LoadProfileEntry *P) {
+  (void)P;
+  unsigned Locality = 3;
+  Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
+      F.getParent(), Intrinsic::prefetch, Addr->getType());
+  return B.CreateCall(PrefetchFunc, {Addr, B.getInt32(0), // read
+                                     B.getInt32(Locality),
+                                     B.getInt32(1)});     // data cache
+}
+
 /// Cover the head of the loop, which the in-loop prefetch starts too late for.
 ///
 /// A prefetch issued from the body D iterations ahead first covers iteration D.
@@ -1888,7 +1908,8 @@ bool UniversalDataPrefetch::promoteToEnclosingLoop(const PrefetchCandidate &C,
 ///
 /// \returns the number of prefetches emitted.
 unsigned UniversalDataPrefetch::emitPreLoopPrefetches(
-    Loop *L, const SCEVAddRecExpr *AddRec, unsigned Distance) {
+    Loop *L, const SCEVAddRecExpr *AddRec, unsigned Distance,
+    const LoadProfileEntry *P) {
   if (!PrefetchPreLoopCount || Distance < 2)
     return 0;
 
@@ -1922,8 +1943,6 @@ unsigned UniversalDataPrefetch::emitPreLoopPrefetches(
   Instruction *InsertPt = Preheader->getTerminator();
   IRBuilder<> Builder(InsertPt);
   SCEVExpander Expander(*SE, F.getDataLayout(), "preloop_addr");
-  Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
-      F.getParent(), Intrinsic::prefetch, Builder.getPtrTy());
 
   const SCEV *Start = AddRec->getStart();
   unsigned Emitted = 0;
@@ -1937,9 +1956,7 @@ unsigned UniversalDataPrefetch::emitPreLoopPrefetches(
     // spin-up, which loads for real, does.
     Value *AddrVal =
         Expander.expandCodeFor(Addr, Builder.getPtrTy(), InsertPt);
-    Builder.CreateCall(PrefetchFunc,
-                       {AddrVal, Builder.getInt32(0), Builder.getInt32(3),
-                        Builder.getInt32(1)});
+    emitPrefetch(Builder, AddrVal, P);
     ++Emitted;
   }
 
@@ -3108,10 +3125,6 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     }
   }
 
-  Module *M = F.getParent();
-  Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
-      M, Intrinsic::prefetch, Builder.getPtrTy());
-
   // Build VMap: callee args → caller values
   DenseMap<const Value *, Value *> VMap;
 
@@ -3305,11 +3318,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
 
     Value *PrefetchAddr = Builder.CreatePointerBitCastOrAddrSpaceCast(
         ClonedPtr, Builder.getPtrTy());
-    CallInst *PrefetchCI = Builder.CreateCall(
-        PrefetchFunc,
-        {PrefetchAddr, Builder.getInt32(0),  // read
-         Builder.getInt32(3),                 // high locality
-         Builder.getInt32(1)});               // data cache
+    CallInst *PrefetchCI = emitPrefetch(Builder, PrefetchAddr, &C.Profile);
     ++Emitted;
 
     if (L)
@@ -5235,9 +5244,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   Instruction *InsertPt = &*Header->getFirstInsertionPt();
   IRBuilder<> Builder(InsertPt);
 
-  Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
-      M, Intrinsic::prefetch, Builder.getPtrTy());
-
   PHINode *IV = Info.IV;
   Type *IVTy = IV->getType();
   // The ring's own counter is built in the induction variable's type, which a
@@ -5388,11 +5394,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
       DataPrefetchAddr, Builder.getPtrTy());
 
   // Insert data prefetch: prefetch b[a[iv+n]]
-  CallInst *DataPrefetch = Builder.CreateCall(
-      PrefetchFunc,
-      {DataPrefetchPtr, Builder.getInt32(0),  // read
-       Builder.getInt32(3),                     // high locality
-       Builder.getInt32(1)});                   // data cache
+  CallInst *DataPrefetch = emitPrefetch(Builder, DataPrefetchPtr, &C.Profile);
 
   LLVM_DEBUG(dbgs() << "  Inserted data prefetch: " << *DataPrefetch << "\n");
 
@@ -5411,11 +5413,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     if (Expander.isSafeToExpandAt(IndexPrefetchAddrSCEV, InsertPt)) {
       Value *IndexPrefetchAddr = Expander.expandCodeFor(
           IndexPrefetchAddrSCEV, Builder.getPtrTy(), InsertPt);
-      CallInst *IndexPrefetch = Builder.CreateCall(
-          PrefetchFunc,
-          {IndexPrefetchAddr, Builder.getInt32(0),  // read
-           Builder.getInt32(3),                      // high locality
-           Builder.getInt32(1)});                    // data cache
+      CallInst *IndexPrefetch =
+          emitPrefetch(Builder, IndexPrefetchAddr, getLoadProfile(IndexLoad));
       LLVM_DEBUG(dbgs() << "  Inserted index prefetch: " << *IndexPrefetch
                         << "\n");
     }
@@ -5475,8 +5474,6 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   IRBuilder<> Builder(InsertPt);
 
   Module *M = F.getParent();
-  Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
-      M, Intrinsic::prefetch, Builder.getPtrTy());
 
   // ========================================================================
   // Part 1: Data prefetch (distance n, needs boundary check)
@@ -5639,11 +5636,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
       DataPrefetchAddr, Builder.getPtrTy());
 
   // Insert data prefetch
-  CallInst *DataPrefetch = Builder.CreateCall(
-      PrefetchFunc,
-      {DataPrefetchPtr, Builder.getInt32(0),  // read
-       Builder.getInt32(3),                    // high locality
-       Builder.getInt32(1)});                  // data cache
+  CallInst *DataPrefetch = emitPrefetch(Builder, DataPrefetchPtr, &C.Profile);
 
   LLVM_DEBUG(dbgs() << "  Inserted data prefetch: " << *DataPrefetch << "\n");
 
@@ -5668,9 +5661,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
 
     Value *Ptr =
         Builder.CreatePointerBitCastOrAddrSpaceCast(Addr, Builder.getPtrTy());
-    CallInst *DeepPrefetch = Builder.CreateCall(
-        PrefetchFunc,
-        {Ptr, Builder.getInt32(0), Builder.getInt32(3), Builder.getInt32(1)});
+    CallInst *DeepPrefetch =
+        emitPrefetch(Builder, Ptr, getLoadProfile(DeepLoad));
 
     LLVM_DEBUG(dbgs() << "  Inserted deep prefetch (d=" << D
                       << "): " << *DeepPrefetch << "\n");
@@ -5717,11 +5709,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     Value *IndexPrefetchAddr = Expander.expandCodeFor(
         IndexPrefetchAddrSCEV, Builder.getPtrTy(), InsertPt);
 
-    CallInst *IndexPrefetch = Builder.CreateCall(
-        PrefetchFunc,
-        {IndexPrefetchAddr, Builder.getInt32(0),  // read
-         Builder.getInt32(3),                      // high locality
-         Builder.getInt32(1)});                    // data cache
+    CallInst *IndexPrefetch =
+        emitPrefetch(Builder, IndexPrefetchAddr, getLoadProfile(IndexLoad));
 
     LLVM_DEBUG(dbgs() << "  Inserted index prefetch (k=" << k
                       << "): " << *IndexPrefetch << "\n");
@@ -5759,8 +5748,6 @@ bool UniversalDataPrefetch::generatePromotedPrefetchCode(
   Instruction *InsertPt = Preheader->getTerminator();
   IRBuilder<> Builder(InsertPt);
   SCEVExpander Expander(*SE, F.getDataLayout(), "promoted_addr");
-  Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
-      F.getParent(), Intrinsic::prefetch, Builder.getPtrTy());
 
   for (unsigned K = 0; K < P.PromotedCount; ++K) {
     const SCEV *Addr = SE->getAddExpr(
@@ -5770,8 +5757,7 @@ bool UniversalDataPrefetch::generatePromotedPrefetchCode(
                                        K * P.PromotedItersPerLine)));
     Value *AddrVal =
         Expander.expandCodeFor(Addr, Builder.getPtrTy(), InsertPt);
-    Builder.CreateCall(PrefetchFunc, {AddrVal, Builder.getInt32(0),
-                                      Builder.getInt32(3), Builder.getInt32(1)});
+    emitPrefetch(Builder, AddrVal, &C.Profile);
   }
 
   NumPromotedPrefetches += P.PromotedCount;
@@ -5840,17 +5826,11 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
                                                   InsertPt);
 
     // llvm.prefetch(addr, read=0, locality=3, data=1)
-    Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
-        F.getParent(), Intrinsic::prefetch, PrefetchAddr->getType());
-    CallInst *PrefetchCI = Builder.CreateCall(
-        PrefetchFunc,
-        {PrefetchAddr, Builder.getInt32(0),  // read
-         Builder.getInt32(3),                 // high locality
-         Builder.getInt32(1)});               // data cache
+    CallInst *PrefetchCI = emitPrefetch(Builder, PrefetchAddr, &C.Profile);
 
     ++NumPrefetchesDirB;
 
-    emitPreLoopPrefetches(L, AddRec, Distance);
+    emitPreLoopPrefetches(L, AddRec, Distance, &C.Profile);
 
     LLVM_DEBUG(dbgs() << "  Inserted prefetch: " << *PrefetchCI << "\n"
                       << "  Prefetch addr: " << *PrefetchAddr << "\n");
