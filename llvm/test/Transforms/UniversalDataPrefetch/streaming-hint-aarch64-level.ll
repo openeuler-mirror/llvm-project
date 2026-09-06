@@ -25,6 +25,26 @@
 ; RUN:     -prefetch-preloop-count=0 -prefetch-aarch64-streaming-level=1 \
 ; RUN:     -prefetch-use-streaming-hint=false \
 ; RUN:     -S < %s | FileCheck %s --check-prefix=KEEP
+;
+; A level the intrinsic cannot carry is refused, not passed through: the
+; verifier accepts 0-3 for its target argument, so 4 would have built a module
+; the pass's own output could not survive. Refusing leaves the portable
+; intrinsic, which still drops the line -- into L1 rather than the level asked
+; for -- and says once why.
+; RUN: opt -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
+; RUN:     -prefetch-profile-file=%t.afdo -prefetch-max-miss-density=0 \
+; RUN:     -prefetch-preloop-count=0 -prefetch-aarch64-streaming-level=4 \
+; RUN:     -S < %s 2>/dev/null | FileCheck %s --check-prefix=BADLEVEL
+; RUN: opt -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
+; RUN:     -prefetch-profile-file=%t.afdo -prefetch-max-miss-density=0 \
+; RUN:     -prefetch-preloop-count=0 -prefetch-aarch64-streaming-level=4 \
+; RUN:     -S < %s 2>&1 >/dev/null | FileCheck %s --check-prefix=BADLEVEL-WARN
+;
+; Below -1 is equally not a level. -1 alone means "unset" and passes silently.
+; RUN: opt -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
+; RUN:     -prefetch-profile-file=%t.afdo -prefetch-max-miss-density=0 \
+; RUN:     -prefetch-preloop-count=0 -prefetch-aarch64-streaming-level=-2 \
+; RUN:     -S < %s 2>&1 >/dev/null | FileCheck %s --check-prefix=NEGLEVEL-WARN
 
 target triple = "aarch64-unknown-linux-gnu"
 
@@ -48,6 +68,8 @@ exit:
 ; ptr, write=0, level=1 (L2), stream=1, isdata=1
 ; CHECK-LABEL: define i64 @from_memory
 ; CHECK: call void @llvm.aarch64.prefetch(ptr %{{[^,]*}}, i32 0, i32 1, i32 1, i32 1)
+; One intrinsic or the other, never both.
+; CHECK-NOT: llvm.prefetch.p0
 
 ; ASM-LABEL: from_memory:
 ; ASM: prfm{{u?}} pldl2strm
@@ -57,6 +79,14 @@ exit:
 ; KEEP-LABEL: define i64 @from_memory
 ; KEEP: call void @llvm.prefetch.p0(ptr %{{[^,]*}}, i32 0, i32 3, i32 1)
 ; KEEP-NOT: llvm.aarch64.prefetch
+
+; Still dropping the line, just no longer choosing where it lands.
+; BADLEVEL-LABEL: define i64 @from_memory
+; BADLEVEL: call void @llvm.prefetch.p0(ptr %{{[^,]*}}, i32 0, i32 0, i32 1)
+; BADLEVEL-NOT: llvm.aarch64.prefetch
+
+; BADLEVEL-WARN: warning: -prefetch-aarch64-streaming-level=4 names no cache level
+; NEGLEVEL-WARN: warning: -prefetch-aarch64-streaming-level=-2 names no cache level
 
 !llvm.dbg.cu = !{!0}
 !llvm.module.flags = !{!2, !3}
