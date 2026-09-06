@@ -5427,16 +5427,28 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // ========================================================================
   IRBuilder<> PreBuilder(Preheader->getTerminator());
 
-  // Expand base address: &a[StartVal]
+  // Expand base address: &a[StartVal]. SCEV keeps pointer-typed values
+  // pointer-typed -- an IntToPtr is an SCEVUnknown of the pointer, not of the
+  // integer -- so this expansion cannot meet a width gap.
   Value *BasePtr = Expander.expandCodeFor(
       BaseSCEV, PreBuilder.getPtrTy(), Preheader->getTerminator());
 
-  // Expand stride value (bytes per iteration)
+  // Expand stride value (bytes per iteration), and the last iteration's
+  // number. Both come out of SCEV in whatever type the loop counts in, which
+  // an i32 counter against a masked i32 bound makes i32 -- the
+  // Perl_pp_padrange shape, where expanding an i32 count as i64 tripped
+  // SCEVExpander's width assertion and took the link down with it. The
+  // widening is done where casts belong, at the SCEV level:
+  // getTruncateOrZeroExtend is a no-op where the widths agree and a zext
+  // where they do not, which for a non-negative count is the correct one.
+  // findIVLastValueSCEV works this way already.
   Value *StrideVal = Expander.expandCodeFor(
-      StrideSCEV, PreBuilder.getInt64Ty(), Preheader->getTerminator());
+      SE->getTruncateOrZeroExtend(StrideSCEV, PreBuilder.getInt64Ty()),
+      PreBuilder.getInt64Ty(), Preheader->getTerminator());
 
   Value *LastIter = Expander.expandCodeFor(
-      BTCSCEV, PreBuilder.getInt64Ty(), Preheader->getTerminator());
+      SE->getTruncateOrZeroExtend(BTCSCEV, PreBuilder.getInt64Ty()),
+      PreBuilder.getInt64Ty(), Preheader->getTerminator());
 
   // Initialize: for j = 0 to n-1, ring[j] = load a[StartVal + min(j, last)*step]
   // Slots beyond the last iteration are never read back, so clamping only has
