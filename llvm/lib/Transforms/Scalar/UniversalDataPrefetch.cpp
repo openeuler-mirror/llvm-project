@@ -4817,11 +4817,14 @@ static unsigned phiSelectCost(const IndirectAccessInfo &Info) {
 /// What the operand guards add to the slice: for a divisor, a compare and a
 /// select, plus the add that folds signed division's second trapping value onto
 /// the first; for an address, a subtract, a compare and a select. Reading
-/// without faulting adds the setffr and the predicate instead of the clamp, and
-/// the load it replaces was going to be counted anyway.
+/// without faulting stands in for the load it replaces, and what it adds over
+/// the one instruction that load was is the setffr, the extractelement, and --
+/// where a pointer is read -- the inttoptr that casts the answer back; the
+/// predicate is CSE-able across a function's loads and not charged.
 static unsigned sanitizeCost(const IndirectAccessInfo &Info) {
-  unsigned Cost =
-      3 * Info.SanitizePointer.size() + 2 * Info.NonFaultingLoads.size();
+  unsigned Cost = 3 * Info.SanitizePointer.size();
+  for (const Instruction *I : Info.NonFaultingLoads)
+    Cost += 3 + (I->getType()->isPointerTy() ? 1 : 0);
   for (const Instruction *I : Info.SanitizeDivisor)
     Cost += (I->getOpcode() == Instruction::SDiv ||
              I->getOpcode() == Instruction::SRem)
@@ -4924,8 +4927,15 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     // Partial inlining (Layer 2 or Direction A): TTI-based cost
     // Apply IPC degradation multiplier for loop body expansion.
-    unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice) *
-                           P.CalleeSlice->armCount(PrefetchProbePositions);
+    // A load that comes out as the non-faulting sequence costs setffr,
+    // extractelement and -- where a pointer is read -- inttoptr on top of the
+    // load TTI already priced; the predicate is CSE-able and not charged.
+    // Each arm gets its own copy of the sequence, so the charge rides the
+    // same multiplier as the slice.
+    unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice);
+    for (const Instruction *I : P.CalleeSlice->NonFaultingLoads)
+      ComputeCost += 3 + (I->getType()->isPointerTy() ? 1 : 0);
+    ComputeCost *= P.CalleeSlice->armCount(PrefetchProbePositions);
     Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
   } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
     // These run once per outer iteration, which is once per span rather than
