@@ -2647,6 +2647,38 @@ static void collectSliceArgNos(Function *Callee, LoadInst *CalleeLoad,
   Note(Info.resolve(CalleeLoad->getPointerOperand()->stripPointerCasts()));
 }
 
+/// Whether calling \p G may write memory anywhere: true unless \p G, and
+/// every function it calls transitively, is free of may-write instructions.
+/// A declaration answers true, an indirect call answers true, and a cycle
+/// answers by the path that entered it first.
+///
+/// This is what lets a call to a visible read-only helper stay out of a write
+/// window: its effect on the callee's locations is nothing, and the blanket
+/// that covers what AA cannot be asked about would otherwise refuse candidates
+/// on its account. The attribute the call could have answered from
+/// (doesNotAccessMemory) has not been inferred at this point in the pipeline.
+static bool callMayWriteTransitively(Function *G,
+                                     SmallPtrSetImpl<Function *> &Visited) {
+  if (G->isDeclaration())
+    return true;
+  if (!Visited.insert(G).second)
+    return false;
+  for (BasicBlock &BB : *G)
+    for (Instruction &I : BB) {
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (Function *H = CB->getCalledFunction()) {
+          if (callMayWriteTransitively(H, Visited))
+            return true;
+          continue;
+        }
+        return true; // an indirect call could land anywhere
+      }
+      if (I.mayWriteToMemory())
+        return true;
+    }
+  return false;
+}
+
 bool UniversalDataPrefetch::analyzeCalleeSlice(
     Function *Callee, LoadInst *CalleeLoad, CallBase *CB, Loop *L,
     PlacementDecision::CalleeSliceData &Info) {
@@ -3027,19 +3059,50 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
   // prefetch address is not refused: llvm.prefetch does not fault on any
   // address, so that one costs a wasted prefetch and nothing more.
   SmallVector<Instruction *, 16> WindowWrites;
+  SmallVector<Instruction *, 16> CallerLoopWrites;
   for (BasicBlock &BB : *Callee)
     for (Instruction &I : BB)
       if (I.mayWriteToMemory())
         WindowWrites.push_back(&I);
-  // The caller's loop may-writes are also in the window at Layer 2 -- the
-  // callsite among them, which covers the callee's effect at AA granularity.
-  // But AA cannot query a caller instruction against a callee-local location
-  // (BasicAA asserts on cross-function queries), and the callsite's effect
-  // on a callee location is exactly the callee's own may-writes, which are
-  // collected above and queried in-function below. Caller stores to globals
-  // the callee reads are not represented here; that conservatism is accepted
-  // and recorded in the spec as a refinement left out of scope.
-  if (!WindowWrites.empty()) {
+  if (L)
+    for (BasicBlock *BB : L->blocks())
+      for (Instruction &I : *BB)
+        if (I.mayWriteToMemory()) {
+          // The callsite, and any other call to this same callee, writes
+          // exactly what the callee writes, which WindowWrites already holds
+          // and answers for with in-function precision. A call asked about a
+          // global answers conservatively where the callee's own stores
+          // answer exactly, so keeping them out is precision, not soundness.
+          // A call to a function the scan can see writes nothing stays out
+          // for the plainer reason that it writes nothing.
+          if (auto *CB = dyn_cast<CallBase>(&I))
+            if (Function *H = CB->getCalledFunction()) {
+              if (H == Callee)
+                continue;
+              SmallPtrSet<Function *, 8> Visited;
+              if (!callMayWriteTransitively(H, Visited))
+                continue;
+            }
+          CallerLoopWrites.push_back(&I);
+        }
+  // BasicAA refuses a query whose two sides belong to different functions, by
+  // assertion, so a caller's write cannot be asked about a location the callee
+  // names through one of its own instructions or arguments. A location named
+  // through a global or a constant has no function to belong to, and those are
+  // asked. The rest are left to the callee's own window: tainting them by any
+  // caller write at all was tried, and it refuses the lookup this path exists
+  // for whenever the caller's loop stores anything AA cannot disambiguate
+  // from the callee's arguments -- which is most loops that call a lookup and
+  // keep a result. What that leaves open is a caller writing state the callee
+  // reads through an argument, which is recorded in the spec as out of scope.
+  auto calleeNamesLocation = [&](const Value *Ptr) {
+    if (auto *I = dyn_cast<Instruction>(Ptr))
+      return I->getFunction() == Callee;
+    if (auto *A = dyn_cast<Argument>(Ptr))
+      return A->getParent() == Callee;
+    return false;
+  };
+  if (!WindowWrites.empty() || !CallerLoopWrites.empty()) {
     SmallPtrSet<const Value *, 16> Tainted;
     for (Instruction *I : Info.Slice) {
       bool FromTainted =
@@ -3053,10 +3116,17 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
                             << *I << "\n");
           return false;
         }
-        MemoryLocation Loc = MemoryLocation::get(LI);
-        if (any_of(WindowWrites, [&](Instruction *W) {
+        bool Replaced = any_of(WindowWrites, [&](Instruction *W) {
+          return isModSet(AA->getModRefInfo(W, MemoryLocation::get(LI)));
+        });
+        if (!Replaced && !CallerLoopWrites.empty() &&
+            !calleeNamesLocation(LI->getPointerOperand())) {
+          MemoryLocation Loc = MemoryLocation::get(LI);
+            Replaced = any_of(CallerLoopWrites, [&](Instruction *W) {
               return isModSet(AA->getModRefInfo(W, Loc));
-            })) {
+            });
+        }
+        if (Replaced) {
           Tainted.insert(LI);
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Load reads a location a "
                                "write may replace: "
@@ -4824,7 +4894,7 @@ static unsigned phiSelectCost(const IndirectAccessInfo &Info) {
 static unsigned sanitizeCost(const IndirectAccessInfo &Info) {
   unsigned Cost = 3 * Info.SanitizePointer.size();
   for (const Instruction *I : Info.NonFaultingLoads)
-    Cost += 3 + (I->getType()->isPointerTy() ? 1 : 0);
+    Cost += 2 + (I->getType()->isPointerTy() ? 1 : 0);
   for (const Instruction *I : Info.SanitizeDivisor)
     Cost += (I->getOpcode() == Instruction::SDiv ||
              I->getOpcode() == Instruction::SRem)
@@ -4934,7 +5004,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // same multiplier as the slice.
     unsigned ComputeCost = computeSliceCostTTI(P.CalleeSlice->Slice);
     for (const Instruction *I : P.CalleeSlice->NonFaultingLoads)
-      ComputeCost += 3 + (I->getType()->isPointerTy() ? 1 : 0);
+      ComputeCost += 2 + (I->getType()->isPointerTy() ? 1 : 0);
     ComputeCost *= P.CalleeSlice->armCount(PrefetchProbePositions);
     Overhead = (float)ComputeCost * C.Profile.Count * PrefetchIpcMultiplier;
   } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
@@ -5448,12 +5518,13 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // an i32 counter against a masked i32 bound makes i32 -- the
   // Perl_pp_padrange shape, where expanding an i32 count as i64 tripped
   // SCEVExpander's width assertion and took the link down with it. The
-  // widening is done where casts belong, at the SCEV level:
-  // getTruncateOrZeroExtend is a no-op where the widths agree and a zext
-  // where they do not, which for a non-negative count is the correct one.
-  // findIVLastValueSCEV works this way already.
+  // widening is done where casts belong, at the SCEV level, and is a no-op
+  // where the widths already agree. The count is non-negative, so its
+  // widening is zero-extension; the stride may be negative -- a counting-down
+  // loop steps backwards -- so its widening is signed. findIVLastValueSCEV
+  // works this way already.
   Value *StrideVal = Expander.expandCodeFor(
-      SE->getTruncateOrZeroExtend(StrideSCEV, PreBuilder.getInt64Ty()),
+      SE->getTruncateOrSignExtend(StrideSCEV, PreBuilder.getInt64Ty()),
       PreBuilder.getInt64Ty(), Preheader->getTerminator());
 
   Value *LastIter = Expander.expandCodeFor(
