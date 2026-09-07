@@ -3486,6 +3486,21 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     DenseMap<const Value *, Value *> ArmMap = VMap;
     Value *ClonedPtr = nullptr;
 
+    // Everything this arm builds lands immediately above the insertion point,
+    // so an arm that turns out not to name a prefetchable address can be taken
+    // back out by erasing down to whatever stood there when it started. Later
+    // clones use earlier ones, so erasing newest first leaves no live use
+    // behind.
+    Instruction *ArmBefore = &*Builder.GetInsertPoint();
+    Instruction *ArmAnchor = ArmBefore->getPrevNode();
+    auto dropArm = [&] {
+      while (Instruction *Dead = ArmBefore->getPrevNode()) {
+        if (Dead == ArmAnchor)
+          break;
+        Dead->eraseFromParent();
+      }
+    };
+
     for (auto *I : Info.Slice) {
       // See analyzeCalleeSlice: the values this merges are all addresses the
       // callee reads on some path. This clone takes one of them; the others get
@@ -3548,6 +3563,22 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     if (!ClonedPtr->getType()->isPointerTy()) {
       LLVM_DEBUG(dbgs() << "  Prefetch address is not a pointer: " << *ClonedPtr
                         << "\n");
+      dropArm();
+      continue;
+    }
+
+    // An arm can resolve to a constant the callee never reads. The caller may
+    // pass null for the pointer this merge stands for, and the callee reaches
+    // the load only where the merged pointer is non-null -- so on the path this
+    // arm describes, the load does not happen at all. What the arm names is
+    // then a fixed low address, asked for on every iteration and never the line
+    // any load wants. A global is the one constant that does name an object.
+    Value *AddrObj = getUnderlyingObject(ClonedPtr);
+    if (isa<Constant>(AddrObj) && !isa<GlobalValue>(AddrObj)) {
+      LLVM_DEBUG(dbgs() << "  Prefetch address names no object: " << *ClonedPtr
+                        << "\n");
+      ++NumSkippedSafety;
+      dropArm();
       continue;
     }
 
@@ -3568,6 +3599,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       LLVM_DEBUG(dbgs() << "  Prefetch address does not reach the insertion "
                            "point: " << *ClonedPtr << "\n");
       ++NumSkippedSafety;
+      dropArm();
       continue;
     }
 
