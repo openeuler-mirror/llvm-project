@@ -371,6 +371,7 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
   unsigned totalLoads = 0;
   unsigned droppedNoLatency = 0;
   unsigned noDataSource = 0;
+  unsigned unreadableDataSource = 0;
   unsigned unknownSource = 0;
   unsigned tlbWalks = 0;
   uint64_t abandonedBytes = 0;
@@ -408,14 +409,26 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
       SPESampleInfo Info;
       Info.PC = Rec->PC;
       Info.Latency = (uint16_t)Rec->Latency;
-      // Prefer the DATA_SOURCE packet where it exists; it names the level
-      // directly. Where it does not, the Events bitmask still says which levels
-      // were accessed and which missed, which is enough to place the access.
-      Info.DataSource = Rec->HasDataSource
-                            ? decodeDataSource(Rec->DataSource)
+      // Prefer the DATA_SOURCE packet where it names a level we know; it says
+      // which level answered, where the events only say which were reached.
+      // Its payload is IMPDEF, though, and a core is free to emit the packet
+      // carrying a code the common encoding does not define -- the HiSilicon
+      // cores this was measured on emit 0x3 for every access. A code we cannot
+      // read tells us as little as no packet at all, so it falls back to the
+      // architected Events bitmask the same way, rather than standing as an
+      // answer of "unknown". Left as unknown, every sample is unattributed,
+      // and a consumer weighing how often a load waits on memory sees a
+      // distribution that places nothing anywhere.
+      uint8_t FromPacket = Rec->HasDataSource
+                               ? decodeDataSource(Rec->DataSource)
+                               : (uint8_t)SPESampleInfo::DS_UNKNOWN;
+      Info.DataSource = FromPacket != SPESampleInfo::DS_UNKNOWN
+                            ? FromPacket
                             : dataSourceFromEvents(Rec->Events);
       if (!Rec->HasDataSource)
         ++noDataSource;
+      else if (FromPacket == SPESampleInfo::DS_UNKNOWN)
+        ++unreadableDataSource;
       if (Info.DataSource == SPESampleInfo::DS_UNKNOWN)
         ++unknownSource;
       // A translation miss is a penalty on top of whatever level answered, and
@@ -437,7 +450,8 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
          << " (from " << RawChunks.size() << " auxtrace records spliced into "
          << Chunks.size() << " buffers; dropped " << droppedNoLatency
          << " without a latency counter; " << noDataSource
-         << " had no data source packet, " << unknownSource
+         << " had no data source packet, " << unreadableDataSource
+         << " carried a code outside the common encoding, " << unknownSource
          << " ended up at an unknown level, " << tlbWalks
          << " walked the page tables"
          << (abandonedBytes ? "; " + std::to_string(abandonedBytes) +

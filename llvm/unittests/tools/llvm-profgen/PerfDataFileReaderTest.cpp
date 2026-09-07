@@ -342,6 +342,18 @@ public:
     Bytes.push_back(Mask);
   }
 
+  /// Two-byte Events packet, for the events above bit 7 -- the LLC and remote
+  /// ones, which is where the level of a slow load is decided.
+  void eventsWide(uint16_t Mask) {
+    Bytes.push_back(0x52);
+    appendLE(Mask, 2);
+  }
+
+  void dataSource(uint8_t Code) {
+    Bytes.push_back(0x43);
+    Bytes.push_back(Code);
+  }
+
   void timestamp(uint64_t TS) {
     Bytes.push_back(0x71);
     appendLE(TS, 8);
@@ -467,6 +479,51 @@ TEST(ArmSPEPktDecoderTest, RecordSpanningTwoAuxtraceRecordsSurvives) {
   EXPECT_EQ(Samples[0].PC, 0x8000u);
   EXPECT_EQ(Samples[0].Latency, 300u);
   EXPECT_EQ(Samples[0].Tid, 7u);
+}
+
+// The DATA_SOURCE payload is IMPDEF. A core that emits the packet with a code
+// outside the common encoding says nothing by it, and the level then has to
+// come from the architected Events packet, exactly as it does for a core that
+// emits no such packet at all. Taking the packet's presence as the answer
+// leaves every sample at an unknown level, which reads downstream as a load
+// whose level was never measured rather than as one that hit.
+TEST(ArmSPEDataSourceTest, UnrecognizedDataSourceCodeFallsBackToEvents) {
+  SPEStream S;
+  S.opTypeLoad();
+  S.address(ADDR_INS, 0x8000);
+  S.counter(CNT_TOTAL_LAT, 300);
+  // 0x3 is in none of the common encoding's buckets.
+  S.dataSource(0x3);
+  // Missed L1 and the LLC both: this one came from memory.
+  S.eventsWide(EV_RETIRED | EV_L1D_ACCESS | EV_L1D_REFILL | EV_LLC_ACCESS |
+               EV_LLC_MISS);
+  S.end();
+
+  std::vector<SPESampleChunk> Chunks;
+  Chunks.push_back({S.bytes(), /*Cpu=*/0, /*Tid=*/7, /*Offset=*/0});
+
+  auto Samples = processSPEChunks(Chunks);
+  ASSERT_EQ(Samples.size(), 1u);
+  EXPECT_EQ(Samples[0].DataSource, 3);
+}
+
+// A code the common encoding does name is still preferred over the events,
+// which report which levels were reached rather than which one answered.
+TEST(ArmSPEDataSourceTest, RecognizedDataSourceCodeIsPreferredOverEvents) {
+  SPEStream S;
+  S.opTypeLoad();
+  S.address(ADDR_INS, 0x8000);
+  S.counter(CNT_TOTAL_LAT, 300);
+  S.dataSource(0xE); // DRAM
+  S.eventsWide(EV_RETIRED | EV_L1D_ACCESS);
+  S.end();
+
+  std::vector<SPESampleChunk> Chunks;
+  Chunks.push_back({S.bytes(), /*Cpu=*/0, /*Tid=*/7, /*Offset=*/0});
+
+  auto Samples = processSPEChunks(Chunks);
+  ASSERT_EQ(Samples.size(), 1u);
+  EXPECT_EQ(Samples[0].DataSource, 3);
 }
 
 } // namespace
