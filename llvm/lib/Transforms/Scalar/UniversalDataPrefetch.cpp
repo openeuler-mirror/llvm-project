@@ -1067,6 +1067,20 @@ public:
 
   bool run();
 
+  /// Name, under -prefetch-verbose-dump, the load a prefetch was just placed
+  /// for and the profile figures it was admitted on.
+  ///
+  /// The dump the pass had before this reported per-function counts, which
+  /// answers how much the pass did but not what it did it for. Those are
+  /// different questions, and taking one for the other has misled this work
+  /// once already: the loads a profile ranks hottest and the loads the pass
+  /// ends up fetching for are close to disjoint sets, so a heuristic tuned
+  /// against the first can leave the second untouched.
+  ///
+  /// One line, built whole and written once, because an LTO link has a backend
+  /// thread per module and interleaves anything written in pieces.
+  void reportInsertion(const PrefetchCandidate &C) const;
+
   /// Drop what the last module's scan found. An LTO link compiles one module
   /// per backend thread and destroys it before the next, so the cache has to
   /// be given up at every module boundary rather than left for a pointer
@@ -6277,6 +6291,50 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 // Main entry point
 // ============================================================================
 
+void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C) const {
+  if (!PrefetchVerboseDump)
+    return;
+
+  const LoadProfileEntry &P = C.Profile;
+  std::string Line;
+  raw_string_ostream OS(Line);
+  OS << "[Prefetch] placed in " << F.getName() << " for ";
+  if (const DebugLoc &DL = C.Load->getDebugLoc())
+    OS << DL->getFilename() << ":" << DL->getLine();
+  else
+    OS << "<no debug location>";
+  if (const Function *Owner = C.Load->getFunction();
+      Owner && Owner != &F)
+    OS << " in " << Owner->getName();
+  switch (C.Layer) {
+  case CandidateLayer::LoopLocal:
+    OS << " layer=loop";
+    break;
+  case CandidateLayer::CrossFunction:
+    OS << " layer=callee";
+    break;
+  case CandidateLayer::CallChain:
+    OS << " layer=chain";
+    break;
+  }
+  OS << " count=" << P.Count << " avg=" << P.AvgLatency
+     << " max=" << P.MaxLatency;
+  OS << " src=";
+  static constexpr StringLiteral Names[] = {"L1", "L2", "L3", "dram", "remote"};
+  for (unsigned I = 0; I < LoadProfileEntry::NumDataSources; ++I)
+    OS << (I ? "/" : "") << Names[I] << ":"
+       << format("%.3f", P.sourceShare(I));
+  OS << " tlbwalk=" << format("%.3f", P.tlbWalkShare())
+     << " cachemiss=" << format("%.3f", cacheSlowShare(P))
+     << " slowlat=" << format("%.1f", effectiveSlowLatency(P, L1LatencyCycles))
+     << " exposed="
+     << format("%.1f", PrefetchIncludeL2
+                           ? exposedStallWithL2(P, L1LatencyCycles)
+                           : P.exposedStall(L1LatencyCycles))
+     << "\n";
+  errs() << Line;
+}
+
 bool UniversalDataPrefetch::run() {
   // An imported definition is here only so that callers can inline it; code
   // generation drops it in favour of the module that owns it, the same way
@@ -6430,6 +6488,7 @@ bool UniversalDataPrefetch::run() {
     if (generateCode(C, P)) {
       chargeBudget(countHotPathInsts(P.TargetLoop) - Before);
       Changed = true;
+      reportInsertion(C);
     }
   }
 
