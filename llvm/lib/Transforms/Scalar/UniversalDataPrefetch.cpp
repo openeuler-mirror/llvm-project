@@ -563,6 +563,18 @@ static cl::opt<float> PrefetchStreamingShare(
              "again spends a miss, while keeping a streaming line only leaves "
              "things as they were."));
 
+static cl::opt<float> PrefetchMaxTlbWalkShare(
+    "prefetch-max-tlbwalk-share", cl::init(1.0f), cl::Hidden,
+    cl::desc("The share of a load's accesses that may have walked the page "
+             "tables before the load is treated as waiting on translation "
+             "rather than on data and left alone; only a load whose walks also "
+             "outweigh its cache misses is refused. Off by default (1 refuses "
+             "nothing), because measurement did not support it: on SPEC the "
+             "refusal took 74 of xalancbmk's 192 prefetches and 45 of gcc's "
+             "784 -- both winners -- while moving omnetpp, the one confirmed "
+             "regression, by a single prefetch. Kept as a knob because the "
+             "question recurs; see universal-prefetcher-optimization.md."));
+
 static cl::opt<int> PrefetchAArch64StreamingLevel(
     "prefetch-aarch64-streaming-level", cl::init(-1), cl::Hidden,
     cl::desc("Which cache a dropped line is staged in: 0=L1, 1=L2, 2=L3, and "
@@ -707,8 +719,58 @@ static bool isStreamingLoad(const LoadProfileEntry &P) {
   return P.attributedCount() && memoryShare(P) >= PrefetchStreamingShare;
 }
 
+/// The share of the accesses some cache level was slow to answer, with the page
+/// walk left out of it.
+///
+/// slowShare() takes the larger of this and the walk share, because a sample
+/// that walked waited on memory whether or not the level it names says so. Here
+/// the two have to be told apart instead, since what a prefetch can do about
+/// them is not the same thing. Follows -prefetch-include-l2, so that the misses
+/// weighed against the walk are the ones the rest of the model is counting.
+static float cacheSlowShare(const LoadProfileEntry &P) {
+  float Share =
+      PrefetchIncludeL2 ? P.sourceShare(LoadProfileEntry::DS_L2) : 0.0f;
+  for (uint8_t Level : {LoadProfileEntry::DS_L3, LoadProfileEntry::DS_DRAM,
+                        LoadProfileEntry::DS_REMOTE})
+    Share += P.sourceShare(Level);
+  return Share;
+}
+
+/// Whether what this load waits on is the translation rather than the data.
+///
+/// A page walk is a chain of memory accesses in its own right, and the model
+/// counts it as stall because in latency terms it is. The thought this asks
+/// about is that a prefetch fetches a line into cache and puts no translation
+/// anywhere the load can reach, so on a load whose wait is mostly page table it
+/// would remove nothing and leave an instruction per iteration behind.
+///
+/// Measurement did not bear that out and the refusal is off by default: on
+/// AArch64 a prfm translates its address and fills the TLB like any other
+/// access, and xalancbmk's hot XMLReader scanning loads -- which reach no cache
+/// level the profile can name and are delinquent on their walk share alone --
+/// are on the winning side. See universal-prefetcher-optimization.md §8.
+///
+/// Two conditions, so that neither alone turns away loads worth fetching for. A
+/// load that walks on one access in twenty walks too rarely for the walk to be
+/// what it waits on, whatever else it does. And a load that walks often but
+/// misses cache more often is waiting on the data first, so the walk must also
+/// be the larger half.
+///
+/// False where no sample's level was determined. The share the walk would have
+/// to outweigh is then unmeasured rather than zero, and an absent measurement
+/// is not evidence that the data was near -- the same reading isStreamingLoad
+/// gives it.
+static bool isTranslationBound(const LoadProfileEntry &P) {
+  if (!P.attributedCount())
+    return false;
+  float Walks = P.tlbWalkShare();
+  return Walks > PrefetchMaxTlbWalkShare && Walks > cacheSlowShare(P);
+}
+
 static bool isDelinquentLoad(const LoadProfileEntry &P) {
   if (!P.Count)
+    return false;
+  if (isTranslationBound(P))
     return false;
   float SL = effectiveSlowLatency(P, L1LatencyCycles);
   if (SL < (float)PrefetchMinLatency)
@@ -737,6 +799,8 @@ STATISTIC(NumSkippedSafety, "Candidates skipped by safety check");
 STATISTIC(NumSkippedDistance, "Candidates skipped by distance check");
 STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
 STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
+STATISTIC(NumSkippedTlbWalk,
+          "Loads skipped as waiting on translation rather than on data");
 STATISTIC(NumPreLoopPrefetches, "Prefetches inserted in a loop preheader");
 STATISTIC(NumPromotedPrefetches,
           "Prefetches for a short inner loop issued from the enclosing loop");
@@ -1163,6 +1227,16 @@ void UniversalDataPrefetch::precomputeDelinquentInfo() {
       for (Instruction &I : BB) {
         if (auto *LI = dyn_cast<LoadInst>(&I)) {
           if (const LoadProfileEntry *LPE = getLoadProfile(LI)) {
+            // Counted here rather than in isDelinquentLoad, which is asked
+            // about the same load from several places; this walk sees each
+            // load in the module once.
+            if (isTranslationBound(*LPE)) {
+              ++NumSkippedTlbWalk;
+              LLVM_DEBUG(dbgs()
+                         << "  Waits on translation, not data (walks "
+                         << LPE->tlbWalkShare() << " vs misses "
+                         << cacheSlowShare(*LPE) << "): " << *LI << "\n");
+            }
             if (isDelinquentLoad(*LPE)) {
               HasDelinquent = true;
               break;
@@ -6370,6 +6444,7 @@ bool UniversalDataPrefetch::run() {
            << "\n";
     dbgs() << "  Skipped (profit): " << NumSkippedProfit << "\n";
     dbgs() << "  Skipped (budget): " << NumSkippedBudget << "\n";
+    dbgs() << "  Skipped (tlb walk): " << NumSkippedTlbWalk << "\n";
     dbgs() << "  Skipped (safety): " << NumSkippedSafety << "\n";
     dbgs() << "  Skipped (distance): " << NumSkippedDistance << "\n";
   });
