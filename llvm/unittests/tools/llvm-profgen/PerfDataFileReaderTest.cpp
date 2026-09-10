@@ -526,4 +526,74 @@ TEST(ArmSPEDataSourceTest, RecognizedDataSourceCodeIsPreferredOverEvents) {
   EXPECT_EQ(Samples[0].DataSource, 3);
 }
 
+// A miss in the last-level cache is architected, and it settles where the line
+// came from no matter what an IMPDEF code claims: it was in no cache at all.
+//
+// This is not a hypothetical. The HiSilicon cores measured here emit the
+// DATA_SOURCE packet for the LLC-missing access alone and carry 0x8 in it,
+// which the common encoding spells "L2". Read off the packet, every access
+// that went to memory was recorded as one that never left the near caches --
+// omnetpp's profile went from an eighteenth of its samples reaching memory to
+// none of them -- and a consumer weighing how often a load waits on memory saw
+// the loads most worth fetching for as the ones it could safely ignore.
+TEST(ArmSPEDataSourceTest, LastLevelMissOutranksTheDataSourcePacket) {
+  SPEStream S;
+  S.opTypeLoad();
+  S.address(ADDR_INS, 0x8000);
+  S.counter(CNT_TOTAL_LAT, 300);
+  // 0x8 is "L2" in the common encoding, and on the cores measured here it is
+  // what a load that reached memory carries.
+  S.dataSource(0x8);
+  S.eventsWide(EV_RETIRED | EV_L1D_ACCESS | EV_L1D_REFILL | EV_LLC_ACCESS |
+               EV_LLC_MISS);
+  S.end();
+
+  std::vector<SPESampleChunk> Chunks;
+  Chunks.push_back({S.bytes(), /*Cpu=*/0, /*Tid=*/7, /*Offset=*/0});
+
+  auto Samples = processSPEChunks(Chunks);
+  ASSERT_EQ(Samples.size(), 1u);
+  EXPECT_EQ(Samples[0].DataSource, 3);
+}
+
+// Remote memory is still told apart from local once the events are what the
+// level is read from.
+TEST(ArmSPEDataSourceTest, LastLevelMissToRemoteMemoryKeepsItsLevel) {
+  SPEStream S;
+  S.opTypeLoad();
+  S.address(ADDR_INS, 0x8000);
+  S.counter(CNT_TOTAL_LAT, 300);
+  S.dataSource(0x8);
+  S.eventsWide(EV_RETIRED | EV_L1D_ACCESS | EV_L1D_REFILL | EV_LLC_ACCESS |
+               EV_LLC_MISS | EV_REMOTE_ACCESS);
+  S.end();
+
+  std::vector<SPESampleChunk> Chunks;
+  Chunks.push_back({S.bytes(), /*Cpu=*/0, /*Tid=*/7, /*Offset=*/0});
+
+  auto Samples = processSPEChunks(Chunks);
+  ASSERT_EQ(Samples.size(), 1u);
+  EXPECT_EQ(Samples[0].DataSource, 4);
+}
+
+// Where the events report no miss past the last level, the packet is still
+// what answers: it names the level, where the events only say which were
+// reached.
+TEST(ArmSPEDataSourceTest, PacketStillAnswersWhenNothingMissedTheLastLevel) {
+  SPEStream S;
+  S.opTypeLoad();
+  S.address(ADDR_INS, 0x8000);
+  S.counter(CNT_TOTAL_LAT, 300);
+  S.dataSource(0x8); // L2 in the common encoding
+  S.eventsWide(EV_RETIRED | EV_L1D_ACCESS | EV_L1D_REFILL | EV_LLC_ACCESS);
+  S.end();
+
+  std::vector<SPESampleChunk> Chunks;
+  Chunks.push_back({S.bytes(), /*Cpu=*/0, /*Tid=*/7, /*Offset=*/0});
+
+  auto Samples = processSPEChunks(Chunks);
+  ASSERT_EQ(Samples.size(), 1u);
+  EXPECT_EQ(Samples[0].DataSource, 1);
+}
+
 } // namespace

@@ -16,6 +16,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
+#include <map>
 #include "llvm/Support/Format.h"
 #include <cassert>
 #include <tuple>
@@ -372,6 +373,8 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
   unsigned droppedNoLatency = 0;
   unsigned noDataSource = 0;
   unsigned unreadableDataSource = 0;
+  std::map<uint16_t, unsigned> sourceCodes;
+  std::map<uint16_t, unsigned> codeWithLlcMiss;
   unsigned unknownSource = 0;
   unsigned tlbWalks = 0;
   uint64_t abandonedBytes = 0;
@@ -419,12 +422,29 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
       // answer of "unknown". Left as unknown, every sample is unattributed,
       // and a consumer weighing how often a load waits on memory sees a
       // distribution that places nothing anywhere.
+      //
+      // Where the two disagree about having left the last-level cache, the
+      // events win. A miss there is architected and it is dispositive -- the
+      // line was not in any cache, whatever level an IMPDEF code names -- and
+      // reading it off the packet instead is how the most valuable samples in
+      // a profile come to be labelled as hits. On the cores measured here the
+      // packet is emitted for the LLC-missing access alone, carrying 0x8,
+      // which the common encoding spells "L2": every access that reached
+      // memory was recorded as one that never left the near caches, and the
+      // loads worth fetching for were the ones hidden.
       uint8_t FromPacket = Rec->HasDataSource
                                ? decodeDataSource(Rec->DataSource)
                                : (uint8_t)SPESampleInfo::DS_UNKNOWN;
+      if ((Rec->Events & EV_LLC_MISS) != 0)
+        FromPacket = SPESampleInfo::DS_UNKNOWN;
       Info.DataSource = FromPacket != SPESampleInfo::DS_UNKNOWN
                             ? FromPacket
                             : dataSourceFromEvents(Rec->Events);
+      if (Rec->HasDataSource) {
+        ++sourceCodes[Rec->DataSource];
+        if (Rec->Events & EV_LLC_MISS)
+          ++codeWithLlcMiss[Rec->DataSource];
+      }
       if (!Rec->HasDataSource)
         ++noDataSource;
       else if (FromPacket == SPESampleInfo::DS_UNKNOWN)
@@ -444,6 +464,11 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
     }
   }
 
+  errs() << "[SPE] data source codes seen:";
+  for (auto &KV : sourceCodes)
+    errs() << " 0x" << Twine::utohexstr(KV.first) << "=" << KV.second << "("
+           << codeWithLlcMiss[KV.first] << " with LLC miss)";
+  errs() << "\n";
   errs() << "[SPE] Total records: " << totalRecords
          << " loads: " << totalLoads
          << " samples: " << Samples.size()
