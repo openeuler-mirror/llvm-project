@@ -626,6 +626,20 @@ static cl::opt<unsigned> PrefetchMinShortLoopDistance(
              "than the loop being skipped. Give up if that leaves fewer than "
              "this many iterations of lead time."));
 
+static cl::opt<bool> PrefetchProfileTripCount(
+    "prefetch-profile-trip-count", cl::init(false), cl::Hidden,
+    cl::desc("Estimate the trip count of a loop SCEV cannot bound from the "
+             "sample counts the profile already carries. SPE samples memory "
+             "accesses at a fixed rate, so a load in the loop and a load the "
+             "preheader is reached through stand in the ratio of the average "
+             "trip count. Off by default because measurement did not support "
+             "it: it left gcc unchanged, cost xalancbmk nine prefetches and "
+             "about two percent, and did not reach omnetpp's short loops at "
+             "all, those being fetched for from their callers by a path that "
+             "asks the caller's loop about the trip count and not the "
+             "callee's. Off leaves such a loop's trip count unknown, which "
+             "the pass reads as long enough to fetch ahead in."));
+
 /// Whether a load stalls on memory long enough when it stalls, and often
 /// enough, to be worth fetching for.
 ///
@@ -1186,6 +1200,7 @@ private:
   DenseMap<const Instruction *, std::unique_ptr<LoadProfileEntry>> Profiles;
   unsigned estimateIterationTime(Loop *L);
   unsigned estimateTripCount(Loop *L);
+  unsigned profileTripCount(Loop *L);
   bool fitDistanceToTripCount(Loop *L, unsigned &Distance);
   bool strideCoveredByHardware(int64_t StrideBytes) const;
   bool promoteToEnclosingLoop(const PrefetchCandidate &C,
@@ -1834,6 +1849,67 @@ bool UniversalDataPrefetch::isOnColdPath(const Instruction *I, Loop *L) {
   return true;
 }
 
+/// How many times the loop runs per entry, read off the sample counts the
+/// profile already put on the loads.
+///
+/// SPE samples memory accesses at a fixed rate, so a load's sample count is
+/// proportional to how often that load ran. A load in the loop body ran once
+/// per iteration and a load ahead of the loop once per entry, so their counts
+/// stand in the ratio of the average trip count. Nothing else is needed --
+/// no branch weights, no entry counts, and so nothing that would move an
+/// inlining or layout decision the measurement is trying to hold still.
+///
+/// The load standing for the entry count has to dominate the preheader. One
+/// elsewhere in the function ran some number of times bearing no fixed
+/// relation to how often this loop was entered, and taking it for the entry
+/// count would scale the answer by whatever that relation happened to be --
+/// which is how a debug location that drifted onto the closing brace of
+/// cModule::findGateDesc comes to carry five times the samples of the line
+/// the loop is actually entered through.
+///
+/// Both sides take the largest count available rather than the first: a load
+/// under a condition ran less often than the block it sits in, so the most
+/// sampled load in a region is the one that best stands for the whole region.
+///
+/// Zero where either side has nothing, which is the absence of a measurement
+/// and not a measurement of one iteration.
+unsigned UniversalDataPrefetch::profileTripCount(Loop *L) {
+  BasicBlock *Preheader = L->getLoopPreheader();
+  if (!Preheader)
+    return 0;
+
+  uint64_t PerIteration = 0;
+  for (BasicBlock *BB : L->blocks())
+    for (Instruction &I : *BB)
+      if (auto E = getLoadProfileMetadata(I))
+        PerIteration = std::max(PerIteration, E->Count);
+  if (!PerIteration)
+    return 0;
+
+  // The enclosing loop, where there is one, is the scope the trip count is
+  // measured against: an inner loop runs its trip count times for each pass
+  // of the outer, which is what "per entry" means for it.
+  Loop *Parent = L->getParentLoop();
+  uint64_t PerEntry = 0;
+  for (BasicBlock &BB : F) {
+    if (L->contains(&BB))
+      continue;
+    if (Parent ? !Parent->contains(&BB) : LI->getLoopFor(&BB) != nullptr)
+      continue;
+    if (!DT->dominates(&BB, Preheader))
+      continue;
+    for (Instruction &I : BB)
+      if (auto E = getLoadProfileMetadata(I))
+        PerEntry = std::max(PerEntry, E->Count);
+  }
+  if (!PerEntry)
+    return 0;
+
+  // A loop that is entered at all runs its body once, so the ratio rounds up
+  // to one rather than down to nothing.
+  return (unsigned)std::max<uint64_t>(1, PerIteration / PerEntry);
+}
+
 unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
   unsigned Known = SE->getSmallConstantMaxTripCount(L);
 
@@ -1845,8 +1921,18 @@ unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
   // fixed guess at how often a back edge is taken, the same for every loop, so
   // it is only consulted where the function carries a real profile.
   BasicBlock *Preheader = L->getLoopPreheader();
-  if (!Preheader || !L->getHeader()->getParent()->hasProfileData())
+  if (!Preheader || !L->getHeader()->getParent()->hasProfileData()) {
+    // Branch frequencies need a profile the build may not have -- this one is
+    // read for the prefetcher alone and sets no branch weights -- and then
+    // SCEV is the whole of what is known unless the load samples can say.
+    if (!Known && PrefetchProfileTripCount)
+      if (unsigned FromProfile = profileTripCount(L)) {
+        LLVM_DEBUG(dbgs() << "  Trip count " << FromProfile
+                          << " from the profile's load samples\n");
+        return FromProfile;
+      }
     return Known;
+  }
 
   uint64_t Entries = BFI->getBlockFreq(Preheader).getFrequency();
   uint64_t Iterations = BFI->getBlockFreq(L->getHeader()).getFrequency();
