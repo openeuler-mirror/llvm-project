@@ -626,6 +626,23 @@ static cl::opt<unsigned> PrefetchMinShortLoopDistance(
              "than the loop being skipped. Give up if that leaves fewer than "
              "this many iterations of lead time."));
 
+// Which of the three ways of reaching a load are allowed to produce
+// candidates. Both default on; they exist to bisect a regression down to the
+// path that caused it, which is the only method that has held up here --
+// every heuristic reasoned out from the profile has behaved backwards when
+// measured, because what a profile says about a load and what the pass does
+// with it are related through the loop structure and the call graph, and the
+// profile records neither.
+static cl::opt<bool> PrefetchEnableCrossFunction(
+    "prefetch-enable-cross-function", cl::init(true), cl::Hidden,
+    cl::desc("Allow Layer 2 candidates: a load in a callee, fetched for from "
+             "a loop in the caller by cloning the address computation."));
+
+static cl::opt<bool> PrefetchEnableCallChain(
+    "prefetch-enable-call-chain", cl::init(true), cl::Hidden,
+    cl::desc("Allow Layer 3 candidates: a load in a callee, fetched for at "
+             "the call site, with the call itself as the lead time."));
+
 static cl::opt<bool> PrefetchProfileTripCount(
     "prefetch-profile-trip-count", cl::init(false), cl::Hidden,
     cl::desc("Estimate the trip count of a loop SCEV cannot bound from the "
@@ -2348,7 +2365,10 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
 
   // --- Layer 2: Cross-function loads (un-inlined callee in loop) ---
   unsigned Layer2Count = 0;
-  for (Loop *TopLoop : LI->getTopLevelLoops()) {
+  ArrayRef<Loop *> TopLevelLoops;
+  if (PrefetchEnableCrossFunction)
+    TopLevelLoops = LI->getTopLevelLoops();
+  for (Loop *TopLoop : TopLevelLoops) {
     for (Loop *L : depth_first(TopLoop)) {
       for (BasicBlock *BB : L->blocks()) {
         // Same as Layer 1: attribute the call to its innermost loop only.
@@ -2409,7 +2429,8 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   // or no delinquent loads in its loops).
   // Skip Layer 3 for always_inline functions — they will be inlined into their
   // callers, where Layer 2 (loop-based) prefetch will handle them properly.
-  if (Candidates.empty() && !F.hasFnAttribute(Attribute::AlwaysInline)) {
+  if (PrefetchEnableCallChain && Candidates.empty() &&
+      !F.hasFnAttribute(Attribute::AlwaysInline)) {
     for (BasicBlock &BB : F) {
       // Skip blocks that are in loops
       if (LI->getLoopFor(&BB))
