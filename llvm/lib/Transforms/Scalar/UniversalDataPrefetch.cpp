@@ -157,6 +157,14 @@ static cl::opt<bool> PrefetchMatchDriftedProfiles(
     cl::desc("Attribute a load profile whose source location matches no load "
              "to the only loop-varying load of the loop it names"));
 
+static cl::opt<bool> PrefetchAllowLineZeroProfile(
+    "prefetch-allow-line-zero-profile", cl::init(false), cl::Hidden,
+    cl::desc("Key a load's profile on a line-zero debug location, which names "
+             "no source line and so collects every load in the function that "
+             "lost its own location. Off, because what it collects is not a "
+             "description of any one load. Provided to measure what acting on "
+             "it was worth."));
+
 // ============================================================================
 // !load_prof metadata
 // ============================================================================
@@ -253,6 +261,18 @@ LoadProfileAnnotator::resolve(const Instruction *I) const {
   if (!DL)
     return nullptr;
 
+  // A line-zero location says the instruction corresponds to no source line --
+  // it is what is left when a location is dropped or two are merged -- and it
+  // is not a key. Every key here is `line - subprogram line`, so line zero
+  // wraps to one huge offset per function that every such instruction shares,
+  // on both sides: the profiler buckets all of the function's unattributed
+  // program counters into it, and then this hands that one bucket to each of
+  // the loads. The bucket is real in that the samples happened, but its count
+  // is a sum over unrelated loads and its latency and level mix is an average
+  // over them, so no load it is given to is described by it.
+  if (!PrefetchAllowLineZeroProfile && DL->getLine() == 0)
+    return nullptr;
+
   const Function *Func = I->getFunction();
   if (!Func)
     return nullptr;
@@ -347,8 +367,14 @@ void LoadProfileAnnotator::matchDriftedProfiles(
         if (LI.getLoopFor(BB) != L)
           continue;
         for (Instruction &I : *BB) {
+          // A line-zero offset would make the function's bucket of unattributed
+          // samples eligible here, and `Best` below takes the largest count --
+          // which that bucket, holding every program counter the line table
+          // could not place, very often is. Drift matching exists to find the
+          // load an entry drifted off of; this entry drifted off nothing.
           if (const DebugLoc &DL = I.getDebugLoc())
-            Offsets.insert(FunctionSamples::getOffset(DL));
+            if (PrefetchAllowLineZeroProfile || DL->getLine() != 0)
+              Offsets.insert(FunctionSamples::getOffset(DL));
           auto *Load = dyn_cast<LoadInst>(&I);
           if (!Load || L->isLoopInvariant(Load->getPointerOperand()))
             continue;
