@@ -127,6 +127,15 @@ static cl::opt<unsigned> PrefetchCallChainMinInsns(
     cl::desc("Min instructions between prefetch and load for Direction A "
              "(0 = use load latency from profile)"));
 
+static cl::opt<bool> PrefetchCallChainHonestLead(
+    "prefetch-call-chain-honest-lead", cl::init(false), cl::Hidden,
+    cl::desc("Measure Direction A's lead time as the instructions certain to "
+             "run between the prefetch and the load, rather than as the "
+             "instructions before the call site plus the callee's whole static "
+             "size. The prefetch goes immediately before the call, so the "
+             "former run before it is issued and buy no lead at all, and the "
+             "latter counts every arm of every branch the load is not on."));
+
 static cl::opt<bool> PrefetchUseNonFaultingLoads(
     "prefetch-use-non-faulting-loads", cl::init(true), cl::Hidden,
     cl::desc("Read a slice load whose address cannot be bounded inside a known "
@@ -1005,6 +1014,11 @@ struct PlacementDecision {
   // change after the fact.
   unsigned IterTime = 0;
 
+  // For DirectionA: instructions certain to run between the prefetch and the
+  // load. Recorded whether or not the gate was asked to use it, so that a build
+  // can report what the lead times of the placements it made actually are.
+  unsigned CallChainLead = 0;
+
   // Whether a[i+n] is to be carried to the demand load in a ring buffer rather
   // than read a second time. Decided once, where the distance is picked, since
   // the ring's size and the distance are the same number.
@@ -1161,6 +1175,7 @@ private:
   DenseMap<Function *, std::unique_ptr<CalleeAnalyses>> CalleeAnalysisCache;
   LoopInfo &getCalleeLoopInfo(Function *Callee);
   PostDominatorTree &getCalleePDT(Function *Callee);
+  DominatorTree &getCalleeDT(Function *Callee);
 
   // Module-level cached info. An LTO link runs one backend per thread, each
   // over a module of its own, so the scan is per thread as well.
@@ -1254,6 +1269,7 @@ private:
   unsigned emitPreLoopPrefetches(Loop *L, const SCEVAddRecExpr *AddRec,
                                  unsigned Distance, const LoadProfileEntry *P);
   unsigned countInsnsBefore(Instruction *I);
+  unsigned countGuaranteedLeadInsns(Function *Callee, Instruction *Load);
   std::vector<LoadInst *> getDelinquentLoadsIn(Function *Callee);
 };
 
@@ -2385,6 +2401,38 @@ unsigned UniversalDataPrefetch::countInsnsBefore(Instruction *I) {
   return Count;
 }
 
+/// How many instructions are certain to run between a Direction A prefetch and
+/// the load it is for.
+///
+/// Direction A issues the prefetch immediately before the call, so its lead
+/// time is what the callee does on the way to the load, and only the part of it
+/// that is certain to happen. A block that dominates the load's block has run
+/// whenever the load runs; any other block may be skipped, and counting one
+/// credits the prefetch with lead time it does not always get. The call and the
+/// prologue add a few more instructions that are not in the IR, so this is a
+/// lower bound -- which is the right side to err on for a gate that decides
+/// whether there is time for the fetch to land.
+unsigned UniversalDataPrefetch::countGuaranteedLeadInsns(Function *Callee,
+                                                         Instruction *Load) {
+  BasicBlock *LoadBB = Load->getParent();
+  if (LoadBB->getParent() != Callee)
+    return 0;
+
+  unsigned Count = 0;
+  for (auto It = LoadBB->begin(); &*It != Load; ++It)
+    ++Count;
+
+  DominatorTree &CalleeDT = getCalleeDT(Callee);
+  DomTreeNode *N = CalleeDT.getNode(LoadBB);
+  if (!N)
+    return Count;
+  // Each dominating block counts once even where a loop around it means it runs
+  // more than that, which keeps this a lower bound.
+  for (N = N->getIDom(); N; N = N->getIDom())
+    Count += N->getBlock()->size();
+  return Count;
+}
+
 // ============================================================================
 // Step 1: Candidate identification
 // ============================================================================
@@ -2763,6 +2811,16 @@ LoopInfo &UniversalDataPrefetch::getCalleeLoopInfo(Function *Callee) {
     Slot->LI.analyze(Slot->DT);
   }
   return Slot->LI;
+}
+
+DominatorTree &UniversalDataPrefetch::getCalleeDT(Function *Callee) {
+  auto &Slot = CalleeAnalysisCache[Callee];
+  if (!Slot) {
+    Slot = std::make_unique<CalleeAnalyses>();
+    Slot->DT.recalculate(*Callee);
+    Slot->LI.analyze(Slot->DT);
+  }
+  return Slot->DT;
 }
 
 PostDominatorTree &UniversalDataPrefetch::getCalleePDT(Function *Callee) {
@@ -5128,10 +5186,25 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
                                ? It->second : 0;
     unsigned InsnsBetween = CallerInsns + CalleeInsns;
 
+    // What the gate above is asking is whether the fetch has time to land
+    // before the load asks for the line, and neither term of InsnsBetween
+    // measures that. The prefetch goes immediately before the call, so
+    // CallerInsns -- the instructions ahead of the call in its own block -- have
+    // already run by the time it is issued and buy no lead whatsoever. And
+    // CalleeInsns is the callee's entire static size, so a callee whose
+    // delinquent load sits in its entry block is credited with every
+    // instruction in every arm it never enters. Reported either way so the two
+    // can be compared on a real corpus; acted on only under the knob.
+    unsigned HonestLead = countGuaranteedLeadInsns(Callee, C.Load);
+    P.CallChainLead = HonestLead;
+    if (PrefetchCallChainHonestLead)
+      InsnsBetween = HonestLead;
+
     LLVM_DEBUG({
       dbgs() << "  [DirectionA] MinInsns=" << MinInsns
              << " CallerInsns=" << CallerInsns
              << " CalleeInsns=" << CalleeInsns
+             << " HonestLead=" << HonestLead
              << " Total=" << InsnsBetween
              << (InsnsBetween >= MinInsns ? " [OK]" : " [too few]") << "\n";
     });
@@ -6560,6 +6633,11 @@ void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C,
   // such loops, and that is exactly how it was misread.
   if (Plc.TargetLoop)
     OS << " loop=" << Plc.TargetLoop->getHeader()->getName();
+  // Direction A has no distance to report -- it fetches once, before the call.
+  // What stands in for one is how many instructions are certain to run before
+  // the load asks for the line.
+  if (Plc.Dir == PrefetchDirection::DirectionA)
+    OS << " lead=" << Plc.CallChainLead;
   OS << "\n";
   errs() << Line;
 }
