@@ -649,13 +649,15 @@ static cl::opt<bool> PrefetchProfileTripCount(
              "sample counts the profile already carries. SPE samples memory "
              "accesses at a fixed rate, so a load in the loop and a load the "
              "preheader is reached through stand in the ratio of the average "
-             "trip count. Off by default because measurement did not support "
-             "it: it left gcc unchanged, cost xalancbmk nine prefetches and "
-             "about two percent, and did not reach omnetpp's short loops at "
-             "all, those being fetched for from their callers by a path that "
-             "asks the caller's loop about the trip count and not the "
-             "callee's. Off leaves such a loop's trip count unknown, which "
-             "the pass reads as long enough to fetch ahead in."));
+             "trip count. Off by default: the one measurement of it cost "
+             "xalancbmk about two percent, and it was taken while the "
+             "estimator could not run at all on a loop counting a 32 bit "
+             "induction variable -- the type-range bound made the count look "
+             "known, so it was never asked for -- which is most of the loops "
+             "it was written for, omnetpp's among them. It runs on them now "
+             "and wants remeasuring. Off leaves such a loop's trip count "
+             "unknown, which the pass reads as long enough to fetch ahead "
+             "in."));
 
 static cl::opt<bool> PrefetchCappedDistanceNeedsTripCount(
     "prefetch-capped-distance-needs-trip-count", cl::init(false), cl::Hidden,
