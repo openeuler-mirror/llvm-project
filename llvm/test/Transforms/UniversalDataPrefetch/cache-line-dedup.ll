@@ -15,6 +15,19 @@
 ; RUN:     -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
 ; RUN:     -S < %s | FileCheck %s
 
+; From the merge on, the surviving candidate reports the merged entry, so a dump
+; without this line cannot be asked what went into it -- and how small the
+; slower of the two was is the whole question about restating its distribution
+; against the pair's count. `scale=` is the factor it was restated by: a small
+; `slower=` with a large `scale=` is one access being spoken of as several.
+; RUN: opt -mtriple=aarch64-unknown-linux-gnu -mcpu=hip09 \
+; RUN:     -passes='universal-prefetch-annotate,universal-data-prefetch' -prefetch-profile-file=%t.afdo \
+; RUN:     -prefetch-verbose-dump -S < %s 2>&1 | FileCheck %s --check-prefix=DUMP
+;
+; DUMP: [Prefetch] dedup in same_line for {{.*}}dedup.c:5 into {{.*}}dedup.c:4 counts=10000+10000 avgs=400/400 slower=10000 scale=2.00
+; The pair a kilobyte apart is not merged, so it is reported on no such line.
+; DUMP-NOT: [Prefetch] dedup in apart
+
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
 target triple = "aarch64-unknown-linux-gnu"
 

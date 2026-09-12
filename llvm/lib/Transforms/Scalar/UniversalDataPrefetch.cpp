@@ -2795,6 +2795,34 @@ void UniversalDataPrefetch::dedupCacheLines(
             Slower.SourceCounts[I] * Merged.Count / Slower.Count;
       Merged.TlbWalkCount = Slower.TlbWalkCount * Merged.Count / Slower.Count;
     }
+    // What the surviving candidate reports from here on is the merged entry, so
+    // without this the two counts that went into it are not recoverable from a
+    // dump -- and how small the slower one was is the whole question about the
+    // restatement above. `slower=` is the count whose distribution was kept and
+    // `scale=` is what it was multiplied by; a small count with a large scale is
+    // one access being spoken of as several.
+    if (PrefetchVerboseDump) {
+      std::string Line;
+      raw_string_ostream OS(Line);
+      OS << "[Prefetch] dedup in " << F.getName() << " for ";
+      if (const DebugLoc &DL = C.Load->getDebugLoc())
+        OS << DL->getFilename() << ":" << DL->getLine();
+      else
+        OS << "<no debug location>";
+      OS << " into ";
+      if (const DebugLoc &DL = Covered->Load->getDebugLoc())
+        OS << DL->getFilename() << ":" << DL->getLine();
+      else
+        OS << "<no debug location>";
+      OS << " counts=" << Covered->Profile.Count << "+" << C.Profile.Count
+         << " avgs=" << Covered->Profile.AvgLatency << "/"
+         << C.Profile.AvgLatency << " slower=" << Slower.Count << " scale="
+         << format("%.2f", Slower.Count ? (double)Merged.Count / Slower.Count
+                                        : 0.0)
+         << "\n";
+      errs() << Line;
+    }
+
     Covered->Profile = Merged;
     ++NumSkippedSameCacheLine;
 
