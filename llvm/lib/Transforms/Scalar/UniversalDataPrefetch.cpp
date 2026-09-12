@@ -657,6 +657,14 @@ static cl::opt<bool> PrefetchProfileTripCount(
              "callee's. Off leaves such a loop's trip count unknown, which "
              "the pass reads as long enough to fetch ahead in."));
 
+static cl::opt<unsigned> PrefetchMaxCredibleTripCount(
+    "prefetch-max-credible-trip-count", cl::init(1u << 20), cl::Hidden,
+    cl::desc("Largest constant maximum trip count still read as a bound on the "
+             "loop. SCEV bounds a loop counting an int to a runtime value by "
+             "the range of the int, and such a bound describes the counter "
+             "rather than the loop; past this it is discarded and the trip "
+             "count is taken to be unknown."));
+
 /// Whether a load stalls on memory long enough when it stalls, and often
 /// enough, to be worth fetching for.
 ///
@@ -1110,7 +1118,7 @@ public:
   ///
   /// One line, built whole and written once, because an LTO link has a backend
   /// thread per module and interleaves anything written in pieces.
-  void reportInsertion(const PrefetchCandidate &C) const;
+  void reportInsertion(const PrefetchCandidate &C, const PlacementDecision &P);
 
   /// Drop what the last module's scan found. An LTO link compiles one module
   /// per backend thread and destroys it before the next, so the cache has to
@@ -1927,8 +1935,31 @@ unsigned UniversalDataPrefetch::profileTripCount(Loop *L) {
   return (unsigned)std::max<uint64_t>(1, PerIteration / PerEntry);
 }
 
+/// SCEV's constant trip count, where there is one that says something about the
+/// loop rather than about the width of its counter.
+///
+/// getSmallConstantMaxTripCount answers with an upper bound, and for a loop
+/// counting an int up to a value it was handed the only bound to be had comes
+/// from the range of that int: 2147483647. It arrives as a number like any
+/// other, and everything downstream reads a number as a measurement -- so the
+/// loop is taken for one that runs two billion times, no distance is ever too
+/// far for it, and the profile is not asked because the question looks
+/// answered. Which of the two happens turns on nothing but the width of the
+/// counter: at 32 bits the bound fits in an unsigned and is returned, at 64 it
+/// does not and zero comes back instead. That is not a distinction between
+/// loops.
+///
+/// So: the exact count wherever SCEV has one, and a maximum only while it stays
+/// small enough to be a statement about this loop.
+static unsigned constantTripCount(ScalarEvolution &SE, Loop *L) {
+  if (unsigned Exact = SE.getSmallConstantTripCount(L))
+    return Exact;
+  unsigned Max = SE.getSmallConstantMaxTripCount(L);
+  return Max <= PrefetchMaxCredibleTripCount ? Max : 0;
+}
+
 unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
-  unsigned Known = SE->getSmallConstantMaxTripCount(L);
+  unsigned Known = constantTripCount(*SE, L);
 
   // SCEV answers only for a loop counting to a constant, which leaves out the
   // loop counting to a value it was handed -- most of them. The branch profile
@@ -6398,7 +6429,8 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 // Main entry point
 // ============================================================================
 
-void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C) const {
+void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C,
+                                            const PlacementDecision &Plc) {
   if (!PrefetchVerboseDump)
     return;
 
@@ -6437,7 +6469,16 @@ void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C) const {
      << " exposed="
      << format("%.1f", PrefetchIncludeL2
                            ? exposedStallWithL2(P, L1LatencyCycles)
-                           : P.exposedStall(L1LatencyCycles))
+                           : P.exposedStall(L1LatencyCycles));
+  // What the distance was set to, and what was known about the loop when it was
+  // set. A distance that reached the cap was asked for more lead than the cap
+  // allows; where the trip count is unknown as well, nothing said the loop has
+  // even that many iterations to give.
+  OS << " dist=" << Plc.Distance;
+  if (Plc.DataDistance)
+    OS << " datadist=" << Plc.DataDistance;
+  OS << " iter=" << Plc.IterTime
+     << " trip=" << (Plc.TargetLoop ? estimateTripCount(Plc.TargetLoop) : 0)
      << "\n";
   errs() << Line;
 }
@@ -6595,7 +6636,7 @@ bool UniversalDataPrefetch::run() {
     if (generateCode(C, P)) {
       chargeBudget(countHotPathInsts(P.TargetLoop) - Before);
       Changed = true;
-      reportInsertion(C);
+      reportInsertion(C, P);
     }
   }
 
