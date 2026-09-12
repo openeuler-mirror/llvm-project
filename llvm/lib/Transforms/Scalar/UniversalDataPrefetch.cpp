@@ -1128,6 +1128,8 @@ public:
   ///
   /// One line, built whole and written once, because an LTO link has a backend
   /// thread per module and interleaves anything written in pieces.
+  void reportCandidateFields(raw_ostream &OS, const PrefetchCandidate &C);
+  void reportCandidate(const PrefetchCandidate &C);
   void reportInsertion(const PrefetchCandidate &C, const PlacementDecision &P);
 
   /// Drop what the last module's scan found. An LTO link compiles one module
@@ -6476,15 +6478,13 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 // Main entry point
 // ============================================================================
 
-void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C,
-                                            const PlacementDecision &Plc) {
-  if (!PrefetchVerboseDump)
-    return;
-
+/// Everything about a candidate that does not depend on where it was placed:
+/// which load it is, which layer found it, and what the profile says about it.
+/// Shared so that a candidate and the placement it may or may not become are
+/// reported on the same key and can be matched up.
+void UniversalDataPrefetch::reportCandidateFields(raw_ostream &OS,
+                                                  const PrefetchCandidate &C) {
   const LoadProfileEntry &P = C.Profile;
-  std::string Line;
-  raw_string_ostream OS(Line);
-  OS << "[Prefetch] placed in " << F.getName() << " for ";
   if (const DebugLoc &DL = C.Load->getDebugLoc())
     OS << DL->getFilename() << ":" << DL->getLine();
   else
@@ -6517,6 +6517,34 @@ void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C,
      << format("%.1f", PrefetchIncludeL2
                            ? exposedStallWithL2(P, L1LatencyCycles)
                            : P.exposedStall(L1LatencyCycles));
+}
+
+/// A candidate, as identified, before anything has been decided about it.
+///
+/// Only placements were reported, so a verbose build said what the pass did and
+/// nothing about what it turned away. Which of the two is the interesting one
+/// depends on the question: widening coverage needs the refusals, and the
+/// refusals are these lines minus the placed ones, matched on the key above.
+void UniversalDataPrefetch::reportCandidate(const PrefetchCandidate &C) {
+  if (!PrefetchVerboseDump)
+    return;
+  std::string Line;
+  raw_string_ostream OS(Line);
+  OS << "[Prefetch] candidate in " << F.getName() << " for ";
+  reportCandidateFields(OS, C);
+  OS << "\n";
+  errs() << Line;
+}
+
+void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C,
+                                            const PlacementDecision &Plc) {
+  if (!PrefetchVerboseDump)
+    return;
+
+  std::string Line;
+  raw_string_ostream OS(Line);
+  OS << "[Prefetch] placed in " << F.getName() << " for ";
+  reportCandidateFields(OS, C);
   // What the distance was set to, and what was known about the loop when it was
   // set. A distance that reached the cap was asked for more lead than the cap
   // allows; where the trip count is unknown as well, nothing said the loop has
@@ -6525,8 +6553,14 @@ void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C,
   if (Plc.DataDistance)
     OS << " datadist=" << Plc.DataDistance;
   OS << " iter=" << Plc.IterTime
-     << " trip=" << (Plc.TargetLoop ? estimateTripCount(Plc.TargetLoop) : 0)
-     << "\n";
+     << " trip=" << (Plc.TargetLoop ? estimateTripCount(Plc.TargetLoop) : 0);
+  // Which loop it went in. Several loops in one function can inline the same
+  // comparison and so report the same file and line, and without this they read
+  // as one load prefetched several times -- omnetpp's findGateDesc has three
+  // such loops, and that is exactly how it was misread.
+  if (Plc.TargetLoop)
+    OS << " loop=" << Plc.TargetLoop->getHeader()->getName();
+  OS << "\n";
   errs() << Line;
 }
 
@@ -6577,6 +6611,7 @@ bool UniversalDataPrefetch::run() {
   for (auto &C : Candidates) {
     LLVM_DEBUG(dbgs() << "\n[UniversalPrefetch] Processing candidate: "
                       << *C.Load << "\n");
+    reportCandidate(C);
 
     // Step 2: For Layer 2 (cross-function), try partial inlining.
     // Clone the safe address computation from the callee, offset the IV
