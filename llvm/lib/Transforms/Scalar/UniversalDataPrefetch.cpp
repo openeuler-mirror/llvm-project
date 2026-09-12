@@ -676,6 +676,14 @@ static cl::opt<bool> PrefetchCappedDistanceNeedsTripCount(
              "may run twice, leaves the address clamp fetching the same last "
              "element on every iteration."));
 
+static cl::opt<bool> PrefetchRingRoundUpNeedsTripCount(
+    "prefetch-ring-round-up-needs-trip-count", cl::init(false), cl::Hidden,
+    cl::desc("Round a ring buffer's distance down rather than up when nothing "
+             "bounds the loop's trip count. Rounding up to a power of two can "
+             "very nearly double the lead time, which is only worth having if "
+             "the loop is long enough to reach it; rounding down keeps the "
+             "power of two and only costs coverage."));
+
 static cl::opt<unsigned> PrefetchMaxCredibleTripCount(
     "prefetch-max-credible-trip-count", cl::init(1u << 20), cl::Hidden,
     cl::desc("Largest constant maximum trip count still read as a bound on the "
@@ -4951,7 +4959,14 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
       // past what the trip count leaves covered. Shrinking instead only
       // costs coverage, which isProfitable rechecks.
       unsigned TripCount = estimateTripCount(C.L);
-      bool GrowthFits = Up <= MaxAhead && (!TripCount || Up < TripCount);
+      // Rounding up can very nearly double the lead time -- 140 becomes 256 --
+      // and that is only worth having if the loop runs long enough to reach
+      // it. An unknown trip count is no evidence that it does, so under
+      // PrefetchRingRoundUpNeedsTripCount it rounds down instead. Either way
+      // the ring stays a power of two, and shrinking costs only coverage,
+      // which isProfitable rechecks.
+      bool GrowthFits = Up <= MaxAhead && (!TripCount || Up < TripCount) &&
+                        (TripCount || !PrefetchRingRoundUpNeedsTripCount);
       unsigned Before = n;
       n = GrowthFits ? Up : (1u << Log2_32(n));
       LLVM_DEBUG(dbgs() << "  Ring buffer: distance " << Before
