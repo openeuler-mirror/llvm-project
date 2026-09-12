@@ -559,6 +559,17 @@ static cl::opt<float> PrefetchMinExposedStall(
              "stall it seldom has. The default is the cost of an L1 hit: below "
              "that, the fetch is worth less than the access it stands in for."));
 
+static cl::opt<unsigned> PrefetchMinProfileCount(
+    "prefetch-min-profile-count", cl::init(0), cl::Hidden,
+    cl::desc("Skip a load whose profile entry holds fewer than this many "
+             "samples. Everything the model asks of an entry -- which level it "
+             "reached, how long it waited, how often it walked -- is a "
+             "proportion of its samples, and a proportion of one sample is "
+             "either 0 or 1. Such an entry does not say the load is slow; it "
+             "says one access was, and every shape the model can read off it "
+             "is at full confidence. Zero, the default, keeps today's "
+             "behaviour of admitting any nonzero count."));
+
 static cl::opt<bool> PrefetchIncludeL2(
     "prefetch-include-l2", cl::init(false), cl::Hidden,
     cl::desc("Include L2 misses in the slow-share calculation. By default "
@@ -861,6 +872,12 @@ static bool isTranslationBound(const LoadProfileEntry &P) {
 
 static bool isDelinquentLoad(const LoadProfileEntry &P) {
   if (!P.Count)
+    return false;
+  // Below the floor the entry is one or two accesses, and the questions asked
+  // of it next -- was it slow, how slow, was it the walk -- are each a share of
+  // that. A single DRAM sample answers all of them at 1.000, which is not the
+  // load's behaviour but the only value the arithmetic can return.
+  if (P.Count < PrefetchMinProfileCount)
     return false;
   if (isTranslationBound(P))
     return false;
