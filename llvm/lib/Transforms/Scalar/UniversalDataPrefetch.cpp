@@ -657,6 +657,14 @@ static cl::opt<bool> PrefetchProfileTripCount(
              "callee's. Off leaves such a loop's trip count unknown, which "
              "the pass reads as long enough to fetch ahead in."));
 
+static cl::opt<bool> PrefetchCappedDistanceNeedsTripCount(
+    "prefetch-capped-distance-needs-trip-count", cl::init(false), cl::Hidden,
+    cl::desc("Refuse a load whose distance came out past "
+             "-prefetch-max-iterations-ahead in a loop whose trip count is "
+             "unknown. Asking for more lead than the cap allows, in a loop that "
+             "may run twice, leaves the address clamp fetching the same last "
+             "element on every iteration."));
+
 static cl::opt<unsigned> PrefetchMaxCredibleTripCount(
     "prefetch-max-credible-trip-count", cl::init(1u << 20), cl::Hidden,
     cl::desc("Largest constant maximum trip count still read as a bound on the "
@@ -1227,6 +1235,7 @@ private:
   unsigned estimateTripCount(Loop *L);
   unsigned profileTripCount(Loop *L);
   bool fitDistanceToTripCount(Loop *L, unsigned &Distance);
+  bool distanceWithinReach(Loop *L, unsigned Raw);
   bool strideCoveredByHardware(int64_t StrideBytes) const;
   bool promoteToEnclosingLoop(const PrefetchCandidate &C,
                               const SCEVAddRecExpr *AddRec,
@@ -2004,6 +2013,35 @@ unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
   return Known;
 }
 
+/// Whether a distance the profile asked for, and the cap cut back, is one this
+/// loop can be believed to supply.
+///
+/// Reaching the cap means more lead time was asked for than the point where the
+/// line fetched is expected to have been evicted again before it is read --
+/// PrefetchMaxIterationsAhead is that point, and the cap keeps the prefetch
+/// rather than dropping it because in a long loop some lead is better than
+/// none. Where nothing says how far the loop runs, that argument is gone and
+/// two unknowns are left holding the distance up: a latency that asked for more
+/// than any distance can cover, which for these profiles is usually the single
+/// worst sample slowLatency() clamps to when the slow share is a few percent,
+/// and a trip count that may be two. The cost is not in doubt -- a slice with a
+/// load in it has its address clamped to the loop bound for safety, and in a
+/// loop shorter than the distance that clamp holds it at the bound, so every
+/// iteration re-reads and re-fetches the same last element. omnetpp's gate-name
+/// search is three such loops.
+bool UniversalDataPrefetch::distanceWithinReach(Loop *L, unsigned Raw) {
+  if (!PrefetchCappedDistanceNeedsTripCount ||
+      Raw <= PrefetchMaxIterationsAhead)
+    return true;
+  if (estimateTripCount(L))
+    return true;
+  LLVM_DEBUG(dbgs() << "  Distance " << Raw << " is past the cap of "
+                    << PrefetchMaxIterationsAhead
+                    << " and nothing bounds the trip count, skipping\n");
+  ++NumSkippedDistance;
+  return false;
+}
+
 bool UniversalDataPrefetch::fitDistanceToTripCount(Loop *L,
                                                    unsigned &Distance) {
   unsigned TripCount = estimateTripCount(L);
@@ -2108,6 +2146,8 @@ bool UniversalDataPrefetch::promoteToEnclosingLoop(const PrefetchCandidate &C,
   if (!OuterIterTime)
     return false;
   unsigned Distance = latencyInIterations(C.Profile, OuterIterTime);
+  if (!distanceWithinReach(Outer, Distance))
+    return false;
   if (Distance > PrefetchMaxIterationsAhead)
     Distance = PrefetchMaxIterationsAhead;
   if (!fitDistanceToTripCount(Outer, Distance))
@@ -4815,6 +4855,8 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   unsigned n = latencyInIterations(*TargetProfile, IterTime);
 
   unsigned MaxAhead = PrefetchMaxIterationsAhead;
+  if (!distanceWithinReach(C.L, n))
+    return false;
   if (n > MaxAhead) {
     LLVM_DEBUG(dbgs() << "  Data distance " << n << " capped at " << MaxAhead
                       << "\n");
@@ -4951,6 +4993,9 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
     unsigned Distance = latencyInIterations(C.Profile, IterTime);
     LLVM_DEBUG(dbgs() << "  [findPlacement] Distance=" << Distance << "\n");
+
+    if (!distanceWithinReach(C.L, Distance))
+      return P;
 
     if (Distance > PrefetchMaxIterationsAhead) {
       LLVM_DEBUG(dbgs() << "  [findPlacement] Distance " << Distance
@@ -6561,6 +6606,8 @@ bool UniversalDataPrefetch::run() {
         continue;
       }
       unsigned Distance = latencyInIterations(C.Profile, IterTime);
+      if (!distanceWithinReach(C.L, Distance))
+        continue;
       if (Distance > PrefetchMaxIterationsAhead) {
         LLVM_DEBUG(dbgs() << "  Layer 2: distance " << Distance << " capped at "
                           << PrefetchMaxIterationsAhead << "\n");
