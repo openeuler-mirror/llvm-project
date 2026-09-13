@@ -1,0 +1,1546 @@
+# UniversalDataPrefetch 性能优化任务书（bug 修复后现状）
+
+> **⚠️ 2024-09-08 实验更新（本文档 §1-§3 的数据已被以下结论部分修正，见文末"最新实验结论"）**：
+> 1. **502 已转正**：null-arm 修复（d788f67）后 3×3 交错样本确认 +1.3%（base 中位 5.97 vs upf 6.05，修复前 −5.0%）
+> 2. **profile 层级数据曾大面积失效**：旧 profgen 解码下 99.96% 样本 data-source level 为 unknown（L1%=0、DRAM%=0、平均延迟 22-31 周期——全是假象）；新 profgen（05a6a19b）解码后 unknown≈0.03%，延迟恢复真实值（43-306 周期）。**所有旧 .afdo 的层级数据不可信，做模型类改动前必须重采**
+> 3. **520 −2.7% 是真实的**（base 4 样本中位 2.60 vs upf 5 样本中位 2.53，分布仅边缘重叠）
+> 4. **502 top-n 扫描**（25/100/400/全量=6.15/6.20/6.31/6.34）：无"毒药档"，收益分散在长尾；插入分布在 ~400 个 gcc 源文件（tree.c 78、df-scan.c 56、tree-vrp.c 45…），无单一热点
+> 5. 523 上轮 +3.7% 为 base 侧噪声（本轮 base 自己快了 4.6%）；531/557 单样本 −18%/−15% 也是噪声（复测 ±0.5%）。**<3% 的单样本结论一律复测**
+
+---
+
+> 前置：三个崩溃/退化 bug 已修复并验证（见 `universal-prefetcher-issues.md`，commit efbb9533..257ebe57）。
+> 本文档描述**修复后的性能现状**，并给出进一步优化的实验切入点。所有路径可直接使用。
+
+---
+
+## 0. 环境（同前一份文档，简述）
+
+- pass 源码：`/home/lzy/llvm-project`（分支 `feature/universal-prefetcher-dev20`），主文件 `llvm/lib/Transforms/Scalar/UniversalDataPrefetch.cpp`
+- 已部署工具链：`/home/lzy/llvm-project/oe_llvm20`（commit 257ebe57 构建，与源码树同源）
+- 验证新改动：`cd /home/lzy/llvm-project/build_relase && make clang lld opt -j32`，然后
+  `runcpu … --define llvm_root=/home/lzy/llvm-project/build_relase …` 直接切换，无需重装
+- SPEC：`/home/lzy/speccpu2017`，`. ./shrc` 后用 `runcpu`；A/B 配置 `config/aarch64-llvm20-upf.cfg`
+- 机器：aarch64 鲲鹏 384 核，**无 SVE**（non-faulting-load 路径不可用，走 fallback）
+
+---
+
+## 1. 当前状态总表（ref 尺寸、单拷贝、串行 A/B）
+
+参数含义：**default** = 仅 `-prefetch-verbose-dump` + profile 文件（pass 全默认阈值：min-latency=50、miss-density=0.09）；**loose** = 追加 `-prefetch-max-miss-density=0 -prefetch-min-latency=15`。
+
+| 子项 | base rate | upf rate | Δ | 插入数¹ | 当前参数 |
+|---|---|---|---|---|---|
+| 500.perlbench_r | 4.33 | 4.27 | **−1.4%** | 111 | default |
+| 500.perlbench_r | 4.33 | 3.86/3.89 | **−10%** | 311 | loose |
+| 502.gcc_r | 6.23 | 5.92 | **−5.0%** | 588 | default |
+| 502.gcc_r | 6.23 | 5.85 | −6.1% | 1208 | loose |
+| 505.mcf_r | 4.12 | 4.03 | −2.2% | 8 | loose |
+| 520.omnetpp_r | ~2.60² | 2.53–2.56 | ≈持平 | 50 | loose + 稳态 profile |
+| 523.xalancbmk_r | 4.81 | **4.99** | **+3.7%** | 111 | loose |
+| 525.x264_r | 12.00 | 12.10 | +0.8% | 119 | loose |
+| 531.deepsjeng_r | 4.47 | 4.50 | +0.7% | 1 | loose |
+| 541.leela_r | 4.43 | 4.43 | 0 | 0³ | loose |
+| 557.xz_r | 2.67 | 2.64 | −1.1% | 1 | loose |
+| **geomean** | ~4.58⁴ | ~4.48 | **≈ −1.5%** | | |
+
+¹ pass 净插入数（已扣除 525/541 源码自带的 `__builtin_prefetch`：base 二进制 13/9 条；502/500 的 base 二进制为 0 条）
+² 520 base 三次采样 2.62/2.63/2.56（`result/CPU2017.076/.099/.100`）；`.097` 里的 1.94 是离群值
+³ upf 的 541 二进制连 base 自带的 9 条 builtin 预取都消失了——pass 开启后 builtin 交互异常，见 §2.5
+⁴ base geomean 按修正后的 520≈2.6 估算；`result/CPU2017.097` 文件里的 4.43 含离群值，不可直接引用
+
+**结论：修复后无崩溃、无大幅退化，但整体仍约 −1.5%。523 是唯一稳定正收益；500/502 插入为净负收益且参数敏感。**
+
+---
+
+## 2. 各子项现状与机会（按优先级）
+
+### 2.1 502.gcc_r（−5.0%，588 条插入，最大负收益）
+
+- gcc_r 的 profile 有 5.6 万条负载（2755 条 lat≥50），pass 在默认阈值下插了 588 条仍 −5%
+- 工作负载特征：编译器大表（token/哈希表）随机访问为主——很多候选可能是**真随机 gather**（预取无效，插了白插还占预算），或 HW prefetcher 已覆盖的流
+- 排查方法（二分定位负收益插入）：
+  1. `-prefetch-top-n=N` 从 10/20/50/100 递增跑 ref（每次重编约 1 分钟 + ref 约 4 分钟），观察 rate-vs-N 曲线，找出收益拐点
+  2. 用 `upf_logs/502.gcc_r.prefetch_dump.txt`（profiled loads 按函数分布）+ `upf_logs/502.gcc_r.cpugcc_r.locations.txt`（最终落点）挑出插入最密的函数，逐函数加黑名单/白名单验证
+  3. 检查这些候选的 **source 分布**：profile 里 src={L1,L2,L3,DRAM} 与 tlbwalk 字段——若大量 tlbwalk，预取方向就错了（该做的是 huge page 或 TLB 预取而非 data prefetch）
+- 代码侧检查点：502 的插入是否大量落在 partial-inline 克隆切片上（`-prefetch-partial-inline-threshold=50`）——克隆体本身加大 icache/分支压力
+
+### 2.2 500.perlbench_r（default −1.4% / loose −10%，参数极敏感）
+
+- 关键数据：min-latency 15→50，插入 311→111，性能 −10%→−1.4% —— 说明**低延迟档候选全是毒药**
+- 值得注意：**修复前**旧 pass default（190 条）曾 +1.2%；修复后 default（111 条）−1.4%。写入窗口拒绝 + 成本模型修复改变了候选集合——如果追 500 的收益，可对比新旧候选集差异（dump 文件在 git 历史里可复现）
+- 建议：跑 25 档（当前配置改 `-prefetch-min-latency=25` 重编重跑，~6 分钟/轮），并试 `-prefetch-top-n=20/50` 限流
+- runops 主循环（`Perl_pp_runops` 系列）是插入手数敏感区，dump 里看哪些函数占了大部分插入
+
+### 2.3 520.omnetpp_r（已持平；曾 −40%）
+
+- 稳态 profile（启动后等 60s 再采 30s，1.5M 样本）已使插入点从 cPacket::dup/sendDelayed 转移到 string 析构等路径，退化消除
+- 剩余机会：base 三次采样方差大（2.56–2.63，±1.5%），需 2-3 样本才能分辨 <2% 的变化；可试 `-prefetch-distance-factor` 1.0/1.5/2.0 三档
+- **方法论教训（应进收益模型）**：启动期 10s 采样的 profile 把预取引向构造/析构热路径造成 −40%——pass 是否应该对"profile 时间窗口 ≠ 稳态"有防御？至少 issue 文档已记录；代码侧暂无对策
+
+### 2.4 523.xalancbmk_r（+3.7%，唯一正收益）
+
+- **先搞清为什么赢**：插入点集中在哪（`upf_logs/523.xalancbmk_r.cpuxalan_r.locations.txt`）、对应的 profile 形状（高 DRAM 占比 + 低 tlbwalk？）、循环形状（流式 or 链式）——把成功模式提炼成对 502/500 的启发式（例如：候选 load 的 src 分布 DRAM 占比 > X% 才插）
+- 顺带验证 50 档是否更好
+
+### 2.5 541.leela_r（零插入 + builtin 消失异常）
+
+- delinquent load 在未导入被调用者中（ThinLTO 跨模块已知局限）。链接期显式导入可解：
+  ```bash
+  -Wl,-mllvm,-thinlto-workload-def=<json映射> -Wl,-mllvm,-avail-extern-to-local
+  ```
+  需先从 profile/dump 确定调用者/被调用者对再写 json
+- **bug 疑点**：upf 的 541 二进制 prfm=0，而 base 有 9 条（源码自带 builtin）——pass 开启后 builtin 预取被吞掉了。查 pass/管道对既有 `llvm.prefetch` 内建的处理（是否被 UniversalPrefetchAnnotation/Prefetch pass 删除或替换后未回填）
+
+### 2.6 低优先：505/531/557（1–8 条插入，噪声级）
+
+样本量太小，无需单独优化；若 geomean 要抠极限，505 试 default 档即可。
+
+---
+
+## 3. 建议实验顺序（性价比排序）
+
+1. **502 二分**（top-n 递增）→ 定位负收益插入的函数/路径类别 → 在 pass 里加启发式拒绝（如 DRAM 占比门槛、tlbwalk 门槛、流式循环跳过）。502 占 −5%，修复一半就是 +2.5%
+2. **500 分档**（25 档 + top-n 限流）→ 预期回到 ±0~+1%
+3. **523 归因** → 提炼成功启发式 → 反哺 502/500
+4. **541 builtin 吞噬 bug**（正确性，量小）
+5. **541 跨模块导入**（功能补全）
+6. 全套回归：`llvm/test/Transforms/UniversalDataPrefetch/`（当前 85/85）+ lit 全套（9945/9945），新增启发式必须带先失败后通过的 lit 测试
+
+---
+
+## 4. 实验方法论（重要，踩过的坑）
+
+- **迭代速度**：改 pass 后只需重链受影响子项（pass 在 LTO backend）：
+  ```bash
+  cd /home/lzy/llvm-project/build_relase && make clang lld -j64
+  cd /home/lzy/speccpu2017 && . ./shrc
+  find benchspec/CPU/502.gcc_r -name "*upf_opt*" -exec rm -rf {} +   # 必须清，SPEC 有不可靠的 up-to-date 缓存
+  runcpu --config aarch64-llvm20-upf.cfg --define upf --define llvm_root=/home/lzy/llvm-project/build_relase \
+         --define build_ncpus=384 --tune base -a build 502.gcc_r
+  runcpu --config aarch64-llvm20-upf.cfg --define upf --define llvm_root=/home/lzy/llvm-project/build_relase \
+         --size ref --copies 1 --tune base 502.gcc_r          # ~4 分钟
+  ```
+- **噪声**：单拷贝 ref 的 run-to-run 噪声约 ±1–3%；**520 必须采 2-3 个样本**；<2% 的结论需要复测
+- **公平性**：A/B 两侧必须同轮串行跑（共享内存带宽，禁止并行）；两侧工具链版本必须一致
+- **数预取**：`llvm-objdump -d <bin> | grep --text -cE 'prfm|prfum'`（ugrep + NUL 陷阱，必须 --text；prfum 也是 pass 编码）
+- **pass 决策日志**：链接期 `-Wl,-mllvm,-prefetch-verbose-dump` → 输出在 `benchspec/.../build_base_upf_opt.0000/make.out`（多 exe 子项如 525 是 `make.<exe>.out`）
+- **不要用** `-fprofile-sample-use`（会引入 sample-PGO 内联/layout 混淆归因）；profile 只走 `-mllvm -prefetch-profile-file=`
+
+---
+
+## 5. 工件索引
+
+| 文件 | 内容 |
+|---|---|
+| `config/aarch64-llvm20-upf.cfg` | 当前配置：500/502=default，其余=loose（改参数直接编辑对应子项的 LDCFLAGS/LDCXXFLAGS 行尾追加 `-Wl,-mllvm,-prefetch-…`） |
+| `upf_profiles/*.afdo` | SPE load profile（500/502/… 为 10s 窗口；520 为稳态 30s 窗口） |
+| `upf_logs/*.prefetch_dump.txt` | pass 决策日志（每函数 profiled loads） |
+| `upf_logs/*.locations.txt` | 当前归档二进制的 prfm 落点（函数@file:line）⚠️ 注意 500/502 是 default 档、其余是 loose 档 |
+| `upf_bins/{base,upf}/` | 二进制归档（upf 侧 500/502=default 档、其余=loose 档） |
+| `result/CPU2017.097` | 新工具链 base（520 行是离群值） |
+| `result/CPU2017.098` | 新工具链 upf loose 全套 |
+| `result/CPU2017.099/.100` | 520 base/upf 复测样本 |
+| `result/CPU2017.102` | 500/502 upf default 档 |
+| `upf_report.sh <base.txt> <upf.txt>` | 对比表（输出有重复行，自行 sort -u） |
+| `universal-prefetcher-issues.md` | 三大 bug 的根因与修复记录（回归排查时参考） |
+
+## 6. 参考基线（修复前后对比，防回归）
+
+| 子项 | 修复前 upf | 修复后 upf（同参数） |
+|---|---|---|
+| 502 default | 必崩（770 条） | 5.92，588 条 |
+| 502 loose | 必崩（1463 条） | 5.85，1208 条 |
+| 500 loose | 链接期 lld 断言 | 3.87，311 条 |
+| 520 loose+旧profile | 1.56（−40%） | 2.53–2.56（新 profile 后） |
+| 523 loose | 4.89（−3.0%） | 4.99（+3.7%）——修复同时改善了该子项的选择质量 |
+
+---
+
+## 7. 最新实验结论（2024-09-08，null-arm 修复 d788f67 之后）
+
+### 7.1 502 收益归因（任务 1 完成）
+
+**top-n 扫描**（`upf_sweep502.sh <N>`，每点 = 重编 + ref 单样本）：
+
+| N | prfm | rate | 对照 base 6.27 |
+|---|---|---|---|
+| 25 | 387 | 6.15 | −1.9% |
+| 100 | 519 | 6.20 | −1.1% |
+| 400 | 536 | 6.31 | +0.6% |
+| 全量 | 540 | 6.34 | **+1.1%** |
+| 全量（3×3 中位） | 540 | 6.05 | base 中位 5.97 → **+1.3%** |
+
+- **无"毒药档"**：曲线单调上行，收益分散在长尾候选（与 500 的"低延迟档全毒"形态完全不同）
+- 插入分布极广（~400 个文件），单函数最多 7 条——没有可一击泛化的"黄金函数"
+- **真正的瓶颈是 profile 质量**：旧 profgen 解码下 502 的 137.9 万条样本 99.96% level=unknown，pass 拿到的 src 分布基本为空（L1%=0、DRAM%=0、平均延迟 22-31 周期不真实）。新 profgen（05a6a19b）解码后 unknown≈0.03%、延迟 43-306 周期、L1/L2/L3/DRAM 分布完整
+- 用新 profile 重插（536 条）后 502 单样本 6.10——与旧 profile 分布重叠，**性能未变，但成本模型的输入从垃圾变成了真实数据**（这是后续所有模型类优化的前提）
+- 泛化建议：**先重采全部子项 profile（新 profgen）再谈模型调优**；重采时保持 raw perf.data + 记录 buildid 对应的 run 目录，转换用 `perf buildid-list` 取路径
+
+### 7.2 520 判定（任务 2 完成）
+
+| | 样本 | 中位 | 均值 |
+|---|---|---|---|
+| base | 2.62/2.63/2.56/2.59 | 2.60 | 2.60 |
+| upf | 2.53/2.56/2.49/2.56/2.39 | 2.53 | 2.51 |
+
+**−2.7% 真实**（中位数口径；分布仅边缘重叠）。50 条插入在 omnetpp 上是小幅净负——旧 −40% 已由稳态 profile 消除，残余成本可能来自 string 析构路径的插入（`upf_logs/520.omnetpp_r.omnetpp_r.locations.txt`），建议对 520 试 default 档（50 条→更少）或关掉该子项插入
+
+### 7.3 全量重采后 A/B（新 profgen profile + d788f67，2024-09-08）
+
+新 profile（unknown≈0，lat≥50 样本量普涨，502 2755→3782）重建后插入数变化：502 784、523 192、500 135、541 7、531 0。
+
+**串行全量 A/B（result .153/.154）出现系统性漂移**：geomean −2.2%，但零插入的 531 对照组也 −2.7%——两侧相隔 ~50 分钟的环境漂移 ±2-3% 污染全部对比。**逐子项交错配对复测（upf_pairs.sh）**：
+
+| 子项 | base | upf | 配对Δ | 串行轮Δ | 结论 |
+|---|---|---|---|---|---|
+| 523 | 4.96 | 5.01 | **+1.0%** | −6.8%✗漂移 | 新 profile 下转正 |
+| 557 | 2.62 | 2.62 | 0 | −4.5%✗漂移 | 2 条插入无影响 |
+| 500 | 4.29 | 4.31 | **+0.5%** | −2.3%✗漂移 | 历史最好成绩 |
+| 502 | （3×3）5.97→6.05 | | **+1.3%** | | 双方法一致 |
+| 520 | 2.60（n=4） | 2.53（n=5） | **−2.7%** | | 唯一真实退化 |
+
+**最终判定（仅采信配对/多样本数据）**：502 +1.1~1.3%、523 +1.0%、525 +0.8~1.7%（两轮独立正）、500 +0.5%、557/531/541 ≈0、**520 −2.7%（唯一真实退化）**。全套 geomean ≈ **+0.5%**。
+
+**方法论定论**：串行分侧 A/B 在本机有 ±2-3% 漂移，一律用 `upf_pairs.sh` 交错配对；<3% 单样本结论必须复测。
+
+### 7.4 三个遗留项确认结果（2024-09-08）
+
+**① 520 残余退化——确认并已处置**：
+- 参数无法挽救：default 档插入集不变（44 条，候选延迟本来就 ≥50）；top-n=10 也不变（44 条全部源自最热 10 条负载的多次放置）；配对实测 −1.5%（与历史 −2.7% 一致方向）
+- **根因特征**：520 的热负载 avg_lat 73.9 周期、**tlbwalk 占 18%**（523 赢家：lat 33.9、tlbwalk 2.1%）——候选是 **TLB walk 主导**，prfm 数据预取救不了页表遍历
+- **处置**：配置中已摘除 520 的 pass 段（跑 base 等价物，注释保留在 `config/aarch64-llvm20-upf.cfg`）；**给 pass 的模型建议：把 tlbwalk 占延迟预算的比例作为拒绝特征**（tlbwalk 数据就在 profile 里）
+
+**② 502/523/525 正收益归因——完成特征提炼**：
+- 各子项 top 热负载形态（新 profgen 解码后）：
+  - 523（+1.0%）：top50 avg_lat=33.0，L1 88.3%，tlbwalk 2.1% —— 低延迟 L1 密集
+  - 502（+1.1~1.3%）：全档 avg_lat 22-31，L2 主导 8-27%，tlbwalk 1.2-1.9%，**DRAM≈0** —— 收益来自长尾流式循环（gcse/bitmap/tree 操作，见 locations）
+  - 525（+0.8~1.7%）：83 条，两轮独立为正
+  - 520（−2.7%）：top50 avg_lat=73.9，**tlbwalk 18.0%** —— 反例特征
+- **可提炼的赢家/输家判别特征：tlbwalk 占比（负信号）、DRAM 占比（本机热负载普遍 ≈0，说明真正的 DRAM 受限负载在冷尾，pass 排名上不去——这解释了整体只有 ~+0.5% 的天花板）**
+- 建议 pass 侧实验：①tlbwalk 拒绝阈值；②把候选排名从 count×latency 改为 count×(DRAM 延迟分量)，或对 L1/L2 命中为主的候选降权
+
+**③ 541 builtin 吞噬——现象确认，机制待查**：
+- base 二进制 9 条 builtin：`_Vector_impl_data` 8 条 + `_Rb_tree_header` 1 条（leela 源码的 vector 迭代预取）
+- upf 二进制 7 条：`__destroy<KoState*>` 6 条 + `~KoState` 1 条 —— **全部是 pass 插入，9 条 builtin 无一存活**
+- 性能影响 0%（4.44=4.44），但机制需要查：pass 开启为何导致既有 `llvm.prefetch` 全部消失（怀疑 annotation pass 挂 `!load_prof` 元数据后改变了后续向量化/展开决策，或 pass 对已有 prefetch 的处理有删除路径）——`llvm/test/Transforms/UniversalDataPrefetch/` 下可加"已有 builtin prefetch 在 pass 开启后保留"的 lit 测试
+
+### 7.5 下一步（更新）
+
+1. **520 残余 −2.7%**：50 条插入（string 析构路径为主）净负，试 default 档或对 520 禁插/限 top-n——这是当前唯一确定的负收益点
+2. 502（784 条）/523（192 条）在真实层级数据下的 +1% 量级收益已可归因：用 `upf_logs/*.locations.txt` 对比新旧 profile 的插入点差异（523 新增了哪些函数），提炼"真层级数据下的赢家特征"
+3. 541 builtin 吞噬排查（upf 7 条 vs base 9 条 builtin 的交互）
+4. 525 连续两轮 +1~2% 但插入数从 119→83，同样值得归因
+
+---
+
+## 8. tlbwalk 拒绝启发式：实测证伪（2026-09-09）
+
+按 §7.4 ① 的建议在 pass 里实现了 tlbwalk 拒绝特征，**实测证伪，未合入默认路径**。记录于此以免重蹈。
+
+### 8.1 实现与离线预测
+
+`isDelinquentLoad` 前置一个谓词 `isTranslationBound`：`tlbWalkShare > 0.15 && tlbWalkShare > cacheSlowShare`（两个条件缺一不可——只用绝对阈值会误伤 523 的 `ValueVectorOf::size`，它 tlb 19.7% 但 L3 39.5%）。新开关 `-prefetch-max-tlbwalk-share`（默认 0.15，设 1.0 关闭）。
+
+离线用 `upf_profiles/*.afdo` 复刻模型后预测：该规则拒掉 520 top10 中的 5 条、502/523 top10 各 0 条。
+
+### 8.2 实测：预测完全落空
+
+同一工具链、`tlbshare=1.0` 侧精确复现归档计数（784/44/192），确认无混淆变量。
+
+| 子项 | OFF(1.0) | ON(0.15) | Δ |
+|---|---|---|---|
+| 502 | 784 | 739 | −45 |
+| **520** | 44 | **43** | **−1** |
+| **523** | 192 | **118** | **−74** |
+
+523 配对复测（rebuild + run 交错，runtime 越低越好）：
+
+| 轮 | OFF | ON |
+|---|---|---|
+| 0 | 220 | 214 |
+| 1 | 213 | 231 |
+| 2 | 214 | 217 |
+| 3 | 211 | 214 |
+| **中位** | **213.5** | **215.5**（ON 慢 0.9%） |
+
+4 对里 3 对 ON 更慢。**无收益证据**。
+
+### 8.3 根因：§7.4 的归因犯了集合错误
+
+§7.4 说"520 的热负载 tlbwalk 占 18%，候选是 TLB walk 主导"。但**"profile 里 top50 最热的 load"和"pass 实际插预取的 load"是两个几乎不相交的集合**——本节和 §7.4 都在前一个集合上做统计，然后把结论套到后一个集合上。
+
+直接查 `llvm-symbolizer` 解出的真实落点：
+
+- **520 的 44 条插入**集中在 gate 名字查找族：`cModule::gateDesc`(cmodule.cc:396) 16 条、`findGateDesc` 3 条、`gateBaseId`/`findGate`/`hasGate`/`addGate`/`setGateSize` 各 2 条，加 `cPacket` 拷贝/析构 8 条。**不含**任何 §7.4 点名的 `cGate::deliver`/`isTerminated`（那些是热但没被插预取的 accessor）。所以 tlbwalk 规则动不了 520，符合预期之外但符合事实。
+- **523 丢掉的 74 条**集中在 `XMLReader::getName/getQName/getSpaces/skipSpaces/skippedChar/peekString/handleEOL` —— xalancbmk 的 XML 扫描热循环，正是 §7.2/§7.4 归因的赢家来源。查这些 load 的 profile：`peekNextChar@6` tlb=31.4% **cache=0.0%**、`endElement@12` tlb=61.1% cache=0.0%、`getReaderNum@2` tlb=16.4% cache=0.0%。
+
+**即 523 的赢家预取本身就是 tlbwalk 驱动的**（cache 占比为 0，唯一让它们进入候选的就是页表遍历份额）。这也符合硬件事实：AArch64 的 `prfm PLD` 会做地址翻译并填 TLB，本来就能掩盖 page walk。§7.4"prfm 数据预取救不了页表遍历"的物理判断不成立。
+
+### 8.4 520 的新线索（未验证）
+
+查 520 实际插入点对应的 profile 条目，共同形态是**平均延迟低、样本量小、靠 `slowLatency` 从极小的 slow share 反推出巨大延迟**：
+
+| load | cnt | avg | 反推 slow | cache% |
+|---|---|---|---|---|
+| `gateDesc@2` | 1406 | 9 | 343 | 0.4% |
+| `findGateDesc@13` | 960 | 52 | 671 | 5.3% |
+| `cModule::gate(char*,int)@64926` | 686 | 76 | 775 | 1.3% |
+| `sendDelayed@50` | 908 | 118 | 832 | 0.4% |
+
+对照 523 赢家 `stringLen@10.1` cnt=**669412**、502 赢家 `bitmap_ior_into` cnt=10519。
+
+即：一条平均 9 周期（L1 命中）、只有 1406 个样本的 load，因为 0.4% 的尾部样本碰上大 `MaxLat`，被 `slowLatency` 反推成 343 周期而入选，然后在 `gateDesc` 的 16 个内联副本里各插一条。`PrefetchMinExposedStall` 默认只有 4 周期，拦不住。
+
+**下一个值得试的杠杆是样本量/尾部重构的置信度，而不是 tlbwalk。** 但必须吸取本节教训：**任何新启发式在实现前，先用 `llvm-symbolizer` 解出真实落点、再查那批 load 的 profile 形态**，不要在 profile top-N 上做统计。
+
+### 8.5 复现工具
+
+- `/tmp/upfab/locs.sh BINARY` — 解出 prfm 落点（`llvm-objdump` 地址需加 `0x` 前缀喂给 `llvm-symbolizer`）
+- `/tmp/upfab/pair_tlb.sh BENCH N` — 同一 pass 两种参数的 rebuild+run 交错配对
+- `config/aarch64-llvm20-upf.cfg` 已参数化 `%{tlbshare}`（默认 0.15），`--define tlbshare=1.0` 关闭
+
+---
+
+## 9. 520 根因确认：trip count，不是 profile（2026-09-10）
+
+§8.4 的猜测（"靠稀疏尾部样本反推入选"）**也被证伪**。这次先给 pass 加了权威工具再下结论。
+
+### 9.1 新工具：每条插入的决策记录
+
+`-prefetch-verbose-dump` 现在在每条预取真正生成后打印一行（`reportInsertion`），含被预取 load 的 file:line、所属函数、layer，以及 count / avg / max / 各层级占比 / tlbwalk / cachemiss / slowlat / exposed。整行一次写出，避免 ThinLTO 多后端线程交错。
+
+```bash
+cat benchspec/CPU/<b>/build/build_base_upf_opt.0000/make*.out | grep --text '^\[Prefetch\] placed in'
+```
+
+**这是 §8 教训的工具化**：不要再从 profile top-N 反推 pass 行为。
+
+### 9.2 真实插入点的 profile 形态：520 全面优于赢家
+
+| 子项 | N | count p10/中位/p90 | avg 中位 | slowlat 中位 | exposed 中位 | tlbwalk | cachemiss |
+|---|---|---|---|---|---|---|---|
+| **520 输** | 41 | 936 / 1161 / 1790 | 52 | 680 | 35.4 | 0.059 | 0.018 |
+| 523 赢 | 127 | 8 / 168 / 234558 | 26 | 136 | 18.7 | **0.105** | 0.004 |
+| 502 赢 | 447 | 3 / 106 / 536 | 29 | 227 | 12.9 | 0.056 | 0.008 |
+
+520 的插入点样本量最高、延迟最高、exposed stall 最高、tlbwalk 最低——**每一个 profile 维度都比赢家更"该预取"**。§8.4 的方向完全反了（它猜 520 样本稀疏，实际 p10=936 而赢家 p10 只有 3–8）。
+
+扇出复制也不是判别特征：520 有 79% 的插入来自扇出>1 的 load，但 502（赢家）也有 66%，max 扇出 30。
+
+### 9.3 根因：短循环 + trip count 不可知
+
+520 的 41 条里 37 条是 `layer=chain`，其中 **27 条是同两个 load 被复制进 13–14 个调用者**，都在 `cModule::findGateDesc`：
+
+```c
+for (int i=0; i<descvSize; i++) {                                    // cmodule.cc:370
+    const cGate::Desc *desc = descv + i;                             // :372 ← 被预取
+    if (desc->namep && strcmp(desc->namep->name.c_str(), gatename)==0) // opp_string.h:75 ← 被预取
+```
+
+**按名字线性搜索 gate 描述符数组。omnetpp 模型里模块通常只有 2–8 个 gate**，循环跑几次就退出，预取的 `descv[i+n]` 永远等不到消费者；地址计算 + prfm 是纯开销，且被复制进 14 个调用者，每次消息发送都要付。
+
+pass 侧的机制（`UniversalDataPrefetch.cpp`）：
+
+```cpp
+unsigned estimateTripCount(Loop *L) {
+  unsigned Known = SE->getSmallConstantMaxTripCount(L);   // descvSize 是运行时字段 → 0
+  if (!Preheader || !L->getHeader()->getParent()->hasProfileData())
+    return Known;                                          // ← 这里就返回 0 了
+  ... BFI 比值 ...
+}
+bool fitDistanceToTripCount(Loop *L, unsigned &Distance) {
+  unsigned TripCount = estimateTripCount(L);
+  if (!TripCount || TripCount > Distance) return true;     // 未知 = 当作足够长，全距离放行
+```
+
+**关键：本项目全程不用 `-fprofile-sample-use`（§4，为避免 sample-PGO 内联/layout 混淆归因），所以 `hasProfileData()` 对每个函数都是假，`estimateTripCount` 里的 BFI 分支在整个测量活动中是死代码。** 于是所有 SCEV 界不住的循环一律按"足够长"放行。
+
+这解释了为什么所有基于 profile 的假设都失败：**判别特征是 trip count，而 SecLoadProfile 里没有 trip count，pass 也没在用它推 trip count**。523/502 的未知 trip count 循环（XML 缓冲扫描、bitmap 字循环）真的很长，乐观默认对它们是对的；520 的恰好只有 4 次。
+
+### 9.4 下一步（有依据的）
+
+1. **让 pass 从自己的 profile 推 trip count**。`.afdo` 里已有函数体的逐行样本（`llvm-profdata show --sample` 的 `Samples collected in the function's body`），循环头所在行与循环外行的样本比就是平均 trip count 的估计。这条路不需要 `-fprofile-sample-use`，不引入 sample-PGO 的混淆。
+2. 兜底：`fitDistanceToTripCount` 对"trip count 完全不可知 + layer=chain + 同一 load 扇出到多个调用者"这一组合改为拒绝或大幅缩短距离——520 的 27 条正好落在这个交集里，而 523 扇出最大的那条只有 count=37（无关紧要），502 的高扇出条目 count=3。
+3. 验证仍按 §8.5：改完先看 `placed in` 记录确认动的是预期那批，再 `upf_pairs.sh` 配对复测。
+
+---
+
+## 10. profile trip-count 估计：实现并实测（2026-09-10）
+
+§9.4 建议的"用 profile 推 trip count"已实现。**§9.4 的第一版方案（循环头/循环外**行样本**比）不可行**——`.afdo` 的 body samples 与 load profile 条目逐字相同，是访存采样数不是执行次数，preheader 没有 load 就没有条目。
+
+可行的形式：SPE 按访存操作定速采样，所以 `!load_prof` 的 `Count` 正比于该 load 的动态执行次数。分子取循环体内被标注 load 的最大 Count，分母取**支配 preheader 的**循环外 load 的最大 Count，比值即平均 trip count。全部数据已在元数据里，不需要 `-fprofile-sample-use`，不扰动内联/layout。
+
+开关 `-prefetch-profile-trip-count`（`UniversalDataPrefetch::profileTripCount`）。
+
+### 10.1 估计器本身是准的
+
+| 函数 | 分母（循环外） | 分子（循环内） | 估计 trip |
+|---|---|---|---|
+| 520 `findGateDesc` | 867（line 363） | 960（line 372） | **1** |
+| 523 `XMLString::stringLen` | 28997（off 2.1） | 669412（off 10.1） | **23** |
+
+分母必须限定"支配 preheader"：`findGateDesc` 的 offset 33（line 392 的 `}`，4564 个样本）是 DebugLoc 漂移的产物，不支配 preheader，否则会把估计压到 0.2。
+
+### 10.2 但没打到目标，且净负
+
+| 子项 | prfm OFF → ON | 配对复测（3 轮） |
+|---|---|---|
+| 502 | 784 → 674 | **中性**（中位 232→231s，rate 6.09→6.13） |
+| 523 | 192 → 183 | **−1.8%**（3/3 轮更慢，rate 4.88→4.77） |
+| **520** | 44 → **44** | 未动 |
+
+**关键教训：520 的 27 条 `layer=chain` 预取绕过了 trip count 检查。** Direction A 把预取放在**调用者**的调用点，`fitDistanceToTripCount` 问的是调用者的循环，不是被调用者里那个真正短的循环（`C.L` 对 Layer 3 候选是 nullptr）。所以估计器对 `findGateDesc` 算出 trip=1 是对的，但那个数字根本没参与 Direction A 的决策——只有 `findGateDesc` 内部那 2 条 `layer=loop` 被拒掉了。
+
+502 少插 110 条而性能不变，说明这批预取本来就既不帮忙也不碍事；523 少插 9 条却稳定慢 1.8%，说明被拒的那批（`XMLString::equals` 在 `DOMConfigurationImpl` 各调用点的 chain 预取）是在挣钱的。
+
+**默认关**（`cl::init(false)`，cfg 里 `%{tripcount}` 默认 false）。
+
+### 10.3 尚未验证的下一步
+
+520 唯一没被触碰过的杠杆：**让 Direction A 查被调用者所在循环的 trip count**。`findGateDesc` 的 trip=1 已经算得出来，只是没被送到 Layer 3 的决策路径上。这是第一个直接瞄准 520 那 27 条的方案（前三个都不是）。仍须按 §8.5 验证：先看 `placed in` 记录确认动的正是那 27 条，再配对复测。
+
+---
+
+## 11. 测量方法论失效：本机 A/B 一直没有绑核（2026-09-10）
+
+**本节推翻的不是某一个启发式，而是 §7 之后所有 <5% 的结论，包括 §8 和 §10 判定的两个"负收益"。**
+
+### 11.1 怎么发现的
+
+追 520 的 −2.7% 时做了一个三臂对照：`base` / `upf 但把 -prefetch-min-latency 调到 100000 使其一条不插` / `upf 正常 44 条`。三轮结果（runtime，越低越好）：
+
+| 轮 | base | upf 0 插入 | upf 44 条 |
+|---|---|---|---|
+| 1 | 505 | 511 | 506 |
+| 2 | 503 | 505 | 568 |
+| 3 | 500 | 510 | 513 |
+| 中位 | 503 | **510** | 513 |
+
+"pass 跑了但一条不插"比 base 慢 1.4%，三轮方向一致。于是去比二进制——
+
+```bash
+llvm-objdump -d --no-show-raw-insn BIN | sed -E 's/\.llvm\.[0-9]+//g'
+```
+
+**两份 `.text` 逐指令完全相同**（309493 条指令，唯一差异是内部符号的 `.llvm.<hash>` 后缀，它由构建目录名派生，`upf_base` vs `upf_opt`）。同一份代码测出 503 vs 510。
+
+再做同一份二进制放进 A/B 两槽位的对照：**504 vs 590**。
+
+同一份代码的全部实测值：500 / 503 / 504 / 505 / 505 / 510 / 511 / 590 —— **跨度 18%**。
+
+### 11.2 根因：4 NUMA node + 零绑定
+
+```
+Socket(s): 2     NUMA node(s): 4     CPU(s): 384 (SMT2)
+node distances:  10 15 20 20 / 15 10 20 20 / 20 20 10 15 / 20 20 15 10
+```
+
+`config/aarch64-llvm20-upf.cfg` 里**没有任何 `submit` / `numactl` / `taskset`**。单拷贝 ref 跑在哪个 node、内存首次触碰落在哪个 node、中途会不会被调度器迁到另一个 socket，全部随机。跨 socket 访存距离是本地的 2 倍。
+
+而 §12 刚测出 **520 是全套最 DRAM 受限的子项**（1.81% 样本到内存，是 523 的 10 倍、502 的 17 倍）——它对 NUMA 落点最敏感，也正是本项目噪声最大、结论翻来覆去的那个子项。这不是巧合。
+
+### 11.3 被污染的结论清单
+
+固定顺序"A 先跑 B 后跑"叠加这种噪声，会系统性地惩罚后跑的那一侧。本项目所有配对测量都是这个顺序，包括：
+
+| 结论 | 出处 | 顺序 | 需要重做 |
+|---|---|---|---|
+| 520 −2.7%「唯一真实退化」 | §7.2（n=4/5） | base 先 | **是** |
+| tlbwalk 拒绝 −1.8% | §8.2（3/4 轮） | OFF 先 | **是** |
+| trip-count −1.8% | §10.2（3/3 轮） | OFF 先 | **是** |
+| 520 Layer3 关掉更慢 | §12 二分 | true 先 | **是** |
+| 523 +1.0% / 502 +1.1~1.3% / 500 +0.5% / 525 +0.8~1.7% | §7.3 | — | **是** |
+
+§7.3 其实已经出现过警告信号：「零插入的 531 对照组也 −2.7%」。当时归因为"环境漂移"并改用交错配对，但**交错配对并不能消除 NUMA 落点随机性**，只是把它从轮间搬到了轮内。
+
+### 11.4 处置
+
+配置里加上（`--define nobind` 可关掉回到旧行为）：
+
+```
+intrate:
+    copies            = %{rate_copies}
+%ifndef %{numanode}
+%   define  numanode 0
+%endif
+%ifndef %{nobind}
+    submit            = numactl --cpunodebind=%{numanode} --membind=%{numanode} $command
+%endif
+```
+
+生效验证：`benchspec/CPU/<b>/run/run_base_refrate_*/speccmds.cmd` 里应出现 `numactl --cpunodebind=0 --membind=0`。
+
+### 11.5 新的测量纪律
+
+1. **任何 A/B 之前，先跑同一份二进制的对照**，确认噪声底噪低于待测效应。这一步本项目从未做过，代价是四个错误结论。
+2. 判定"两个构建不同"之前，先比 `.text`：`llvm-objdump -d --no-show-raw-insn | sed -E 's/\.llvm\.[0-9]+//g'`。相同就不用测。
+3. 固定顺序的配对有顺序偏差，噪声大时会伪装成效应。要么 ABBA 交替，要么随机化。
+4. 绑核后重新建立噪声底噪，再决定多少样本量够用。
+
+### 11.6 绑核前后的噪声底噪（实测，同一份二进制）
+
+`numactl` 本机没装，改用 `taskset -c 0-95` 绑到 node0 的 96 个核，内存靠 first-touch 落到本 node。
+
+⚠️ CPU 列表必须**内联写死**：SPEC 的 `%define` 会把 `0-95` 当算术求值成 `-95`，
+`taskset -c -95` 让每次运行秒退（报告里 runtime 显示 0.00xxx 秒）。
+
+| | n | 样本（秒） | 中位 | 极差 | 标准差 |
+|---|---|---|---|---|---|
+| 不绑核 | 8 | 500 503 504 505 505 510 511 **590** | 505 | **90（18.0%）** | 28.2 |
+| 绑核 | 5 | 503 505 506 508 517 | 506 | **14（2.8%）** | 4.9 |
+
+**绑核把噪声底噪从 18% 压到 2.8%。但 2.8% 仍然大于本项目追的绝大多数效应（1~2%）。**
+
+直接后果：**n=3~5 的配对测量支撑不了任何小于 ~3% 的结论。** §7 之后所有 ±1~2% 的
+数字（520 −2.7%、523 +1.0%、502 +1.1~1.3%、500 +0.5%、tlbwalk −1.8%、
+trip-count −1.8%）都在噪声底噪之内，一个都不成立。
+
+下一步要么把样本量提到能压住 2.8%（同侧 n≥10 取中位），要么继续降底噪
+（关 SMT、锁频、绑到单个 core cluster、多拷贝取总吞吐）。在底噪降到待测效应
+以下之前，继续调 pass 是在拟合噪声。
+
+### 11.7 绑单核后的噪声底噪（2026-09-11）
+
+跑的都是单拷贝单线程，所以绑**一个逻辑核**就够，且取最大号——低号核上系统活动多，高号核安静。383 在 node3（288-383），SMT 兄弟是 382，内存靠 first-touch 落到 node3。
+
+```
+%ifndef %{nobind}
+    submit            = taskset -c 383 $command
+%endif
+```
+
+同一份二进制重复跑（520.omnetpp_r）：
+
+| 配置 | n | 中位 | 极差 | 标准差 | **CV** |
+|---|---|---|---|---|---|
+| 不绑核 | 8 | 505 | 90（18.0%） | 28.2 | **5.58%** |
+| 绑 96 核（0-95） | 5 | 506 | 14（2.8%） | 4.9 | 0.96% |
+| **绑单核（383）** | 8 | 507 | **10（2.0%）** | 3.4 | **0.67%** |
+
+**CV 5.58% → 0.67%，8 倍改善。每侧 n=5 取中位时可分辨约 1.2% 的差异。**
+
+绑单核样本序列 `511 505 506 507 504 507 512 514` 还说明两件事：
+
+- **首次运行偏慢**（511，冷页缓存）——每组测量丢弃第一次
+- **末尾轻微上漂**（512、514，热漂移）——固定顺序 A-then-B 会系统性惩罚后跑的一侧，必须 **ABBA 交替**
+
+### 11.8 当前测量纪律（结论）
+
+1. 配置里已绑 `taskset -c 383`（`--define nobind` 关掉）
+2. 每组测量丢弃第一次运行
+3. ABBA 交替，不用固定的 A-then-B
+4. 每侧 n≥5，取中位数
+5. 小于 1.2% 的差异不下结论
+6. 换基准/换机器要重新测底噪——本节的数字只对 520 + 这台机器成立
+
+### 11.9 换机器之后重测底噪：配对区间半宽 1.99%（2026-09-13）
+
+工程迁到了另一台机器，11.8 第 6 条要求重测。同一份二进制两个槽位，520.omnetpp_r，丢弃预热，n=5（`control3.sh`）：
+
+```
+round      slotA      slotB       diff     diff%
+1            495        500         -5    -1.01%
+2            490        487          3    +0.61%
+3            490        492         -2    -0.41%
+4            475        492        -17    -3.58%
+5            493        492          1    +0.20%
+
+slotA median 490, slotB median 492
+paired -0.82% (positive = slotA slower)  95%CI [-2.81%, +1.18%]
+2/5 rounds slotA slower; largest single-round spread -3.47%
+```
+
+**要读的是半宽 1.99%，不是点估计 −0.82%。** 两件事各自说明为什么：
+
+- 点估计不可信的原因是协议。`control3.sh` 固定先跑 slotA 再跑 slotB，于是"一对里第一次运行"的所有效应（页缓存、频率爬升）全部落在 slotA 上，表现为偏置。而真正在用的 `upf_ab.sh` 是 ABBA 交替的，这类效应会抵消。用比被测协议更严的协议去量底噪，量出来的是被测协议不会有的偏置。这条已经写进新的 `control4.sh`（ABBA 同二进制对照），502 的队列用的是它。
+- 半宽可信，因为它就是同一份二进制在同一个配对统计下产生的离散度，而所有结论都是用这个统计得出的。
+
+**它说明什么，以及不说明什么。** 11.7 在**旧**机器上按"中位数 + CV"算出"n=5 可分辨 1.2%"；**这台**机器按配对区间算是 **1.99%**。round 4 的 slotA=475 是单次运行偏快 3.5%，比 11.7 记录的"极差 2.0%"整整宽一倍——这台机器的单次跨度本身更大，不是配对统计的问题。
+
+它**不**推翻旧机器上已有的任何数字：一台机器的对照不能否证另一台机器的测量。它说的是**往后**的事——§14.1 的两个锚点（−1.06%、−1.75%）都落在 1.99% 以内，所以在这台机器上按 n=5 去复现它们、或者去测同一档量级的新旋钮，都会落在底噪里。同时值得记一笔：旧机器只量过中位数口径的底噪，从没跑过配对口径的同二进制对照，所以 §12、§13.2、§14.1 的那些 CI 都只有 5 个配对差这一个离散度来源，没有独立参照。
+
+**由此定的规矩：** 这一档（~1%）的效应在 n=5 上量不出来，要么把 n 提上去，要么换更便宜的子项。502.gcc_r 一次约 230 s（520 约 490 s），所以新的旋钮 A/B 全部先在 502 上跑，n 给到 8–10；`run_queue_mincount.sh` 就是按这个排的。
+
+### 11.10 两个把一整轮测量悄悄作废的陷阱（2026-09-13，实际踩到）
+
+**一、`runcpu` 每次调用都重读 config，所以运行中改 config 会改掉剩下的轮次。** `upf_ab.sh` / `control*.sh` 的每一次运行都是一次独立的 `runcpu`，config 不是启动时读一次就完了。在一轮测量进行中往 config 里加旋钮，加进去的那一刻就作用于这一轮剩下的所有运行。
+
+**二、未知的 `-mllvm` 旗标不是警告，是一次失败的链接——而失败的链接会让那一侧继续用上一次的可执行文件。** 这是上面那条为什么严重：
+
+```
+ld.lld: error: -mllvm: ld.lld: Unknown command line argument '-prefetch-min-profile-count=0'.
+ld.lld: error: -mllvm: ld.lld: Unknown command line argument '-prefetch-allow-line-zero-profile=false'.
+...
+Build Complete
+runcpu finished at 2026-09-13 05:04:58; 3 total seconds elapsed
+```
+
+`ignore_errors = 1` 让 runcpu 打完 `Build Complete` 正常退出，返回码是 0，upf 侧因此没有可执行文件。坏的不是"取不到数"——`upf_ab.sh` 的 `one()` 取的是 `ls -t result/*.refrate.txt | head -1`，那一次运行不产生新的结果文件，于是它取到**上一次 base 运行**的文件，把 base 的数字当成 upf 的报了出来（日志里 `# warm-up (discarded): base=482 B=482`，两边同一个数）。**两侧因此看起来完全相同，读起来像一个干净的"无差异"结论。**
+
+这一次还带出第三件事：`one()` 里的 runcpu 没带 `-a run`，SPEC 的默认动作**会按需重建**。所以 config 一改好，下一次运行就顺手把缺的 `upf_opt` 建了出来（exe 时间戳 05:21），后面几轮的 B 侧其实是有效的——同一份日志里既有作废的轮次也有有效的轮次，逐轮核对结果文件的时间戳才分得开。`upf_tools/results/run_trip520.VOID.md` 记的就是这份核对。
+
+**处置：这两个旗标在 config 里不给默认值**，只有 `--define` 给了才发出去，没给时链接行和这两个旋钮存在之前逐字符一样：
+
+```
+%ifdef %{mincount}
+%   define  mincountflag -Wl,-mllvm,-prefetch-min-profile-count=%{mincount}
+%else
+%   define  mincountflag -Wl,-mllvm,-prefetch-verbose-dump
+%endif
+```
+
+关掉的那一侧必须展开成**某个合法旗标**而不是空串——这个预处理器不保证空 `%define` 的行为。`-prefetch-verbose-dump` 本来就在全部 9 条 upf 链接行上，写两遍什么都不改变。这样一来，比 `%{llvm_root}` 里那个编译器更新的旋钮，默认路径上永远不会被发出去。
+
+**由此加进纪律（补 §11.8）：**
+
+7. 有测量在跑的时候不要改 config、不要改正在执行的脚本（bash 是边读边执行的）、**也不要在别的核上编译**——绑核只隔离了 CPU，内存带宽和 LLC 是共享的。同一晚在 0–95 核上跑一次 64 路 ninja，重叠的那一轮 base 运行就废了
+8. 新加的 `-mllvm` 旗标在 config 里一律 `%ifdef` 保护，不给默认值
+9. A/B 的每一侧都要确认可执行文件的时间戳是这一轮建的；`ignore_errors = 1` 下链接失败不会让 runcpu 退非零
+10. `one()` 这类取结果的函数必须要求"结果文件比这次运行新"，否则一次没跑成的运行会把上一次的数字报出来。`control4.sh` / `pair_knob.sh` 已加（返回 `NORESULT`），`paired.py` 会显式丢弃并报出这种轮次；`upf_ab.sh` 还没改
+
+---
+
+## 12. 绑核后重测基线：结论反转（2026-09-11）
+
+用 `upf_ab.sh`（绑单核 383 + 丢弃预热 + ABBA 交替 + 每侧 n=5）重测 base vs upf：
+
+| 子项 | base（5 次） | upf（5 次） | 配对Δ | 95%CI | 同向 | 判定 | §7.3 旧值 |
+|---|---|---|---|---|---|---|---|
+| 520.omnetpp_r | 506 497 490 504 504 | 515 510 501 506 513 | **−1.75%** | [−2.77%, −0.72%] | 5/5 慢 | **退化成立** | −2.7% |
+| 523.xalancbmk_r | 209 208 210 207 210 | 212 212 211 210 212 | **−1.24%** | [−1.92%, −0.57%] | 5/5 慢 | **退化成立** | **+1.0%** ← 方向反了 |
+| 502.gcc_r | 222 224 223 223 221 | 223 223 223 224 225 | −0.45% | [−1.49%, +0.59%] | 3/5 慢 | 不构成结论 | +1.1~1.3% |
+
+### 12.1 结论
+
+- **520 的退化是真的**（−1.75%，CI 不含 0，5/5 同向，ABBA 翻转顺序后依然更慢）。幅度比旧的 −2.7% 小，旧值里混着噪声。
+- **523 不是赢家，是输家**（−1.24%）。§7.3 记的 +1.0% 方向就是错的。这是本项目"唯一正收益子项"的招牌案例，现在没了。
+- **502 不构成结论**。旧的 +1.1~1.3% 落在 CI 内，看不出正负。
+
+**即当前 upf 在这三个最主要的子项上没有任何一个是正收益，两个是确定的退化。** §1 总表和 §7.3 的 geomean +0.5% 不成立。
+
+### 12.2 配对分析 vs 中位数比较
+
+§11.8 定的"小于 1.2% 不下结论"是**非配对**比较中位数的门槛，用在配对数据上过于保守：520 的中位数差只有 1.19%（会被误判为噪声），而配对分析给出 CI [−2.77%, −0.72%]，明确不含 0。
+
+原因是每轮的两次运行在时间上相邻，轮间漂移在差值里抵消。`upf_ab.sh` 已改为输出配对均值 + t 分布 95%CI + 同向轮数，判据是 **CI 是否跨过 0**，不再用固定百分比阈值。
+
+### 12.3 对已有结论的影响
+
+§8（tlbwalk）和 §10（trip-count）判负用的是被污染的数据，**两个结论都要重做**。它们各自减少插入的方向，在"upf 整体是负收益"的新图景下，含义可能完全相反——少插一点反而更接近 base。
+
+下一步应该先回答：**upf 相对 base 的退化，是插入的预取本身造成的，还是别的**。520 上已经验证过 pass 跑但零插入时 `.text` 与 base 逐指令相同（§11.1），所以对 520 而言退化确实来自那 44 条。523 需要同样验证一次。
+
+---
+
+## 13. 523 退化定位到 Layer 3（2026-09-11）
+
+### 13.1 先排除 pass 副作用
+
+523 用 `-prefetch-min-latency=100000` 构建（pass 照常跑、零插入），与 base 的 `.text`
+**逐指令完全一致**（733627 条，抹掉 `.llvm.<hash>` 后 `cmp` 无差异）。所以 −1.24%
+确实来自那 192 条预取本身。
+
+### 13.2 层级分解与实测
+
+插入数：Layer 3 = 113、Layer 2 = 45、Layer 1 = 30（全开 192，全关 30）。
+
+用 `upf_ab.sh`（绑单核 + 丢弃预热 + ABBA + n=5 配对）：
+
+| 523 配置 | prfm | 配对Δ vs base | 95%CI | 同向 | 判定 |
+|---|---|---|---|---|---|
+| upf 全开 | 192 | **−1.24%** | [−1.92%, −0.57%] | 5/5 慢 | **退化成立** |
+| **Layer 3 关** | **79** | **+0.09%** | [−1.25%, +1.44%] | 2/5 慢 | **与 base 无异** |
+| 仅 Layer 1 | 30 | −0.67% | [−1.34%, +0.01%] | 4/5 慢 | 与 base 无异（贴边） |
+
+**去掉 Layer 3 那 113 条，退化消失。** 这是本项目第一次干净地把退化定位到具体路径。
+
+注意"仅 Layer 1"（30 条）反而比"Layer 3 关"（79 条）更差一点，但两者 CI 大幅重叠，
+彼此不可区分——只有"全开 vs base"这一条 CI 不含 0。能下的结论就是 Layer 3 被牵连，
+不能据此说 Layer 2 有正收益。
+
+### 13.3 为什么这条值得追
+
+Layer 3（Direction A）在各子项的候选占比：523 = 104/127、502 = 411/447、520 = 37/41。
+**它是这个 pass 绝大多数插入的来源。** 如果它在多个子项上都是净损，那么
+"关掉 Layer 3" 本身就是一个可交付的改进，而不只是一个诊断结论。
+
+Direction A 的检查只有一条：调用点到 load 之间的指令数 ≥ `AvgLatency`
+（`UniversalDataPrefetch.cpp` 的 `findPlacement`，`C.L` 对 Layer 3 候选是 nullptr）。
+它不问被调用者的循环、不问调用点频率、也不按调用点数量摊薄收益——同一个 callee load
+会在**每一个**调用者的调用点各插一条，而 profile 的 count 是所有调用点的总和。
+520 的 27 条 `findGateDesc` 就是这么来的（§9.3）。
+
+520 的同一实验见 §14。
+
+---
+
+## 14. 520 不是 Layer 3：两个子项的退化来源不同（2026-09-11）
+
+### 14.1 实测
+
+同一套方法（绑核 383 + 丢弃预热 + ABBA + n=5 配对），B 侧 `--define layer3=false`：
+
+| 520 配置 | 插入 | 配对Δ vs base | 95%CI | 同向 | 判定 |
+|---|---|---|---|---|---|
+| upf 全开 | 41（chain 37 + loop 4） | −1.75% | [−2.77%, −0.72%] | 5/5 慢 | 退化成立 |
+| **Layer 3 关** | **4（全是 loop）** | **−1.06%** | **[−1.99%, −0.14%]** | **4/5 慢** | **退化仍然成立** |
+| 零插入（min-latency=1e5） | 0 | — | — | — | `.text` 与 base 逐指令相同（§11.1） |
+
+原始数据 `upf_tools/results/b520.log`。
+
+### 14.2 结论：把 37 条 chain 全部去掉，520 仍然慢 1.06%
+
+两条 CI 大幅重叠，所以**不能**说"关 Layer 3 让 520 好了 0.7 个点"；能说的只有一条：
+**Layer 3 不是 520 退化的必要条件。** 523 关掉 Layer 3 就回到 base（CI 含 0），520 不会。
+
+于是 §13.3 里"关掉 Layer 3 是个可交付改进"的推广**不成立**——它对 523 成立，对 520 不成立。
+两个子项的退化来源是两回事。
+
+### 14.3 520 剩下的 4 条是什么
+
+`upf_tools/results/520.omnetpp_r.placed.txt`（`reportInsertion` 的输出）里 520 的
+41 条插入是 37 chain + 4 loop，**没有一条 Layer 2**。关掉 Layer 3 之后剩的 4 条 loop 里
+有 3 条落在同一个位置：
+
+```
+placed in _ZNK7cModule12findGateDescEPKcRc for simulator/opp_string.h:75 layer=loop
+  count=1161 avg=54 max=837 src=L1:0.910/L2:0.087/L3:0.003 tlbwalk=0.059
+  cachemiss=0.003 slowlat=837.0 exposed=48.8
+```
+
+同一条 load 被插了 3 次，在 `findGateDesc` 的 gate 名字查找循环里——**正是 §9 认定的
+短 trip count 循环**。而它的 profile 形态是：91% 命中 L1、cache miss 份额 0.3%、
+`slowlat=837` 完全是 clamp 到 `MaxLatency`（单个最差样本）得到的假值（§2.3 的老问题）。
+
+即：**零插入 = base，4 条插入 = −1.06%，41 条插入 = −1.75%**。剩下那 4 条（主要是
+findGateDesc 循环里重复的 3 条）承担了 520 退化的一大半。这和 §9 的判断方向一致，
+只是当时用被污染的数据把 §10 的 trip-count 开关判负了。
+
+> **2026-09-13 附注（§11.9）**：本节两行是在旧机器上测的，**没有被推翻**。但新机器的
+> 同二进制对照（n=5）给出的配对区间半宽是 **1.99%**，单次运行跨度 3.5%——比旧机器
+> 的 2.0% 宽一倍。这两个点估计（−1.06%、−1.75%）都落在新机器这个半宽以内，所以
+> **在新机器上按 n=5 重测这两行，量不出来**。要在这台机器上复现或推进 §14 的任何
+> 一档结论，n 必须提上去（§11.9 末）。另外这两行的 CI 完全来自 5 个配对差本身——
+> 旧机器只量过中位数口径的底噪，没量过配对口径的对照，所以那两个 CI 没有独立的
+> 离散度参照。
+
+### 14.4 根因：trip count 不是"不可知"，是被一个假值顶住了（2026-09-13，已修）
+
+§9.3 和 §10 都建立在"短循环的 trip count 不可知"这个前提上。前提是错的：
+`estimateTripCount` 以为自己**知道**这些循环的 trip count，值是 **2147483647**。
+
+`getSmallConstantMaxTripCount` 返回的是上界。对"int i; i < n" 这种循环，唯一能给出的
+上界来自 int 的取值范围，于是返回 2147483647。它和一个真实测量出来的次数长得一模一样，
+下游一律当测量值用，后果是：
+
+- 任何距离都不会"超过循环长度"——`fitDistanceToTripCount` 恒不触发；
+- `promoteToEnclosingLoop` 恒不触发；
+- `profileTripCount` 挂在 `if (!Known && PrefetchProfileTripCount)` 上，`Known` 非零，
+  **`-prefetch-profile-trip-count` 对这类循环从来没被调用过**。
+
+而走到哪一支**只取决于计数器的位宽**：32 位时上界（`int` 是 2147483647，`unsigned` 是
+4294967295）放得进 `unsigned`，原样返回；64 位时放不下，返回 0，同一个循环就变成
+"完全不可知"。这不是循环之间的区别。
+
+用新加的 `trip=` 诊断在真实 .o 上统计（`upf_tools/results/dump.*.base.txt`），
+带距离的插入点里 trip > 2^20 的（实测只出现 2147483646 / 2147483647 / 4294967295
+三个值，全部是类型范围）：502 **51/75**，**520 4/4**，523 **22/25**，525 **15/26**。
+
+修法（commit `1b87505f8ef3`）：SCEV 有精确值就用精确值；只在上界小到**仍然是在描述这个
+循环**（`-prefetch-max-credible-trip-count`，默认 1<<20）时才采信上界，否则算不可知。
+默认开关下**行为完全不变**（8 个子项插入数逐条相同），它只是让后备路径可达。
+
+> §14.4 的旧版说法（"profileTripCount 因为找不到支配它的 annotated 外部 load 才失效"）
+> 是错的，已被此节替换。
+
+### 14.5 层级 / 距离 / trip count 的实际分布（2026-09-13）
+
+`dumpall.sh` 逐 .o 跑 pass 得到的分布（计数比 ThinLTO 二进制大，只看分布）：
+
+| 子项 | 总插入 | chain | 带距离的（loop/callee） | 其中 trip=0 | 其中报告距离=256 ※ | 两者都占 |
+|---|---|---|---|---|---|---|
+| 500.perlbench_r | 173 | 171 | 2 | 2 | 0 | 0 |
+| 502.gcc_r | 500 | 425 | 75 | 67 | 2 | **2** |
+| 505.mcf_r | 3 | 1 | 2 | 1 | 0 | 0 |
+| **520.omnetpp_r** | **45** | **41** | **4** | **4** | **3** | **3** |
+| 523.xalancbmk_r | 339 | 314 | 25 | 25 | 0 | 0 |
+| 525.x264_r | 80 | 54 | 26 | 15 | 0 | 0 |
+| 541.leela_r | 1 | 0 | 1 | 1 | 0 | 0 |
+| 557.xz_r | 1 | 0 | 1 | 1 | 0 | 0 |
+
+※ 报告距离=256 **不等于**撞上了 `-prefetch-max-iterations-ahead`：ring buffer 会把
+距离向上取到 2 的幂，140 也会被报成 256。实测 5 条里只有 2 条是真的超过上限，
+见 §14.6.1。
+
+两条读法：
+
+1. **Layer 3 占了 85%+**，而 chain 的 `dist=0`（插在调用点），所以整个距离/trip-count
+   的问题只涉及少数派——但这个少数派恰好就是 520 剩下的那 4 条。
+2. **"距离撞上限 + trip 不可知"是个极窄的集合**：全表只有 520 的 3 条和 502 的 2 条。
+
+### 14.6 由此得到的窄规则：撞上限的距离需要一个 trip count
+
+距离超过 `-prefetch-max-iterations-ahead` 时，pass 把它截到上限而不是丢弃，理由是
+上限本身被定义为"再远线就会在被读之前被换出"，所以它是**还拿得到的最好距离**——
+长循环里有点提前量总比没有强。
+
+循环长度不可知时这个理由不成立，撑着这条预取的只剩两个未知数：一个"任何距离都盖不住"的
+延迟（对这些 profile 来说通常就是 slow 份额只有百分之几时 `slowLatency()` clamp 到的
+那个最差单样本），和一个可能只有 2 的 trip count。代价这边则是确定的：带 load 的地址切片
+为了不 fault 会把下标 clamp 到循环上界，循环比距离短时 clamp 把地址钉在上界，
+**每次迭代都在重读、重取同一个最后元素**，外加 add/sub/icmp/select/gep 和那条依赖 load。
+520 的 findGateDesc 就是三个这样的循环，循环体只有 6 条指令。
+
+`-prefetch-capped-distance-needs-trip-count`（commit `12b5695a663f`，默认关）。
+
+lit：`capped-distance-unknown-trip.ll`（同一文件里 OFF/ON 两跑互为对照，
+把 `distanceWithinReach` 改成恒真后确认 FAIL）。
+
+**实测拿掉了多少（8 个子项逐 .o 对比 `dump.*.capon.txt` vs `dump.*.fix.txt`）**：
+
+| 子项 | 关 | 开 | 差 |
+|---|---|---|---|
+| 502.gcc_r | 500 | 499 | **−1** |
+| 520.omnetpp_r | 45 | 44 | **−1** |
+| 500 / 505 / 523 / 525 / 541 / 557 | — | — | 0 |
+
+**只有 2 条，而不是上表里"撞 256"那 5 条。** 原因值得单独记一笔（§14.6.1）。
+
+### 14.6.1 报告里的 `datadist=256` 多数不是撞上限，是 ring buffer 向上取整
+
+`tryIndirectPlacement` 在决定用 ring buffer 时会把距离向上取到 2 的幂：
+
+```cpp
+unsigned TripCount = estimateTripCount(C.L);
+bool GrowthFits = Up <= MaxAhead && (!TripCount || Up < TripCount);
+n = GrowthFits ? Up : (1u << Log2_32(n));
+```
+
+`TripCount == 0`（不可知）时 `GrowthFits` 恒真，于是 **140 被放大成 256**，报告里
+和真正撞上限的 256 长得一模一样。520 的三条 findGateDesc 全是这一类：原始距离 ≤256，
+`distanceWithinReach` 不该拦也确实没拦。被拦下的是第四条
+`MACRelayUnitNP::handleIncomingFrame`（iter=4，原始距离真的超过 256）。
+
+**于是 §14.6 的规则不是 520 的答案**：它拿掉 4 条里的 1 条，预期收益约 0.25%，
+远在配对法能分辨的范围以下，单独 A/B 没有意义（见 §11.7 底噪）。
+
+顺带一个新问题：trip count 不可知时**向上**取整等于把提前量翻倍，方向正好反了。
+不可知的时候应该向下取（128 而不是 256）。这是一条独立的待测改动。
+
+**`-prefetch-ring-round-up-needs-trip-count`（2026-09-13，已实现已测试未测量）。** 条件加在同一行上，默认关：
+
+```cpp
+bool GrowthFits = Up <= MaxAhead && (!TripCount || Up < TripCount) &&
+                  (TripCount || !PrefetchRingRoundUpNeedsTripCount);
+```
+
+测试 `llvm/test/Transforms/UniversalDataPrefetch/ring-round-up-needs-trip-count.ll`：两个函数是同一个 gather `b[a[i]]`、同一份 profile（索引 200 周期、数据 400 周期，调度器要 104 次迭代的提前量），只差循环上界——`@bounded` 数到常量 4096，`@unbounded` 数到参数。
+
+| | 默认 | 开关打开 |
+|---|---|---|
+| `@bounded`（trip=4096） | 128 | **128** |
+| `@unbounded`（trip 不可知） | 128 | **64** |
+
+`@bounded` 两侧相同这一半才是测试的要点：它说明这个开关是**对 trip count 的一个条件**，不是无条件向下取整。检查的是 `%ring_idx = and i64 %ring_counter, 127/63` 和 `%iv_advanced = add i64 %iv, 128/64` 两处——环大小和提前量是同一个数写了两遍，两者对不上就是 miscompile（读到的槽位不是 n 次迭代前写的那个）。
+
+不打补丁时的行为已用未打补丁的 `build_relase/bin/opt` 实测：两个函数默认都取到 128（`OFF` 前缀在未打补丁的二进制上通过），而 `ON` 那条 RUN 行会因为 `Unknown command line argument` 退出 1 —— **测试在不打补丁时 FAIL**。
+
+### 14.6.2 那三条 findGateDesc 要靠 trip count 才能拿掉
+
+`-prefetch-profile-trip-count=true`（现在才真正可达，见 §14.4）在 520 上
+45 → 42：拿掉 MACRelayUnitNP 和 3 条 findGateDesc 里的 2 条，剩下的那条
+`trip=0`（该 .o 里没有可用的支配 load，估计器给不出数）。
+
+代价是它同时动了 502（−24）、523（−15）、525（−8），而 523 上一次量到 −2%。
+所以下一步不是直接开它，而是先解决：**为什么同一条 load 被插 3 次**（§14.7），
+以及**能不能只在"带 clamp 的切片 + 距离远大于 profile 给出的 trip count"这个交集上
+用 profile trip count**，把附带伤害限制住。
+
+### 14.7 "同一条 load 被插了 3 次"是误读：那是三个不同的循环（已证伪）
+
+三行 `placed` 的函数名、文件行号、profile 完全相同，看上去像去重失效。不是。
+把 `cmodule.o` 跑一遍 pass 再看 `print<loops>`：
+
+```
+Loop info for function '_ZNK7cModule12findGateDescEPKcRc':
+Loop at depth 1 containing: %43<header>,%48<exiting>,%54<latch><exiting>
+Loop at depth 1 containing: %57<header>,%62<exiting>,%69<latch><exiting>
+Loop at depth 1 containing: %72<header>,%77<exiting>,%84<latch><exiting>
+```
+
+三条 `llvm.prefetch` 分别落在 %43 / %57 / %72，**一个循环一条**。
+`findGateDesc` 本来就有三个并列的线性查找循环，三条 load 都是同一个
+`opp_string.h:75`（内联进来的名字比较）的三份拷贝，所以行号一样。
+
+**假说 #8 证伪。** 代价不能靠"去重"降到三分之一——这里要付的就是三个循环的钱。
+`bitmap_ior_into`（handoff §8.3）那次是真的重复，两件事不同。
+
+诊断建议：`reportInsertion` 现在打了 `dist/iter/trip`，还应该打 TargetLoop 的 header，
+否则"同函数同行"的多条插入无法区分。
+
+### 14.8 profile trip count 到底动了哪些插入点（2026-09-13）
+
+按 (函数, 行, layer) 多重集对比 `dump.*.fix.txt` 与 `dump.*.fixtrip.txt`，
+只数**真正减少**的条目，并按是否带 `datadist=`（即是否走 `tryIndirectPlacement`
+的带 clamp 切片）分类：
+
+| 子项 | 关 | 开 | 净减 | loop/indirect | loop/plain | chain |
+|---|---|---|---|---|---|---|
+| 502.gcc_r | 493 | 470 | 25 | 21 | 3 | 1 |
+| 523.xalancbmk_r | 333 | 320 | 14 | **14** | 0 | 0 |
+| 525.x264_r | 78 | 70 | 8 | 2 | 6 | 0 |
+| **520.omnetpp_r** | **45** | **42** | **3** | **3** | 0 | 0 |
+
+结论：这个估计器几乎只作用在 **loop 层 + 带 clamp 的间接切片**上——正好是
+§14.6 论证里代价最确定的那一类。它不是一个广谱开关，收窄的空间比原先以为的小。
+
+§10.2 判它负（523 −2%）的那次测量，是在估计器**对 32 位循环根本跑不起来**的时候做的
+（§14.4），而且方法未绑核（§11.3）。该结论作废，需要重测。
+
+### 14.9 Layer 3 的闸门量错了：`InsnsBetween` 的两项都不是提前量（2026-09-13）
+
+Layer 3 / DirectionA 占全部插入的 85%+，而且恒为 `dist=0`。它**没有距离模型**，
+唯一控制它的是一道"指令间隔"闸门（`findPlacement`，DirectionA 臂）：
+
+```cpp
+    unsigned MinInsns = PrefetchCallChainMinInsns;
+    if (MinInsns == 0)
+      MinInsns = C.Profile.AvgLatency;
+
+    unsigned CallerInsns = countInsnsBefore(C.CallSite);
+    auto It = CachedInfo.FuncInsns.find(Callee);
+    unsigned CalleeInsns = (It != CachedInfo.FuncInsns.end()) ? It->second : 0;
+    unsigned InsnsBetween = CallerInsns + CalleeInsns;
+    ...
+    if (InsnsBetween < MinInsns) { ++NumSkippedDistance; return P; }
+```
+
+闸门想问的是"预取到 load 取这条 line 之前来不来得及落地"。但：
+
+1. **预取插在 call 之前**（`generatePartialInlinePrefetch` 的 `L == nullptr` 分支：
+   `Instruction *InsertPt = C.CallSite;`）。而 `countInsnsBefore` 数的是
+   **call 在自己那个基本块里前面的指令数**——这些指令在预取发出**之前**就已经跑完了，
+   一条提前量都不提供。（顺带：它连前驱块都不数，注释自己写着 "simplified"。）
+2. `CalleeInsns` 是 `precomputeDelinquentInfo` 里 `Count += BB.size()` 累出来的
+   **整个 callee 的静态指令数**，跟 load 所在的路径无关。delinquent load 落在
+   callee 入口块的函数，会被记上它永远不会进的每一条 switch 臂的指令数。
+
+两项都是**高估**，而且方向一致。这是第三次遇到同一个反模式：**一个不度量所求之物的量，
+被当成度量了它**（前两次是 §14.4 的 type-range trip count、§14.6.1 的 ring 向上取整）。
+
+诚实的量：DirectionA 的提前量是 callee 在到达 load 之前**必然**执行的指令数——
+load 所在块里它前面的指令，加上**支配** load 所在块的那些块的大小。支配块在 load 执行时
+必然已经跑过；其余块可能被跳过，记上它就是记上一段可能拿不到的提前量。循环绕回来的块
+只记一次，所以这是个**下界**——对一道"来不来得及"的闸门来说，正是该偏保守的那一侧。
+
+已实现（**未构建、未测量**）：
+
+- `countGuaranteedLeadInsns(Callee, Load)`：上面那个下界，走 callee 自己的支配树
+  （新增 `getCalleeDT`，复用已有的 `CalleeAnalysisCache`）。
+- `-prefetch-call-chain-honest-lead`（默认 **false**）：为真时用它替换 `InsnsBetween`。
+- `reportInsertion` 对 DirectionA 无条件打印 `lead=<下界>`，**与开关无关**。
+  这样**一次**构建（开关关着）就能拿到全部 chain 插入点的提前量分布，
+  阈值按实测数据定，而不是猜。
+- lit 测试 `call-chain-honest-lead.ll`：`@early` 五十一条指令的 callee，
+  其中只有两条在入口块的 delinquent load 之前；`@late` 同样的指令数但排在必经之路上。
+  关开关两条都插，开开关只剩 `@late`。
+
+⚠️ 还没有任何一个数字：既没跑 lit，也没在语料上统计 `lead=` 的分布。
+`-fsyntax-only` 通过，仅此而已。机器正在跑 §14.6.2 的测量，不能抢 CPU。
+
+### 14.10 520 剩下那四条的解剖：不是"该不该插"，是"插到哪里去了"（2026-09-13）
+
+§14.3 只记了这四条是什么。把 `dump.520.omnetpp_r.fix.txt` 的字段摊开看：
+
+```
+layer=loop count=1161 avg=54 max=837
+src=L1:0.910/L2:0.087/L3:0.003/dram:0.000/remote:0.000
+tlbwalk=0.059 cachemiss=0.003 slowlat=837.0 exposed=48.8
+dist=0 datadist=256 iter=9 trip=0        ← simulator/opp_string.h:75，三条一样
+```
+
+三件事同时成立：
+
+1. **它 91% 命中 L1，cache miss 占 0.3%，DRAM 占 0。** 按这个分布算加权延迟是
+   `0.91·4 + 0.087·15 + 0.003·50 ≈ 5.1` 周期，而 profile 的均值是 **54**。
+   分布和均值差了十倍，差额只能来自那 **5.9% 的 page walk**：
+   `0.059 × 800 ≈ 47`。也就是说这条 load 确实平均等了约 50 周期，
+   但**等的是地址翻译，不是数据**——`max=837` 那一次也是一次 walk。
+2. **`slowlat=837` 是 clamp 出来的**，取自 1161 个样本里最差的那一个。
+   `exposed = 0.059 × (837−4) = 48.8`，恰好贴着 `avg−4 = 50` 的上界，
+   所以这个数**不是**被 clamp 放大的（clamp 只会把它往下压）。
+   admission 在这里没有说谎：这条 load 平均确实有 ~50 周期可挡。
+3. **距离才是问题。** `iter=9`、`datadist=256` ⇒ 提前量 `256 × 9 = 2304` 周期，
+   而 `trip=0`（`fix` 构建，honest trip count，所以是真的未知）。
+   `opp_string.h:75` 是 gate 名字的逐字符比较，循环次数就是字符串长度，
+   量级是 10~30。**预取的地址在字符串末尾之后 256 个元素处**，
+   每次迭代都发一条，而且每条都可能踩到一个未映射的页——
+   一条为了省 page walk 插的预取，自己去走了一次野地址的 page walk。
+
+所以 §14.1 的 `layer3=false` 仍然慢 1.06%，最可能的成因不是"插错了 load"，
+而是"距离离谱"。这正是 `fitDistanceToTripCount` / §14.6 的规则该拦住的东西，
+而在 §14.4 修好之前它们全是死代码。正在跑的那轮 A/B（`layer3=false + tripcount=true`）
+测的就是这个：profile trip count 让这三条的 trip 变成有限值之后它们会被拿掉。
+
+⚠️ 第 3 点里"循环次数是 10~30"是**推断**（源码是字符串比较），没有实测计数。
+第 1、2 点是 dump 里的实测字段。
+
+### 14.11 `-prefetch-min-exposed-stall` 是一个现成的、分级的收紧旋钮（2026-09-13）
+
+`isDelinquentLoad` 的两道闸门是 `slowlat >= -prefetch-min-latency`（配置里 15）
+和 `exposed >= -prefetch-min-exposed-stall`（默认 `L1LatencyCycles = 4`）。
+第二道是唯一给"多久一次"设下界的地方，而 4 周期就是一次 L1 命中的代价——
+等于说"只要平均每次访问比 L1 命中多等一条指令的时间，就值得插一条预取"。
+
+把 `fix` 那批 dump 里每条**已插入**预取的 `exposed=` 统计出来（1142 条）：
+
+| 子项 | n | ≥4 | ≥8 | ≥12 | ≥16 | ≥20 | ≥30 | ≥50 | ≥100 |
+|---|---|---|---|---|---|---|---|---|---|
+| 500.perlbench_r | 173 | 173 | 109 | 92 | 75 | 47 | 35 | 3 | 3 |
+| 502.gcc_r | 500 | 497 | 390 | 287 | 230 | 199 | 149 | 61 | 8 |
+| 505.mcf_r | 3 | 3 | 3 | 3 | 3 | 3 | 3 | 2 | 0 |
+| 520.omnetpp_r | 45 | 45 | 42 | 41 | 36 | 32 | 26 | 8 | 7 |
+| 523.xalancbmk_r | 339 | 339 | 236 | 192 | 185 | 169 | 152 | 137 | 1 |
+| 525.x264_r | 80 | 80 | 70 | 52 | 34 | 34 | 32 | 20 | 9 |
+| 541.leela_r | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 557.xz_r | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 |
+| **合计** | **1142** | **1139** | **852** | **668** | **564** | **485** | **398** | **231** | **28** |
+| **保留比例** | | 100% | 75% | 58% | 49% | 42% | 35% | 20% | 2% |
+
+优点：**旋钮已经存在**，不需要改 pass，也不需要新的 lit 测试；
+它是单变量、分级的，正好符合 §11.5 的测量纪律。已把 `%{minexposed}`
+（默认 4，即当前行为）加到 cfg 的 9 条 upf 链接行上，可以直接
+`--define minexposed=20` 做 A/B。
+
+⚠️ 这只是**静态条数**的分布，不是收益预测。§3.2 的教训仍然有效：
+不能从插入点分布推断动态代价。它的用处是说明这个旋钮的**分辨率**够用——
+20 这一档会动到 1142 条里的 657 条，远不是一个测不出来的效应。
+
+### 14.12 profile 的键在 line 0 上会塌成一个桶，而那个桶会被当成一条 load（2026-09-13，已修）
+
+从 505.mcf_r 的覆盖率问题查起，发现的是一个跟 mcf 无关、贯穿全部 9 个 profile 的
+键值缺陷。
+
+#### 现象
+
+`treeup.o` 用 `opt -passes='universal-prefetch-annotate'` 标注出来之后，
+`update_tree` 里 **6 条不同的 load 带着同一个 `!load_prof` 节点**：
+
+```llvm
+%1  = load i64, ptr %temp.0.sink253, !dbg !88,  !load_prof !115
+%father.2238 = load ptr, ...            !dbg !88,  !load_prof !115
+%.pre        = load ptr, ...            !dbg !145, !load_prof !115
+%9  = load i64, ptr %flow,              !dbg !175, !load_prof !115
+%15 = load i64, ptr %flow85,            !dbg !217, !load_prof !115
+%20 = load i64, ptr %flow100,           !dbg !232, !load_prof !115
+!115 = !{i64 86, i64 58, i64 487, i64 79, i64 1, i64 6, i64 0, i64 0, i64 3}
+```
+
+`!88 !145 !175 !217 !232` 全都是 `!DILocation(line: 0, scope: ...)`。
+
+#### 机理
+
+键是 `FunctionSamples::getOffset(DL) = (line - subprogram_line) & 0xffff`
+（`llvm/lib/ProfileData/SampleProf.cpp:240`）。`line = 0` 不是某一行，它是
+"这条指令不对应任何源码行"——位置被丢掉或者两个位置被合并之后剩下的东西。
+代进去得到 `65536 - SPline`，**一个函数一个、所有这类指令共享的巨大 offset**。
+
+而这件事在 profile 的两侧同时发生：
+
+- **写侧**：`llvm-profgen` 按地址聚合（`Stats[Addr]`），但落盘时
+  `FS.addLoadProfile(LineOffset, Disc, Entry)` 是按键**合并**的
+  （`SampleProf.h:1149`，count 加权平均 latency、取 max 的 MaxLatency、累加 Src）。
+  DWARF 确实说 line 0——`llvm-symbolizer --obj=mcf_r_base.upf_base 0x16AF4`
+  给的是 `spec_qsort.c:0:48`，所以这不是 profgen 的 bug，是 codegen 丢了归属。
+- **读侧**：`LoadProfileAnnotator::resolve` 拿 load 自己的 `DL` 算同一个键，
+  于是**把那一个桶发给函数里每一条丢了位置的 load**。
+
+`update_tree` 的 6 条 IR load 对应写侧 6 个不同的 PC，合并成一条
+`Count=86 AvgLat=58 MaxLat=487`；然后这 86 个样本被**分别**发给 6 条 load，
+每条都按"我有 86 个样本、平均等 58 周期"被评估。
+
+#### 规模（`llvm-profdata show --sample`）
+
+识别这些桶有个麻烦：桶在 `65536 - SPline`，而 profile 里没有 subprogram 行号，
+所以固定阈值两头都判错——perlbench 的 `S_hv_auxinit` 在第 2043 行，它的桶在
+63493；而 gcc 有机器生成的文件，单个函数真能跨 18000 行（语料里最大的**真实**
+offset 就是 18223）。所以改用形状判：一个函数里，桶是远高于所有真实 offset 的
+孤立离群点，而真的很长的函数其条目是铺开的。下表用"顶端 offset 比次高的 4 倍
+还多 500 才算"，并与固定阈值 20000 互相校验——两法的样本占比差不到 0.2 个
+百分点（gcc 条目数 1516 vs 1605），所以这个量级是稳的。
+
+| 子项 | 条目数 | 样本数 | line 0 条目 | line 0 样本 | 最大单桶 | 出现在几个函数 |
+|---|---|---|---|---|---|---|
+| 500.perlbench_r | 3737 | 3198837 | 178 (4.8%) | 628764 (**19.7%**) | 540297 | 178/481 |
+| 502.gcc_r | 22454 | 1933101 | 1516 (6.8%) | 224453 (11.6%) | 10519 | 1515/4564 |
+| 505.mcf_r | 69 | 958899 | 6 (8.7%) | 186626 (**19.5%**) | 184712 | 6/9 |
+| 520.omnetpp_r | 434 | 553552 | 22 (5.1%) | 12980 (2.3%) | 2404 | 22/189 |
+| 523.xalancbmk_r | 1117 | 1480357 | 67 (6.0%) | 24563 (1.7%) | 17201 | 67/527 |
+| 525.x264_r | 1410 | 1377248 | 73 (5.2%) | 99886 (7.3%) | 22863 | 73/204 |
+| 531.deepsjeng_r | 650 | 729663 | 30 (4.6%) | 122103 (**16.7%**) | 27229 | 30/50 |
+| 541.leela_r | 321 | 983837 | 36 (11.2%) | 114503 (11.6%) | 15658 | 36/123 |
+| 557.xz_r | 150 | 333723 | 9 (6.0%) | 41675 (12.5%) | 23236 | 9/20 |
+
+`funcs` 列的分子等于 line 0 条目数，即**每个受影响的函数正好一个桶**——
+正是"一个函数一个 line 0 键"该有的样子。
+
+mcf 的那个最大桶是 `spec_qsort off=65421`，**16 个 PC 合成一条 184712 样本的条目**，
+占整个子项样本的 19.3%；`update_tree off=65506` 是 6 个 PC 合成 86 个样本。
+写侧日志（`upf_profiles/raw/*/profgen.out` 的 `[SPE]` 行）可以直接数出来：
+
+```
+spec_qsort off=65421 at 0x16AF4 lat=8 count=10930 src={10842,88,0,0,0} tlbwalk=22
+spec_qsort off=65421 at 0x16F2C lat=8 count=5208  src={5208,0,0,0,0}   tlbwalk=16
+... 共 16 条
+```
+
+#### 这不是只是难看，它真的在插预取
+
+语料里（`dump.*.base.txt`）**18 条已插入的预取是由 line 0 桶驱动的**：
+500.perlbench_r 10 条、502.gcc_r 6 条、523.xalancbmk_r 2 条。这 18 条是按
+"报告出来的 load 位置是 `:0`"筛的，然后**逐条回到 profile 里核对过条目确实是
+line 0 桶**（`S_hv_auxinit 63493`、`df_insn_refs_collect 61982`、
+`calc_idoms 65042`、`validate_arg 54597`、`scanStartTagNSERb 63425`、
+`XPathMatcher::startElement 65389`），不是只看行号猜的——因为漂移匹配
+本来是可以把一个**真实**行号的条目派给一条 line 0 的 load 的，那种情况
+不在此列，本次也没遇到。看它们长什么样：
+
+```
+placed in Perl_hv_scalar          for hv.c:0 layer=chain count=12 avg=17 exposed=4.8
+placed in Perl_hv_riter_set       for hv.c:0 layer=chain count=12 avg=17 exposed=4.8
+... perlbench 那 10 条全是同一条 load、10 个不同的 caller
+placed in fold_call_expr          for builtins.c:0 layer=chain count=4 avg=234
+    src=L3:1.000 tlbwalk=1.000 cachemiss=1.000 slowlat=234.0 exposed=230.0
+placed in fold_builtin_call_array for builtins.c:0 ... 同一条
+placed in fold_call_stmt          for builtins.c:0 ... 同一条
+placed in df_insn_refs_verify     for df-scan.c:0 layer=chain count=127 slowlat=274.0
+placed in verify_dominators       for dominance.c:0 layer=chain count=643 slowlat=379.0
+```
+
+四点值得单独记下来：
+
+1. perlbench 那 10 条是**一个** 6 样本的假条目，经 Layer 3 被 10 个 caller 各插一条。
+   `exposed=4.8` 刚好越过默认闸门 4.0。
+2. 但报告里写的是 `count=12`，而 profile 里那一条是
+   `S_hv_auxinit 63493: Count=6 AvgLat=17 MaxLat=33 TlbWalk=1`（63493 = 65536−2043）。
+   12 是怎么来的：`S_hv_auxinit` 里有**两条** line 0 load，各自都拿到了这同一个
+   6 样本的桶，然后 cache line 去重（`UniversalDataPrefetch.cpp:2771`）
+   把两者当成两次独立访问做了 `Merged.Count = 6 + 6`，`TlbWalkCount` 按比例放大到 2
+   （`tlbwalk=2/12=0.167`，和报告一致）。
+   **同一批样本被发两次，再被加起来当成两倍的访问频率。** 这是复制效应的二阶后果：
+   去重那段代码的"两条 load 的 count 可以相加"前提，只有在两条 load 的 count 确实
+   来自不同样本时才成立。
+3. `builtins.c:0` 那三条给出 `exposed=230.0`——全语料最极端的准入分数——
+   而它的源头是**一个样本**：`validate_arg 54597: Count=1 AvgLat=234 MaxLat=234
+   Src={0,0,1,0,0} TlbWalk=1`（54597 是 line 0 桶；`validate_arg` 被内联进
+   `fold_builtin_n`，所以 owner 报的是后者，entry 是靠 `resolve` 的叶子名
+   兜底路径找到的）。`count=4` 是去重把四条同 cache line 的候选加起来的读数，
+   但 `src=L3:1.000 tlbwalk=1.000` 不是放大出来的——一个样本的比例只能是 0 或 1，
+   而准入早于去重。追溯与更正见 §14.13，闸门见 §14.14。
+4. `df_insn_refs_verify` / `verify_dominators` 是 gcc 的 `-fchecking` 检查函数，
+   正常跑根本不执行。给它们插预取的依据是一个"这个函数里所有查不到行号的 PC"的桶。
+
+这是同一个反模式的第四例（前三例见 §14.9）：**一个不度量它被当作度量的那个东西的量，
+被照着字面读了**。这里被当成"这条 load 的行为"的，是"这个函数所有丢了位置的指令的行为之和"。
+
+#### 修法
+
+`-prefetch-allow-line-zero-profile`（默认 **false**，即拒绝）。两处：
+
+- `LoadProfileAnnotator::resolve`：`DL->getLine() == 0` 直接返回 `nullptr`。
+- `matchDriftedProfiles`：收集循环各行 offset 时跳过 line 0。这一处是必须的——
+  `resolve` 不再认领之后，那个桶变成"无人认领的 entry"，正是漂移匹配要找的东西；
+  而漂移匹配**按 count 最大挑**，line 0 桶又常常就是函数里最大的那个，
+  不挡住它就等于从后门把它塞回来。
+
+默认取 `false`（拒绝）而不是像 tlbwalk / trip count 那两个拒绝启发式一样默认关，
+理由是这两者性质不同：那两个是"该不该插"的判断，这个是"这个键根本不指向任何一条 load"。
+旋钮保留下来只是为了能把"照着它插"这件事的代价测出来。
+
+新测试 `llvm/test/Transforms/UniversalDataPrefetch/line-zero-profile.ll`：
+`@line_zero`（load 自己在 line 0，直接命中键）和 `@drifted_to_line_zero`
+（load 有真行号、地址算术在 line 0，走漂移匹配进来）。两条 RUN 行，
+第二条开 `-prefetch-allow-line-zero-profile=true` 期望两条都插——
+这是防止测试因为"profile 压根没匹配上"而空过的正对照。
+
+#### 没做的部分
+
+写侧（`llvm-profgen`）仍然会写出 line 0 条目。读侧挡住之后 pass 不会再动它，
+所以这只影响 profile 的体积和诚实度。判断需要的信息其实就在那一行上——
+`ProfiledBinary::symbolize`（`ProfiledBinary.cpp:950`）写的是
+`(CallerFrame.Line - CallerFrame.StartLine) & 0xffff`，`CallerFrame.Line == 0`
+在这里是直接可读的。不顺手的是它之后：这个函数是 profgen 所有路径共用的
+（下一行 `UseProbeDiscriminator` 分支也在这里），而 load profile 的聚合在别处，
+要把"这一帧的行号是 0"传过去就得在 `LineLocation` 之外另开一条通路。
+加上下面那一段的理由（改对了也没有覆盖率收益），留作后续。
+
+另外，这些样本被拒绝之后就是**丢掉**，不是被还给真正的 load——mcf 有 19.5%、
+perlbench 有 19.7%、deepsjeng 有 16.7% 的样本就此不可见。
+理论上可以按 DWARF 行表里"前一条非 0 行"去回收（`perf annotate` 就是这么做的），
+但那是在猜，而这个 pass 栽过的每一个坑都是"照着一个猜出来的数字动手"。
+
+而且——**就算写侧把它们归对了，读侧也接不住**。这不是懒得做的问题，是键本身的问题：
+pass 认 load 靠的是那条 load 自己的 DebugLoc 偏移，而这些样本对应的 IR load
+恰恰就是**丢了位置**的那些（line 0 的两侧是同一批指令）。
+写侧写出一个"某条真实行号上的 load 很慢"的条目，读侧在那一行上找不到 load；
+IR 里那条 load 报的还是 line 0，还是没有键。
+所以这 12%~20% 的样本对本 pass 的覆盖率来说是**结构性不可达**的，
+不管写侧怎么改——除非换一套不依赖行号的键。
+
+那套键是现成的：pseudo-probe（`UseProbeDiscriminator`，
+`ProfiledBinary.cpp:952` 那个分支就是它）。探针 ID 是编译期插进去、
+在优化中被维护的，正是为了不受行号漂移影响。代价是它目前只到**基本块**粒度，
+要键到一条 load 还得加"块内第几条访存"之类的东西，
+而且要求两侧都用 `-fpseudo-probe-for-profiling` 重新采样一遍。
+这是"profile 键"这一类问题（§14.12 这一节、以及向量化后 DebugLoc 漂移那一条）
+唯一的正解方向，但它是一个独立的、比本 pass 大的工程。先记下来。
+
+#### A/B 通路
+
+`%{linezero}`（默认 false，即修法生效）已接到 9 条 upf 链接行上，
+`--define linezero=true` 恢复旧行为。这是一个**两侧都开 upf** 的对比，
+`upf_ab.sh`（upf vs base）测不出来，`pair_def.sh` 测得出但每一轮都要重链接；
+为此给 cfg 加了 `%{tag}`：`--define tag=<word>` 把该侧的 label 改成 `upf_<word>`，
+于是两侧各有自己的 build 目录和可执行文件，各只构建一次。
+新脚本 `upf_tools/scripts/pair_knob.sh BENCH N tagA "defA" tagB "defB"`
+按 §11.8 的纪律（暖机丢弃、ABBA、n≥5、配对 CI）跑这种对比：
+
+```
+bash upf_tools/scripts/pair_knob.sh 500.perlbench_r 5 l0on "--define linezero=true" l0off ""
+```
+
+该拿 500.perlbench_r 先测：全语料 1142 条插入里这个修法去掉 18 条，
+而 perlbench 一家就占 10 条（172 条里的 5.8%），其余子项的改动量都在噪声以下。
+
+#### 顺带：505.mcf_r 的覆盖率缺口，不是闸门太严
+
+mcf 的 profile 只标了 6 个函数 / 173 条 load，全子项只有 3 条插入
+（`pbeampp.c:132 dist=35`、`pbeampp.c:105 datadist=32 trip=60`、`psimplex.c:176 layer=chain`），
+`update_tree` 有 18 条 profiled load、其中至少 4 条按手算是 delinquent
+（`!115` exposed≈33.7、`!128` ≈28.7、`!119` ≈16.3、`!258` ≈12.4），却一条都没插。
+
+原因是指针追逐，而且是**最坏的那一种**：
+
+```llvm
+RECURSION:
+  %temp.0.sink253 = phi ptr [ %temp.0, %ITERATION ], [ %iminus, %if.end ]
+  %1 = load i64, ptr %temp.0.sink253            ; offset 0
+  %child = getelementptr i8, ptr %temp.0.sink253, i64 16
+  %2 = load ptr, ptr %child                     ; offset 16
+ITERATION:
+  %temp.0 = phi ptr [ %2, %RECURSION ], [ %3, %if.end20 ]
+if.end20:
+  %sibling = getelementptr i8, ptr %father.1227, i64 32
+  %3 = load ptr, ptr %sibling                   ; offset 32
+```
+
+这正是 `matchCarriedPhi` 明确拒绝的形状（递归 PHI）。而且就算实现了 D=1 的递归 PHI
+情形也拿不到收益：这四条 delinquent load 的偏移是 0/16/24/32，**落在同一个节点的
+头 64 字节里**（节点约 96 字节，数组分配，最坏跨两条 cache line），
+一次取节点就把它们全覆盖了；而下一个节点的地址就是 `%2`/`%3` 本身——
+要提前取它，得先把它读出来，那就是这个预取本来要藏起来的那次访问。
+**D 跳需要 D 次解引用**，这里没有任何东西可以藏。
+
+所以 mcf 这 4 条的"没插"是对的，不是闸门太严。想在 mcf 上拿到收益得靠别的东西
+（推测式多跳、或者让 `spec_qsort` 那 18.5 万个样本重新变得可见），不在当前路线上。
+
+### 14.13 cache line 去重的"按份数放大"是保持比例的恒等变换；真正的缺口是缺一道最小样本数闸门（2026-09-13，已澄清）
+
+> 2026-09-13 更正：本节初稿的判断（"等于凭空造数据"）**是错的**，见下面
+> "更正"一段。放大不改变模型算出的任何一个量。留下溯源过程，因为它指向的
+> 那个真实缺口（最小样本数闸门，§14.14）就是从这里找出来的。
+
+
+§14.12 里 `builtins.c:0` 那三条的溯源逼出了另一个独立缺陷。
+`dedupSameCacheLine`（`UniversalDataPrefetch.cpp:2767` 起）在合并两条同 cache line
+的候选时这么写：
+
+```cpp
+Merged.Count = Covered->Profile.Count + C.Profile.Count;
+Merged.AvgLatency = Slower.AvgLatency;
+Merged.MaxLatency = std::max(...);
+if (Slower.Count) {
+  for (unsigned I = 0; I < NumDataSources; ++I)
+    Merged.SourceCounts[I] = Slower.SourceCounts[I] * Merged.Count / Slower.Count;
+  Merged.TlbWalkCount = Slower.TlbWalkCount * Merged.Count / Slower.Count;
+}
+```
+
+意图在它自己的注释里，而且是合理的：留下来的那条预取要替两次访问服务，
+所以频次取和；而**分布**不能把两条汇总——那会用快的那条的命中去稀释慢的那条的尾部，
+把距离往回拉。所以取慢的那条的分布。
+
+问题在"restated against the pair's count"这一步：它把慢的那条的**份数**按
+`Merged.Count / Slower.Count` 等比放大。`Slower.Count` 很小的时候这就是造数据。
+实测的那条链：
+
+```
+profile:    validate_arg 54597: Count=1 AvgLat=234 MaxLat=234 Src={0,0,1,0,0} TlbWalk=1
+合并之后:   count=4 avg=234 max=234 src=L3:1.000 tlbwalk=1.000 cachemiss=1.000
+            slowlat=234.0 exposed=230.0
+```
+
+一个样本、恰好落在 L3、恰好带一次 page walk，被 `×4/1` 放大成
+"四次访问全部走 L3、每次都 page walk"。于是：
+
+- `slowShare()` = max(L3+DRAM+REMOTE, tlbWalkShare) = **1.000**
+- `slowLatency(4.0)` = (234 − 0×4)/1 = 234，不需要 clamp 也是 234
+- `exposedStall` = 1.000 × (234 − 4) = **230.0**，全语料最高
+
+也就是说，这条候选拿到的准入分数是"确定每次都从 L3 取、确定每次都走页表"，
+而观测只有一次。
+
+**更正：放大这一步不是它的来源。** 把 `SampleProf.h:355` 起的两个分母摊开看：
+
+- `sourceShare(L)` = `SourceCounts[L] / attributedCount()`，分母是 `SourceCounts` 之和；
+- `tlbWalkShare()` = `TlbWalkCount / Count`。
+
+去重把 `SourceCounts` 全体和 `TlbWalkCount` 都乘 `M/S`、同时把 `Count` 设成 `M`。
+于是 `sourceShare` 的分子分母同乘 `M/S` 相消，`tlbWalkShare` 变成
+`(TlbWalk·M/S)/M = TlbWalk/S`——**两个 share 都和合并前逐位相同**（只差整数截断）。
+`slowShare`/`slowLatency`/`exposedStall` 全部由 share 与 `AvgLatency`/`MaxLatency` 决定，
+所以模型算出来的每一个量都不变。这段放大正是为了在 `Count` 改成两条之和以后
+仍保持慢的那条的比例——注释里"restated against the pair's count"说的就是这件事，
+它是个**恒等变换**，不是造数据。不做放大才会出错（份数不动而分母变大＝稀释）。
+
+那么 `exposed=230.0` 是哪来的？是那条 profile 条目**本身**：
+`Count=1 Src={0,0,1,0,0} TlbWalk=1` 自己就给出 `slowShare=1.000`。
+一个样本的任何比例只能是 0 或 1。而准入（`isDelinquentLoad`）发生在候选收集时，
+**早于**去重（`dedupCacheLines` 在 2654，准入在 2430/2514 之前），
+所以这条候选是凭合并前那一个样本过的闸，去重之后的 `count=4` 只影响 dump 的读数
+和热度排序，没有参与准入。
+
+因此这里剩下的是两件小事，不是一个缺陷：
+
+1. **可读性**：dump 打印的是合并后的数，`count=4` 会被误读成"四个样本"
+   （我自己就误读了一次，见 §14.12 的更正）。已加一行 `[Prefetch] dedup ...`
+   报告 `counts=A+B avgs=.../... slower=S scale=M/S`，
+   lit 测试 `cache-line-dedup.ll` 里钉住。dump-only，不改行为。
+2. **热度排序**：`Merged.Count` 取和参与 §14.9 的排序，这是对的
+   （一条预取替两次访问服务，它的频次就是两者之和）。
+
+真正的缺口是原来那句话的后半段：`validate_arg` 这种"一两个样本 + 恰好命中 L3
++ 恰好一次 page walk ⇒ share=1.0 ⇒ 极高 exposed"的形状，
+**不依赖去重就能出现**，而 §14.11 的 `-prefetch-min-exposed-stall`
+收紧旋钮拦不住它——它的 exposed 是 230，比任何阈值都高。
+要拦的是 `Count` 本身，那是一道当时没有的闸门；§14.14 补上。
+
+### 14.14 最小样本数闸门 `-prefetch-min-profile-count`（2026-09-13，已实现未测量）
+
+§14.13 末尾记的那个缺口：现有的每一个旋钮都是对**比例**设阈值，
+而小样本条目的问题恰恰是它的每个比例都是 0 或 1。补上的是对 `Count` 本身的下界。
+
+**为什么别的旋钮拦不住。** 准入链上的三问——到了哪一级、等了多久、走不走页表——
+读的都是 `SourceCounts[i] / Count` 和 `TlbWalkCount / Count`。
+`Count=1` 时这些商只能取 0.000 或 1.000，于是 `Count=1 Src={0,0,1,0,0}` 这条
+必然报出 `slowShare=1.000`，`exposedStall = 1.000 × (AvgLat − 4)`，
+即"只要那一次访问慢，这条 load 就每次都慢"。它不是勉强过线，
+而是以全语料最大的余量过线（§14.13 的 `exposed=230.0`）。
+`-prefetch-min-latency` / `-prefetch-min-exposed-stall` 越收紧，
+这类条目相对真实条目的排序**越靠前**。
+
+**这道闸门会碰到多少插入点。** 在 `fix` 那一版 dump 上按 `[Prefetch] placed` 的
+`count=` 字段统计：
+
+| 子项 | 插入点 | count<5 | count<10 | count<20 |
+|---|---|---|---|---|
+| 500.perlbench_r | 172 | 23 (13.4%) | 24 (14.0%) | 46 (26.7%) |
+| 502.gcc_r | 499 | 116 (23.2%) | 143 (28.7%) | 182 (36.5%) |
+| 523.xalancbmk_r | 336 | 5 (1.5%) | 10 (3.0%) | 28 (8.3%) |
+| 525.x264_r | 78 | 12 (15.4%) | 12 (15.4%) | 20 (25.6%) |
+
+⚠️ 这是个**下界**，两个方向都要说明：
+
+1. 准入发生在候选收集时（`isDelinquentLoad` 在 2430 / 2514 / 2654 之前），
+   去重（`dedupCacheLines`，2654）在准入**之后**。dump 打印的是合并后的数，
+   所以一条 `count=12` 的插入点可能是两条各 6 样本的条目——闸门读的是合并前的 6，
+   它们会被 10 的下界拦下，而表里把它算在了 `<20` 而非 `<10`。
+2. 被拦下的候选不会转成"拦下 N 条插入"：同一个循环里还有别的候选，
+   预算和 miss density 都会跟着变。要的数只能从开着闸门的一次 dump 里读。
+
+**改动。** `isDelinquentLoad` 顶上一句，紧跟在既有的 `!P.Count` 之后：
+
+```cpp
+  // Below the floor the entry is one or two accesses, and the questions asked
+  // of it next -- was it slow, how slow, was it the walk -- are each a share of
+  // that. A single DRAM sample answers all of them at 1.000, which is not the
+  // load's behaviour but the only value the arithmetic can return.
+  if (P.Count < PrefetchMinProfileCount)
+    return false;
+```
+
+默认 `0`，即"任何非零 count 都收"——和这行不存在时完全一致。
+放在 `isTranslationBound` 之前：那一问本身就是个比例，对小样本条目问它没有意义。
+
+**测试。** `llvm/test/Transforms/UniversalDataPrefetch/min-profile-count.ll`：
+三个函数共用同一个分布（234 周期、全部 L3），只有样本数不同（1 / 4 / 10000），
+三条 RUN 分别是默认、`=2`、`=5`。`=2` 只拿掉 1 样本那条而留下 4 样本那条，
+这一条是用来说明闸门是"对 count 的阈值"而不是"拒绝小条目"。
+
+打补丁前用旧 `opt` 验证过：默认参数下三条**全部**插了预取
+（`grep -c` 得 3），包括那条只有一个样本的。也就是说 OFF 那组期望是真的，
+而 `=2`/`=5` 两组在旧二进制上因为旋钮不存在直接报错——测试在不打补丁时 FAIL。
+
+**A/B 通路。** `config/aarch64-llvm20-upf.cfg` 新增 `%{mincount}`（默认 0），
+按 `%{minexposed}` 的样子接到 9 条 upf 链接行上，用 §14.12 那节新加的
+`pair_knob.sh` 分级测（两侧都开 upf，各有自己的 label 因此各只构建一次）：
+
+```
+bash upf_tools/scripts/pair_knob.sh 502.gcc_r 5 mc0 "" mc5 "--define mincount=5"
+```
+
+502.gcc_r 先测：23.2% 的插入点在 `count<5` 这一档，是全套里比例最高的。
+
+⚠️ **还没有任何性能数字。** 机器在跑 §14.6.2 的 520 测量（对照组第 4 轮），
+构建排在 `upf_tools/after_run_build_and_test.sh` 里等它结束。
+
+### 14.15 间接调用这个盲点：不是没做，是当前 profile 里没有可依据的数据（2026-09-13，已核实）
+
+Layer 2 / Layer 3 在 `!CB->getCalledFunction()` 上直接退出，
+所以经函数指针和虚函数的调用一律不进候选。520.omnetpp_r 是 C++ 消息派发，
+523.xalancbmk_r 是虚函数密集，这个盲点一直被记为"待补"。
+
+原本设想的补法是：用 profile 里的间接调用目标（AutoFDO 的 call target 记录）
+定出主导目标，再按 Layer 2 那套把它的地址切片克隆到调用点前。
+**这条路在当前 profile 上不存在**——本机的 profile 是 SPE 数据源采样经
+llvm-profgen 写出的，`llvm-profdata show --sample` 每个函数都是
+`No inlined callsites in this function`：只有 body samples 和 load profile entries，
+一条 call target 记录都没有（call target 要靠分支/LBR 数据，SPE 那一路不产）。
+
+所以这不是"没顺手做"，是**没有输入**。要做就得先换一套采样（加 LBR 或
+`perf record -b`）重采全套 profile，那是独立的一步。
+
+顺带记一条安全性上的结论，免得以后凭直觉去做：即使拿到了主导目标，
+把该 callee 的切片克隆到间接调用点前也**不是无条件安全**的。
+预取本身不会出错（地址错只是白取一次），但切片里若含**访存**，
+非故障性（`Safe`）的论证是建立在"实参指向该 callee 期望的那种对象"之上的，
+实际目标换成另一个类之后这个论证不成立。真要做，得额外限制成
+**切片里没有任何 load**（纯实参算术）的那一类。
+
+---
+
+## 15. 本轮落地：六个提交 + 在跑的测量队列（2026-09-13）
+
+### 15.1 六个提交
+
+分支 `feature/universal-prefetcher-dev20`，接在 `386e4fe18f05` 之上。全部
+94/94 lit 通过；每个带新启发式的提交都自带一个在**不打补丁时会 FAIL** 的
+lit 测试（验证方式见 §11.8 纪律）。
+
+| commit | 内容 | 旗标 | 默认 |
+|---|---|---|---|
+| `558e5c199e2e` | 把**被拒**的候选也打出来，并在放置行上补 `loop=` | — | 随 `-prefetch-verbose-dump` |
+| `782ed2159163` | Direction A 的提前量按"确定会执行到"来数（§14.9） | `-prefetch-call-chain-honest-lead` | `false` |
+| `540652847fa1` | 没有 trip count 兜底时 ring buffer 向下取整（§14.6.1） | `-prefetch-ring-round-up-needs-trip-count` | `false` |
+| `cede95efa7bd` | 拒绝键在 line 0 上的 profile 条目（§14.12） | `-prefetch-allow-line-zero-profile` | `false`（**即修复默认生效**） |
+| `07ce60988853` | 最小样本数闸门（§14.14） | `-prefetch-min-profile-count` | `0`（**即保持现状**） |
+| `51fc4e798457` | dedup 把两条条目并成一条时，报出两边的 count / avg / 放大倍数（§14.13） | — | 随 `-prefetch-verbose-dump` |
+
+只有 `cede95efa7bd` 改了默认行为，其余四个都是"先给旋钮，后拿数据"。这样每个
+A/B 都是**一个变量**，而且反过来关掉就能复现旧行为。
+
+`782ed2159163` 和 `51fc4e798457` 本身不改生成的代码，是为了让接下来两件事可测：
+前者要先看 `lead=` 的分布才能定阈值，后者要先看 `slower=` / `scale=` 才能判断
+"按份数放大"在真实插入点上放大了多少。
+
+链接路径已验证：`clang -flto=thin -fuse-ld=lld` 带上三个新旗标退出 0、无输出，
+即 `build_relase/bin/lld` 里确实有这四个旋钮（这正是 §11.10 那次翻车的检查项）。
+
+### 15.2 在跑的队列
+
+`upf_tools/run_queue_mincount.sh`，07:22 启动，日志
+`upf_tools/results/queue_mincount.log`：
+
+1. **502.gcc_r 同二进制对照，ABBA，n=8。** 本项目量过的底噪全在 520 上
+   （§11.9：配对区间半宽 1.99%）。520 是单次长 invocation 且全套里最受 DRAM 限制，
+   gcc 是五次短 invocation 求和（§ 见 memory `project_prefetch_per_invocation`），
+   没有理由认为两者的离散度一样。**在这一段说出它的半宽之前，下面两段都不是结论。**
+2. **502.gcc_r：`mincount=0` vs `mincount=5`，n=10。** 全套里样本数不足 5 的
+   放置点最多的一档（499 个放置里 116 个），而且单次约 230 s，所以 n 给最大。
+3. **500.perlbench_r：line 0 放行 vs 拒绝，n=8。** 方向反过来——修复已经是默认，
+   所以 A 侧要显式 `--define linezero=true` 去要回旧行为。perlbench 172 个放置里
+   有 10 个是它拿掉的。
+
+读法：`python3 upf_tools/scripts/paired.py upf_tools/results/queue_mincount.log`。
+`paired.py` 会把任何一侧没出数的轮次显式丢弃并报出来（§11.10）。
+
+**队列跑着的时候不要动 config，也不要在别的核上编译**——这两条正是 §11.10
+那次把一整组测量作废的原因。因此"`lead=` 分布"那一步（要一次 verbose 构建）
+排在队列之后。
+
+### 15.3 队列结果：502 的底噪是 520 的一半，两个旋钮都是零（2026-09-13）
+
+`upf_tools/results/queue_mincount.log`，07:22–11:57 跑完。
+
+| 段 | n | 配对Δ | 95%CI | 半宽 | 完全打平 | 符号检验 | 判定 |
+|---|---|---|---|---|---|---|---|
+| 502 同二进制对照 | 8 | +0.06% | [−0.97%, +1.08%] | **1.02%** | 5/8 | 1/3, p=1.00 | 底噪 |
+| 502 `mincount=5` vs `0` | 10 | −0.53% | [−1.30%, +0.24%] | 0.77% | 5/10 | 2/5, p=1.00 | **无效应** |
+| 500 line 0 拒绝 vs 放行 | 8 | −0.14% | [−1.00%, +0.72%] | 0.86% | 0/8 | 4/8, p=1.00 | **无效应** |
+
+三条结论：
+
+1. **502 的底噪半宽 1.02%（n=8），是 520 的 1.99%（n=5）的一半。** 换子项比加样本
+   划算得多，而且 502 单次 225 s 对 520 的 490 s。以后 ~1% 这一档的旋钮 A/B 都在 502 上跑。
+2. **`-prefetch-min-profile-count=5` 在 502 上没有效应。** 它拿掉 494 个放置里的 114 个
+   （§14.14 / `dumpstat.py`），点估计还是 −0.53%（即 mincount=5 稍慢），CI 跨 0，
+   符号检验 2/5。**"样本数不足的条目描述不了一条 load"这个论证是对的，但按它去掉
+   114 个放置换不来时间。** 旋钮留着、默认 0，不要再花机器时间往上加样本。
+3. **拒绝 line 0 的条目也没有效应**（500 上 −0.14%）。它拿掉 171 个放置里的 10 个。
+   这条改动的理由是**它键错了**（§14.12），不是它快；默认开着不需要性能理由，
+   但也不能记成一项收益。
+
+#### 底噪的形状不是正态，`paired.py` 因此加了符号检验
+
+看对照段的原始值：`224 225 225 225 225 223 225 221`——**众数 225，偶尔更快，从不更慢**。
+每轮差值有 5/8 精确为 0，t 区间的宽度完全由两三个单侧离群值撑起来，
+均值是这个形状的错误统计量。所以 `paired.py` 现在同时报**差值中位数**和
+**对"有差异的轮次"做的精确符号检验**（无分布假设）。
+
+校准一下它的灵敏度：全部同向时 n=5 只能到 p=0.125，**n≥6 才可能 <0.05**。
+所以 §14.1 那个 520 `layer3=false` 的 −1.06%（4/4 同向，t-CI 不含 0）在符号检验下
+是 p=0.125——不构成结论。这跟 §11.9 的判断一致：那一档效应在 n=5 上量不出来。
+
+### 15.4 诚实提前量：Direction A 今天有 78–89% 的插入靠的是不存在的提前量（2026-09-14）
+
+`upf_tools/scripts/dump.sh` 把每个子项归档的链接命令用当前 `build_relase` 重放一遍
+（只写 /tmp，不碰 SPEC 树），加上 `-prefetch-call-chain-honest-lead=true`：
+
+| 子项 | chain 插入 off | on | 变化 | 存活者 lead 中位 | 最小 |
+|---|---|---|---|---|---|
+| 500.perlbench_r | 130 | **14** | −89% | 33 | 11 |
+| 502.gcc_r | 451 | **98** | −78% | 40 | 18 |
+| 520.omnetpp_r | 36 | **4** | −89% | 53 | 14 |
+| 523.xalancbmk_r | 123 | **75** | −39% | 44 | 15 |
+
+**这不是一个小修正。** Direction A 的唯一闸门是"调用点到 load 之间的指令数 ≥ 平均延迟"，
+而这个数的两项都不是提前量（§14.9）：预取就插在 call 之前，所以调用点**之前**的指令
+早就执行完了，一条提前量都不买；callee 那一项取的是它的整个静态大小，不是必然会执行到
+load 的那部分。按"必然执行到"重新数，四个子项里有三个掉了九成左右。
+
+523 只掉 39% 是个信号：它恰好是**已知退化由 Direction A 造成**的那个子项
+（§13.2：关掉 Layer 3 把 −1.24% 变成 +0.09%）。如果诚实提前量是对的规则，
+它在 523 上应该复现关掉 Layer 3 的效果；如果只掉 39% 就够，说明剩下那 75 条不是问题。
+这条 A/B 正在跑（`upf_tools/run_queue_lead.sh`，523 → 502 → 500 → 520）。
+
+#### 顺带从同一批 dump 里读出来的三件事
+
+1. **pass 已经极度保守：候选里 98.9% 被拒。** 502 是 7998 个候选 → 84 个放置，
+   500 是 1197 → 13。所以"少插一点"这个方向的空间远比想象的小——真正的问题是
+   剩下那 1% 是不是选对了。
+2. **Layer 2（callee）在 502/500/520 上一条都没插。** 502 的 2477 个 callee 候选
+   100% 被拒。这一层今天是死代码。
+3. **cache line 去重的放大基本是良性的**（§14.13 的悬案）：502 有 5651 次合并，
+   `slower=` 中位 297、`scale=` 中位 1.97；真正病态的（`slower<5` 且放大 >4 倍）
+   只有 21 次，占 0.4%。**这个缺口不值得再修。**
+
+#### `loop=` 在 release 构建里是空的（已修，`ecd192859f50`）
+
+重放 520 的 dump 时发现 `loop=` 后面什么都没有：它打的是 header 基本块的名字，
+而 release 构建丢弃 value name——**恰恰是这条线加进来要解决的那种构建**
+（findGateDesc 三个循环被读成一条 load 插了三次，就是在 LTO dump 里）。
+改成名字没了就打循环自己的起始行号 + 嵌套深度。测试
+`placement-loop-identity.ll` 用 `-discard-value-names` 复现 release 的行为
+（它拒绝文本 IR，所以先 `llvm-as`），已验证不打补丁时 FAIL。
