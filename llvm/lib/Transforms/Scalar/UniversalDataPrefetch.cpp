@@ -6717,8 +6717,25 @@ void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C,
   // comparison and so report the same file and line, and without this they read
   // as one load prefetched several times -- omnetpp's findGateDesc has three
   // such loops, and that is exactly how it was misread.
-  if (Plc.TargetLoop)
-    OS << " loop=" << Plc.TargetLoop->getHeader()->getName();
+  if (Plc.TargetLoop) {
+    OS << " loop=";
+    StringRef HeaderName = Plc.TargetLoop->getHeader()->getName();
+    if (!HeaderName.empty()) {
+      OS << HeaderName;
+    } else {
+      // A release build discards value names, and that is the build this line
+      // is needed in: the three findGateDesc loops were misread in an LTO dump,
+      // where every block is unnamed and the name above is empty. The loop's
+      // own source line and nesting depth tell two loops apart without relying
+      // on names surviving.
+      OS << "hdr@";
+      if (const DebugLoc &DL = Plc.TargetLoop->getStartLoc())
+        OS << DL->getLine();
+      else
+        OS << "?";
+      OS << ":d" << Plc.TargetLoop->getLoopDepth();
+    }
+  }
   // Direction A has no distance to report -- it fetches once, before the call.
   // What stands in for one is how many instructions are certain to run before
   // the load asks for the line.
