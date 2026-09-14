@@ -1,19 +1,18 @@
 ; SCEV bounds a loop that counts to a constant. Most loops count to a value
-; they were handed -- a field, an argument -- and for those the pass has had
-; nothing, and has treated an unknown trip count as a long one. That is the
-; right guess for a scan over a buffer and the wrong one for a search over a
-; four-element array, and the pass cannot tell them apart from the loop alone.
+; they were handed -- a field, an argument -- and for those SCEV's answer is
+; INT_MAX, which is not a statement about the loop. The pass used to read that
+; as a long loop and fetch a hundred iterations ahead in one that runs twice.
+; The right guess for a scan over a buffer; the wrong one for a search over a
+; four-element array, and the loop alone does not say which it is.
 ;
-; The profile can. SPE samples memory accesses at a fixed rate, so a load's
+; The profile does. SPE samples memory accesses at a fixed rate, so a load's
 ; sample count is proportional to how often it ran. A load inside the loop and
-; a load outside it that the loop's preheader is reached through therefore
-; stand in the ratio of the average trip count -- the second runs once per
-; entry, the first once per iteration.
+; a load ahead of it therefore stand in the ratio of the average trip count --
+; the second runs once per entry, the first once per iteration.
 ;
-; The outside load has to dominate the preheader for that to hold. A load
-; elsewhere in the function ran some number of times unrelated to how often
-; this loop was entered, and reading it as the entry count would scale the
-; estimate by whatever that relationship happened to be.
+; A load the preheader is reached through stands for the entry count exactly,
+; so one is preferred. Requiring it, though, is what kept this from firing on
+; real code, and @guarded_outside_load below is that case.
 
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=long_loop:3:400:100000:600:0/0/0/100000/0 \
@@ -24,20 +23,20 @@
 ; RUN:     --function=guarded_outside_load:2:400:1000:600:0/0/0/1000/0 \
 ; RUN:     --function=no_outside_load:3:400:10000:600:0/0/0/10000/0
 ;
-; The default leaves the trip count unknown, and unknown is read as long.
+; The estimate is on by default, and it is what separates the two loops.
 ; RUN: opt -mtriple=aarch64-unknown-linux-gnu \
 ; RUN:     -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
 ; RUN:     -prefetch-profile-file=%t.afdo -prefetch-max-miss-density=0 \
 ; RUN:     -prefetch-preloop-count=0 -prefetch-use-ring-buffer=false \
-; RUN:     -S < %s | FileCheck %s --check-prefix=OFF
-;
-; Asked for, the estimate is what separates the two loops.
-; RUN: opt -mtriple=aarch64-unknown-linux-gnu \
-; RUN:     -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
-; RUN:     -prefetch-profile-file=%t.afdo -prefetch-max-miss-density=0 \
-; RUN:     -prefetch-preloop-count=0 -prefetch-use-ring-buffer=false \
-; RUN:     -prefetch-profile-trip-count=true \
 ; RUN:     -S < %s | FileCheck %s
+;
+; Taken away, the trip count is unknown again, and unknown is read as long.
+; RUN: opt -mtriple=aarch64-unknown-linux-gnu \
+; RUN:     -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
+; RUN:     -prefetch-profile-file=%t.afdo -prefetch-max-miss-density=0 \
+; RUN:     -prefetch-preloop-count=0 -prefetch-use-ring-buffer=false \
+; RUN:     -prefetch-profile-trip-count=false \
+; RUN:     -S < %s | FileCheck %s --check-prefix=OFF
 
 target triple = "aarch64-unknown-linux-gnu"
 

@@ -690,20 +690,21 @@ static cl::opt<bool> PrefetchEnableCallChain(
              "the call site, with the call itself as the lead time."));
 
 static cl::opt<bool> PrefetchProfileTripCount(
-    "prefetch-profile-trip-count", cl::init(false), cl::Hidden,
-    cl::desc("Estimate the trip count of a loop SCEV cannot bound from the "
-             "sample counts the profile already carries. SPE samples memory "
-             "accesses at a fixed rate, so a load in the loop and a load the "
-             "preheader is reached through stand in the ratio of the average "
-             "trip count. Off by default: the one measurement of it cost "
-             "xalancbmk about two percent, and it was taken while the "
-             "estimator could not run at all on a loop counting a 32 bit "
-             "induction variable -- the type-range bound made the count look "
-             "known, so it was never asked for -- which is most of the loops "
-             "it was written for, omnetpp's among them. It runs on them now "
-             "and wants remeasuring. Off leaves such a loop's trip count "
-             "unknown, which the pass reads as long enough to fetch ahead "
-             "in."));
+    "prefetch-profile-trip-count", cl::init(true), cl::Hidden,
+    cl::desc("Estimate the trip count of a loop SCEV cannot usefully bound, "
+             "from the sample counts the profile already carries. SPE samples "
+             "memory accesses at a fixed rate, so a load in the loop body and "
+             "a load ahead of the loop stand in the ratio of the average trip "
+             "count. On by default: remeasured once the estimator could "
+             "actually run -- pinned core, five runs a side, sides "
+             "interleaved -- it never came out worse and moved every "
+             "benchmark toward the un-prefetched build. omnetpp -1.75% to "
+             "-1.26%, xalancbmk -1.24% to -0.66% (a regression that cleared "
+             "the noise floor becomes one that does not), gcc -0.45% to "
+             "-0.11%, perlbench unchanged. What it removes are prefetches "
+             "issued a hundred iterations ahead of loops that run once or "
+             "twice. Off leaves such a loop's trip count unknown, which the "
+             "pass reads as long enough to fetch ahead in."));
 
 static cl::opt<bool> PrefetchCappedDistanceNeedsTripCount(
     "prefetch-capped-distance-needs-trip-count", cl::init(false), cl::Hidden,
