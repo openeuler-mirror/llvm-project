@@ -1994,19 +1994,38 @@ unsigned UniversalDataPrefetch::profileTripCount(Loop *L) {
   // The enclosing loop, where there is one, is the scope the trip count is
   // measured against: an inner loop runs its trip count times for each pass
   // of the outer, which is what "per entry" means for it.
+  //
+  // A load the preheader is reached through is the one that stands for the
+  // entry count exactly, so those are preferred. But requiring it made this
+  // never fire on real code: in omnetpp's cModule::findGateDesc, the only
+  // load ahead of the search loops reads gatename[len-2] under a len>2 guard
+  // and so dominates nothing, and that function is the whole of why this was
+  // written. So a load merely in the same scope is taken when no dominating
+  // one is available. It ran some number of times not fixed to the entry
+  // count, which biases the estimate; the bias is toward a smaller trip count
+  // and so toward refusing, which is the safe direction for a switch whose
+  // purpose is to stop fetching ahead in loops that have no ahead.
   Loop *Parent = L->getParentLoop();
-  uint64_t PerEntry = 0;
+  uint64_t PerEntry = 0, PerEntryAnywhere = 0;
   for (BasicBlock &BB : F) {
     if (L->contains(&BB))
       continue;
     if (Parent ? !Parent->contains(&BB) : LI->getLoopFor(&BB) != nullptr)
       continue;
-    if (!DT->dominates(&BB, Preheader))
-      continue;
+    bool Dominates = DT->dominates(&BB, Preheader);
     for (Instruction &I : BB)
-      if (auto E = getLoadProfileMetadata(I))
-        PerEntry = std::max(PerEntry, E->Count);
+      if (auto E = getLoadProfileMetadata(I)) {
+        PerEntryAnywhere = std::max(PerEntryAnywhere, E->Count);
+        if (Dominates)
+          PerEntry = std::max(PerEntry, E->Count);
+      }
   }
+  if (!PerEntry)
+    PerEntry = PerEntryAnywhere;
+  LLVM_DEBUG(dbgs() << "  [profileTripCount] " << PerIteration << "/"
+                    << PerEntry << (PerEntry == PerEntryAnywhere
+                                        ? " (no dominating load)" : "")
+                    << "\n");
   if (!PerEntry)
     return 0;
 
@@ -2053,6 +2072,10 @@ unsigned UniversalDataPrefetch::estimateTripCount(Loop *L) {
     // Branch frequencies need a profile the build may not have -- this one is
     // read for the prefetcher alone and sets no branch weights -- and then
     // SCEV is the whole of what is known unless the load samples can say.
+    // constantTripCount has already discarded a bound that only describes the
+    // width of the counter, so an absent Known here means the loop really is
+    // unbounded as far as anything static can tell -- which is the case the
+    // samples are for.
     if (!Known && PrefetchProfileTripCount)
       if (unsigned FromProfile = profileTripCount(L)) {
         LLVM_DEBUG(dbgs() << "  Trip count " << FromProfile
