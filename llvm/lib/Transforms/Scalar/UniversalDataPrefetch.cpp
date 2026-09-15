@@ -128,13 +128,23 @@ static cl::opt<unsigned> PrefetchCallChainMinInsns(
              "(0 = use load latency from profile)"));
 
 static cl::opt<bool> PrefetchCallChainHonestLead(
-    "prefetch-call-chain-honest-lead", cl::init(false), cl::Hidden,
+    "prefetch-call-chain-honest-lead", cl::init(true), cl::Hidden,
     cl::desc("Measure Direction A's lead time as the instructions certain to "
              "run between the prefetch and the load, rather than as the "
              "instructions before the call site plus the callee's whole static "
              "size. The prefetch goes immediately before the call, so the "
              "former run before it is issued and buy no lead at all, and the "
-             "latter counts every arm of every branch the load is not on."));
+             "latter counts every arm of every branch the load is not on. On "
+             "by default: three A/B groups on xalancbmk, each pinned and "
+             "alternated and each with the machine to itself, came out +1.43%, "
+             "+0.73% and +0.62%; the two taken together are +0.67% with a 95% "
+             "interval of [+0.08%, +1.27%], 12 rounds faster against 5 slower. "
+             "On gcc it removes 353 of 451 call-chain placements and on "
+             "perlbench 116 of 130 and neither moves by more than the "
+             "measurement's own half-width -- those prefetches were bought "
+             "with lead time that did not exist and were not earning it back. "
+             "omnetpp remains unmeasured; its group was too noisy to say "
+             "anything."));
 
 static cl::opt<bool> PrefetchUseNonFaultingLoads(
     "prefetch-use-non-faulting-loads", cl::init(true), cl::Hidden,
