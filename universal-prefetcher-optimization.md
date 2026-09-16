@@ -1930,3 +1930,173 @@ bash upf_ab.sh 523.xalancbmk_r 10 \
 两侧都带 `--define upf`，所以**必须用修好的 `upf_ab.sh`**（§17.1a），
 否则又是同二进制。假设是：如果 −1.37% 主要来自这 96.4% 的热度权重，这一组应该
 量到 +1% 量级的正向差；如果量不到，说明退化另有来源，上面这套账就不成立。
+
+### 17.9 上面这套账被自己的实验推翻了；真正的 +12.3e9 指令在别处（2026-09-16）
+
+§17.6/§17.7/§17.8 把 523 的退化归给"Layer 3 把两条热的 `XMLString.hpp` load
+按调用点复制了 25 份"，并预测 `-prefetch-min-exposed-stall=10` 能拿回 ~1%。
+**两条都被测量推翻。** 下面是原始数据和替代结论。
+
+#### (a) `-prefetch-min-exposed-stall` 4 vs 10 的 A/B（`upf_tools/results/minexp523.log`）
+
+```bash
+bash upf_ab.sh 523.xalancbmk_r 10 \
+  "--define upf --define minexposed=4" "--define upf --define minexposed=10"
+```
+
+符号同 `upf_ab.sh`：**正 = B 更快**，这里 B = minexposed=10。
+
+| 轮 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 预热(丢) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| A (=4) | 222 | 214 | 213 | 214 | 213 | 213 | 217 | 217 | 212 | 215 | 220 |
+| B (=10) | 216 | 220 | 223 | 215 | 213 | 214 | 214 | 221 | 218 | 217 | 214 |
+
+中位数 A=214 B=216.5，**配对 −0.98%，95%CI [−2.54%, +0.57%]，7/10 轮 B 更慢**。
+CI 跨 0，所以严格说是"量不出差别"；但预测的 **+1%** 落在 CI 之外，
+而且点估计的符号是反的。**预测失败。**
+
+两侧确实是两个不同的二进制（修好的 `upf_ab.sh` 的 `check_two_binaries()` 通过），
+旋钮也确实起了作用：
+
+| | 放置点 | 链接后 `prfm` | 放置点的 profile count 权重 |
+|---|---|---|---|
+| A (minexposed=4) | 57 | 115 | 7,502,807 |
+| B (minexposed=10) | 24 | 66 | 69,327 |
+
+`XMLString.hpp:1697` 和 `:1768` 连同它们的全部 25 份副本在 B 里都不见了。
+
+#### (b) 决定性的一条：砍掉 99% 的热度权重，指令数只掉 0.0021%
+
+对同一组二进制跑 `perf stat -e instructions:u`（`taskset -c 383`，各 2 次）：
+
+| 构建 | 放置点 | instructions:u | 相对 base |
+|---|---|---|---|
+| base（无 upf） | 0 | 1,106,062,642,554 | — |
+| upf_a（minexposed=4） | 57 | 1,118,387,955,825 / ...817 | **+12,325,313,271** |
+| upf_b（minexposed=10） | 24 | 1,118,364,004,045 / ...024 | +12,301,361,491 |
+| upf_l3off（`-prefetch-enable-call-chain=false`） | 11 | 1,118,370,373,250 / ...245 | +12,307,730,696 |
+
+A→B 删掉 33 个放置点、占放置总 count 权重的 **99.08%**，指令数只减少
+**23,951,780 = 总开销的 0.19%、程序的 0.0021%**。
+A→l3off 删掉全部 46 个 chain 放置点，指令数同样几乎不动。
+
+**所以 profile 里"热"的那些放置点根本不是成本所在**，
+§17.6「Layer 3 的按调用点复制是乘数」和 §17.8 最后那段的预测一起作废。
+顺带也推翻了本轮中途提出的第二个假设——
+"Layer 3 按 callee 的采样数计价、却按 caller 的频率付账"——
+`layer3=false` 把 Layer 3 全部去掉之后开销一分未少。
+
+#### (c) 开销在剩下的 11 个 loop 层放置点里，而且集中在一个函数
+
+对 base 与 l3off 各跑一次 `perf record -e instructions:u -F 499`，按符号折算成绝对指令数
+（份额 × 该构建的 instructions:u 总数）：
+
+| 符号 | base | l3off | Δ |
+|---|---|---|---|
+| `xercesc::ValueStore::contains` | 17.03% → 188.36e9 | 17.58% → 196.61e9 | **+8.25e9** |
+| 其余全部符号 | — | — | 各在 ±1.7e9 的抽样带内 |
+
+±1.7e9 是这次采样的本底：**代码逐字节相同**的函数（例如
+`NameDatatypeValidator::compare`，两个构建都是 0x60 字节）也能漂 ±2~4e9，
+所以这张表里只有 `ValueStore::contains` 这一行既足够大、又有代码改动佐证。
+
+佐证是精确的：该函数从 **0x3f8 = 1016 字节涨到 0x424 = 1060 字节**，
+反汇编 diff 显示**内层循环每次迭代多了正好 8 条指令**，全部为了发出一条预取：
+
+```
+ldr    x9, [x26, #0x10]        ; 重新读出 vector 对象
+add    x8, x27, #0x7           ; 下标 + 距离（7 个元素）
+cmp    x27, x25                ; 按 trip count 钳位
+csel   x8, x8, x24, le
+add    x9, x9, #0x18
+ldnf1d { z0.d }, p0/z, [x9]    ; SVE 非故障 load，重建间接基址
+fmov   x9, d0                  ; 向量寄存器 → 通用寄存器
+prfm   pldl1keep, [x9, x8, lsl #3]
+```
+
+`+8.25e9 / 8 ≈ 1.0e9` 次迭代，量级自洽。base 二进制里 `prfm`/`prfum` 计数为 **0**，
+l3off 为 **56**（11 个放置点经展开/克隆后的份数）。
+
+#### (d) 这些预取取的是它正踩着的那条 cache line
+
+上面那条 `prfm` 的元素宽度是 `lsl #3` = 8 字节，距离 7 个元素 = **56 字节**，
+小于 64 字节的 cache line。**预取目标与当前迭代的访问在同一条线上的概率是 7/8。**
+
+dump 里的放置行把参数写得很清楚：
+
+```
+placed in ValueStore::contains for ./xercesc/util/BaseRefVectorOf.c:250 layer=loop
+  count=64769 avg=54 max=977 src=L1:0.642/L2:0.160/L3:0.198/dram:0.000/remote:0.000
+  slowlat=256.0 exposed=50.0  dist=0 datadist=7 iter=74 trip=16 loop=hdr@200:d2
+```
+
+11 个 loop 层放置点**全部**是 `DirectionBIndirect`（都带 `datadist=`、都是 `dist=0`），
+`datadist` 的分布是 `1×3, 2×2, 5×2, 7×1, 16×2, 31×1`。
+从二进制里读回的距离同样落在一条线以内：
+`prfm [x9, x8, lsl #3]` 配 `add x8, iv, #1/#2/#7`（8/16/56 字节）、
+`prfum [x8, #0xc]` 配 `add x8, x8, #0x10`（16 字节）。
+
+#### (e) 为什么闸门没拦住
+
+pass 里有这道闸门，而且**本机的参数是对的**：
+
+```cpp
+bool UniversalDataPrefetch::strideCoveredByHardware(int64_t StrideBytes) const {
+  unsigned Min = TTI->getMinPrefetchStride(0, 0, 0, false);
+  unsigned LineSize = TTI->getCacheLineSize();
+  if (LineSize > 0 && LineSize < Min) Min = LineSize;
+  ...
+```
+
+`-mcpu=native` 在本机解析成 **`hip12`**（`/proc/cpuinfo` implementer 0x48 / part 0xd06，
+`llvm/lib/TargetParser/Host.cpp:301`），而 `AArch64Subtarget.cpp:337` 给 HIP12 设的是
+`CacheLineSize = 64`、`MinPrefetchStride = 1024`，所以阈值取到 64 字节，
+步长 8 字节本该被拒。
+
+**它没被调用。** `strideCoveredByHardware` 只有两个调用点
+（`UniversalDataPrefetch.cpp:2247` 的 promote 路径、`:5202` 的 AddRec 直接路径），
+而 `tryIndirectPlacement()`（`:5005`）整条路径**不做任何 cache line 判断**——
+距离 `n` 全程以"迭代数"计（`latencyInIterations` → `PrefetchMaxIterationsAhead` 钳位
+→ `fitDistanceToTripCount` → ring 的 2 的幂圆整），**从来没有换算回字节去和一条线比较**。
+`BaseRefVectorOf.c:250` 这种"基址是循环内一条 load、下标是归纳变量"的地址
+在 SCEV 里形不成 AddRec，于是走 indirect 路径，绕过了唯一那道闸门。
+
+成本模型也拦不住：`isProfitable()` 里 indirect 那支的
+`Overhead = ComputeCost * C.Profile.Count * IpcMultiplier`，`Benefit` 同样正比于
+`Count`，**`Count` 两边约掉**（交接文档 §2.3 第 3 条），剩下的是一个纯粹逐迭代的比较：
+8 条指令 对 `exposed=50.0`。模型无从知道这个循环是全程序第三热的函数的内层循环。
+而那个 `exposed=50.0` 本身就是 §17.5 那个退化——`avg=54`、`FastBaseline=4`、
+`50.0 = 54 − 4`；`slowlat=256.0` 也压在 `max=977` 的 `MaxLatency` 钳位上。
+
+#### (f) 结论与仍然成立的部分
+
+**仍然成立：**
+- §17.3 的算术：预取器多发 **+1.114%** 指令，IPC 2.33→2.30/2.27，
+  而 `stall_backend_mem` 只占 0.48–0.56% 周期、`ll_cache_miss_rd` 只占访存的 0.027%。
+  在 IPC 恒定的假设下这就是全部的 −1.0~−1.4%。
+- §17.5 的发现：`L1LatencyCycles = 4.0f` 对本机实测的纯 L1 延迟（523 上 9.50 周期）
+  太低，`exposed` 退化成 `avg − 4`，两道闸门同时失效。
+
+**被推翻：**
+- §17.6 / §17.7 的归因（Layer 3 的按调用点复制是乘数）。
+- §17.8 结尾的预测（`minexposed=10` 能拿回 ~1%）。
+- 本轮中途的第二个假设（Layer 3 按 caller 频率付账）。
+
+**新结论：523 的 +12.3e9 指令来自 11 个 `DirectionBIndirect` 的 loop 层放置点，
+其中 ~2/3 来自 `ValueStore::contains` 一个函数；它们每次迭代付 8 条指令，
+去预取一个平均落在自己已经踩着的那条 cache line 上的地址。
+`tryIndirectPlacement()` 没有任何字节距离 / cache line 判断，
+而 `isProfitable()` 约掉了 `Count`，因此既不知道距离太近、也不知道循环有多热。**
+
+**下一步**（都还没做，且都是行为改动，按流程要先写 spec + lit，
+并先证明不打补丁时 lit FAIL）：
+
+1. 在 `tryIndirectPlacement()` 里补一道字节距离闸门：
+   `n × 元素宽度` 必须至少一条 cache line，否则拒绝（或把 `n` 抬到一条线以上，
+   但那会撞上 `fitDistanceToTripCount`——`trip=16` 的循环给不出这个距离，
+   正确的答案多半是拒绝，或者走 `promoteToEnclosingLoop`）。
+   这一条能直接解释并消除 523 上 9/11 的放置点。
+2. `isProfitable()` 需要一个插入点频率的概念，不能让 `Count` 两边约掉。
+3. `FastBaseline` 换成来自 TTI / profile 的值，并拆掉 `MaxLatency` 钳位（§17.5）。
+
+先做第 1 条：它是唯一一条已经被反汇编逐条证实、且不需要新的延迟模型的。
