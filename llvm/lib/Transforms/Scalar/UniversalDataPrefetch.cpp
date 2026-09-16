@@ -685,13 +685,15 @@ static cl::opt<unsigned> PrefetchMinShortLoopDistance(
 // The cloned-slice path carries its distance in iterations from end to end and
 // never converts it back to bytes, so nothing on it notices a prefetch aimed
 // inside the line the loop is already reading. Such a prefetch cannot help at
-// any latency or trip count, and it is not free: in 523.xalancbmk_r eleven of
-// them cost eight instructions an iteration to ask for 8, 16 and 56 bytes
-// ahead of a 64-byte line. Off by default because the case for it is a
-// disassembly and not yet a measurement; see the spec named in section 5.2 of
-// the design document for what would turn it on.
+// any latency or trip count, and it is not free: in 523.xalancbmk_r they cost
+// eight instructions an iteration to ask for 8, 16 and 56 bytes ahead of a
+// 64-byte line. On by default: turning it on is worth 3.30% on that subject
+// (n=10, 95% CI [+2.65%, +3.96%], ten rounds of ten agreeing, against a
+// zero-difference control whose interval contains zero), and it refuses
+// nothing on 505.mcf_r, whose candidates are the genuine indirections this
+// leaves alone. Section 19 of the measurement record.
 static cl::opt<bool> PrefetchIndirectLineGate(
-    "prefetch-indirect-line-gate", cl::init(false), cl::Hidden,
+    "prefetch-indirect-line-gate", cl::init(true), cl::Hidden,
     cl::desc("Refuse a cloned-slice prefetch whose address is a known distance "
              "from the address being read and that distance is less than one "
              "cache line. Where the distance is not a fixed number -- a "
