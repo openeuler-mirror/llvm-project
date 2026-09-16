@@ -2246,3 +2246,129 @@ bash upf_tools/scripts/dump.sh 505.mcf_r upf_opt
 2. §17.9 那条字节距离闸门（523 那一侧）照原计划做。
 3. 这次的诊断行让"哪一道闸门"成为可测量的量，后续每一次覆盖率改动都可以用
    同一张直方图前后对比来验收，不必反汇编。
+
+---
+
+## 19. 给 `tryIndirectPlacement()` 补字节距离闸门：落地前的普查（2026-09-17）
+
+### 19.1 问的是什么
+
+§17.9 用反汇编证实：523.xalancbmk_r 上 loop 层的 `DirectionBIndirect` 放置点
+每次迭代付 8 条指令发一条预取，而预取的字节距离普遍不足一条 cache line
+（`ValueStore::contains` 里是 7 × 8 = 56 字节 < 64），取的是自己已经踩着的那条线。
+根因是 `tryIndirectPlacement()` 整条路径把距离**从头到尾按迭代数携带**，
+从不换算回字节，而唯一那道 cache line 闸门 `strideCoveredByHardware()`
+只挂在 AddRec 和 promote 两条路径上。
+
+本节要回答的是：补上这道闸门之后，**在真实插入点上它到底拒了什么、放过了什么**。
+spec 与 plan 见 `docs/superpowers/specs/2026-09-16-indirect-line-distance-design.md`
+和 `docs/superpowers/plans/2026-09-16-indirect-line-distance.md`。
+单一变量是 `-prefetch-indirect-line-gate`（本次提交里默认仍为 `false`）。
+
+### 19.2 正确性
+
+- 新 lit `llvm/test/Transforms/UniversalDataPrefetch/indirect-line-distance.ll`：
+  同一份 profile、同一个 `datadist=18`，`i64` 元素（144 字节）必须放置、
+  `i8` 元素（18 字节）必须以 `reason=ByteDistance@` 拒绝；闸门关时两者都放置。
+  **不打补丁时 FAIL 已证明**：把闸门条件改成 `if (false && PrefetchIndirectLineGate)`
+  重建后该文件 FAIL，恢复后 PASS。
+- `llvm/test/Transforms/UniversalDataPrefetch/`：**97/97**（96 旧 + 新文件）。
+- `llvm/test/CodeGen/AArch64/`：3536 个测试，**3431 passed / 0 failed /
+  2 expectedly failed**。第一次跑时有 19 个失败，与本改动无关：9 个 `cgdata-*`
+  需要 `llvm-cgdata`、另外 10 个（`dbg-*-tag-offset` ×4、`debug-info-sve-*` ×2、
+  `hwasan-prefer-fp`、`sign-return-address-cfi-negate-ra-state`、
+  `wrong-callee-save-size-*`、`xray-custom-log`）需要 `llvm-dwarfdump`，
+  而这两个工具**根本没在 `build_relase/` 里建过**。建出来之后全绿——
+  连交接文档里记的两个"既有失败"（`O0-pipeline.ll`、
+  `arm64-opt-remarks-lazy-bfi.ll`）现在也不出现了。
+
+### 19.3 命令
+
+```bash
+cd /home/lzy/speccpu2017
+upf_tools/scripts/dump.sh 523.xalancbmk_r upf_opt \
+  -Wl,-mllvm,-prefetch-indirect-line-gate=false   # 同理 =true
+upf_tools/scripts/dump.sh 505.mcf_r upf_opt \
+  -Wl,-mllvm,-prefetch-indirect-line-gate=false   # 同理 =true
+```
+
+`cl::opt` 取最后一次出现，所以追加的旗标覆盖归档命令里已有的。
+四次都是完整 ThinLTO 链接，跑之前 `pgrep -c specperl` 为 0。
+原始 dump 在 `/tmp/upfdump/{523,505}.gate_{false,true}.txt`。
+
+### 19.4 结果
+
+| | placed | rejected | 其中 ByteDistance |
+|---|---|---|---|
+| 523 闸门关 | 27 | 539 | 0 |
+| 523 闸门开 | **19** | 547 | **15** |
+| 505 闸门关 | 2 | 63 | 0 |
+| 505 闸门开 | 2 | 63 | 0 |
+
+`reason=` 直方图（523）：`Distance` 485 → 482，`Profit` 38 → 36，
+`Safety` 15 → 14，`Budget` 1 → 0，新增 `ByteDistance` 15。
+15 次拒绝只换来净少 8 个放置点，因为其中 7 个站点本来就会被后面某道闸门拒掉，
+现在只是提前在这里被拒，类别从 `Distance`/`Profit`/`Safety`/`Budget` 转了过来。
+
+净少的 8 个 = 消失 10 个、新增 2 个：
+
+**消失**（函数 → 站点）
+- `ValueStore::contains`、`ValueStore::startValueScope`、
+  `FieldActivator::startValueScopeFor` → `BaseRefVectorOf.c:250`
+  —— §17.9 反汇编实测 +8.25e9 指令的就是这一组
+- `RefVectorOf<ValueStackOf<int>>::~RefVectorOf` ×2 → `RefVectorOf.c:47`
+- `IGXMLScanner::buildAttList`、`SAX2XMLReaderImpl::startElement`
+  → `BaseRefVectorOf.c:242`
+- `IGXMLScanner::buildAttList` → `IGXMLScanner2.cpp:146`
+- `XPathMatcher::startElement` → `XPathMatcher.cpp:160`
+- `XPathMatcher::endElement` → `XPathMatcher.cpp:302`
+
+**新增**（腾出预算后同一函数里换了更远的候选）
+- `ValueStore::contains` → `ValueVectorOf.c:217`
+- `FieldActivator::startValueScopeFor` → `IC_Field.hpp:61`
+
+放置距离直方图（`datadist`，关 → 开）：
+`1: 4→1`、`2: 3→1`、`4: 1→1`、`5: 2→0`、`6: 1→0`、`7: 1→0`、
+`13/16/26/31/57/64: 不变`、`128→0`、新增 `40` 和 `256`。
+**注意 `datadist` 不是字节距离**——另一个因子是元素宽度，而 dump 不打印它。
+所以 1、2、4 上活下来的那几个，要么是宽元素本来就跨过了一条线，
+要么是距离根本不是定值（真正的 `b[a[i]]`，闸门按设计保持沉默）。
+本次普查没有把这两类分开。
+
+### 19.5 闸门关 == 打补丁前
+
+把两侧 dump 里的决策行抽出来排序后对比：
+
+```bash
+grep --text -oE '\[Prefetch\] (placed|rejected) in [^ ]+ for [^ ]+ layer=[a-z]+' \
+  | sort
+```
+
+**566 行，完全一致。** LTO 链接是每个 backend 线程各写各的 stderr，
+整行逐字节 diff 会看到交错乱码（`0[Prefetch]`、`Function: [Prefetch] candidate in ...`），
+必须按抽取 + 排序后的决策子串比，这是本节的一个方法学教训。
+
+### 19.6 一处必须记下来的出入
+
+本次普查闸门关时是 **27** 个放置点、全部 `layer=loop`；
+而 §17.4 记的是 **58**（chain 49 + loop 9 + cross-function 0），
+§17.9 说的是 **11** 个 loop 层放置点。三个数字互不相同。
+归档的 `upf_opt` 链接命令显然与 §17.4/§17.9 当时用的不是同一条
+（那两节之后翻过两次默认值、也重建过 benchmark）。
+
+**这不影响本节的结论**：off/on 两侧是同一条命令、同一次运行、同一个二进制树，
+前后对比仍然是单一变量。但它意味着 plan 里原先写的验收口径"11 → ≤2"无从对照，
+已按实测数字改写成"27 → 19，其中 15 次 ByteDistance 拒绝"。
+同时它把一个更早的问题重新提出来：**§17.4 的 58 处放置点这个数字本身需要复核**，
+在它被复核之前，不要再拿 §17.4/§17.9 的绝对条数和后续任何普查相减。
+
+### 19.7 结论与下一步
+
+- 闸门按设计工作：只在字节距离是定值且不足一条 cache line 时开火，
+  真正的 `b[a[i]]` 不受影响，505 这个纯指针追逐的对照组一条都没动。
+- 它精确命中了 §17.9 用反汇编点名的那一组站点。
+- **默认值本次仍为 `false`**。翻默认需要 523 的 A/B（n=10、绑核 383、ABBA），
+  按 §19.8 补上；那是本节的测量另一半，跑完之前这里只是一次静态普查。
+
+### 19.8 A/B（待补）
+

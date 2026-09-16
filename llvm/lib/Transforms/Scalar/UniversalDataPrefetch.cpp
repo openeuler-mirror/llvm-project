@@ -682,6 +682,22 @@ static cl::opt<unsigned> PrefetchMinShortLoopDistance(
              "than the loop being skipped. Give up if that leaves fewer than "
              "this many iterations of lead time."));
 
+// The cloned-slice path carries its distance in iterations from end to end and
+// never converts it back to bytes, so nothing on it notices a prefetch aimed
+// inside the line the loop is already reading. Such a prefetch cannot help at
+// any latency or trip count, and it is not free: in 523.xalancbmk_r eleven of
+// them cost eight instructions an iteration to ask for 8, 16 and 56 bytes
+// ahead of a 64-byte line. Off by default because the case for it is a
+// disassembly and not yet a measurement; see the spec named in section 5.2 of
+// the design document for what would turn it on.
+static cl::opt<bool> PrefetchIndirectLineGate(
+    "prefetch-indirect-line-gate", cl::init(false), cl::Hidden,
+    cl::desc("Refuse a cloned-slice prefetch whose address is a known distance "
+             "from the address being read and that distance is less than one "
+             "cache line. Where the distance is not a fixed number -- a "
+             "genuine b[a[i]], whose target is whatever a[i+n] holds -- the "
+             "candidate is left alone."));
+
 // Which of the three ways of reaching a load are allowed to produce
 // candidates. Both default on; they exist to bisect a regression down to the
 // path that caused it, which is the only method that has held up here --
@@ -925,6 +941,8 @@ STATISTIC(NumPreLoopPrefetches, "Prefetches inserted in a loop preheader");
 STATISTIC(NumPromotedPrefetches,
           "Prefetches for a short inner loop issued from the enclosing loop");
 STATISTIC(NumSkippedSameCacheLine, "Candidates already covered by another's line");
+STATISTIC(NumSkippedByteDistance,
+          "Cloned-slice candidates prefetching inside the line being read");
 STATISTIC(NumStreamingPrefetches,
           "Prefetches asking the hardware to drop the line");
 
@@ -1365,6 +1383,9 @@ private:
   bool fitDistanceToTripCount(Loop *L, unsigned &Distance);
   bool distanceWithinReach(Loop *L, unsigned Raw);
   bool strideCoveredByHardware(int64_t StrideBytes) const;
+  std::optional<uint64_t> indirectByteDistance(const PrefetchCandidate &C,
+                                               const IndirectAccessInfo &Info,
+                                               unsigned Distance);
   bool promoteToEnclosingLoop(const PrefetchCandidate &C,
                               const SCEVAddRecExpr *AddRec,
                               PlacementDecision &P);
@@ -2244,6 +2265,71 @@ bool UniversalDataPrefetch::strideCoveredByHardware(int64_t StrideBytes) const {
   LLVM_DEBUG(dbgs() << "  Stride " << Abs << " < min " << Min
                     << ", the hardware follows it, skipping\n");
   return true;
+}
+
+/// Whether \p Target is anywhere in what computes \p Root. Asked of an address
+/// base and an induction variable, so the walk is over a short slice of
+/// arithmetic; the visited set bounds it against a diamond and the depth limit
+/// against an address expression that is not the small thing this is for.
+static bool valueReachesFrom(Value *Root, Value *Target) {
+  SmallPtrSet<Value *, 16> Seen;
+  SmallVector<Value *, 16> Work{Root};
+  unsigned Budget = 256;
+  while (!Work.empty() && Budget--) {
+    Value *V = Work.pop_back_val();
+    if (V == Target)
+      return true;
+    if (!Seen.insert(V).second)
+      continue;
+    if (auto *I = dyn_cast<Instruction>(V))
+      append_range(Work, I->operands());
+  }
+  // Out of budget is "cannot say", and every caller wants that read as "yes,
+  // it might" -- the answer that refuses to use the number rather than one
+  // that trusts a walk that did not finish.
+  return !Work.empty();
+}
+
+/// How far, in bytes, the address a cloned slice prefetches lies from the
+/// address this iteration reads -- where that is a fixed number at all.
+///
+/// The clone runs the slice with the induction variable advanced by \p Distance
+/// iterations, so the two addresses differ by whatever \p Distance iterations
+/// of the address's own recurrence come to. That recurrence exists only when
+/// the induction variable reaches the target pointer through affine arithmetic
+/// alone. For a genuine b[a[i]] the prefetched address is whatever a[i+n] turns
+/// out to hold, which is not a quantity this pass can have, and the answer is
+/// None.
+///
+/// SCEV cannot be asked for it directly: the shape this is for is one it
+/// refuses to make an AddRec of, because the base is read out of memory inside
+/// the loop and so is not loop-invariant. Subtracting the base back out is what
+/// leaves the offset, and the offset is affine. That subtraction is only
+/// meaningful if the clone computes the same base as the loop does, which is
+/// why a base the induction variable reaches disqualifies the whole question:
+/// there the terms would cancel on paper while differing in fact.
+std::optional<uint64_t> UniversalDataPrefetch::indirectByteDistance(
+    const PrefetchCandidate &C, const IndirectAccessInfo &Info,
+    unsigned Distance) {
+  auto *GEP = dyn_cast<GetElementPtrInst>(C.Load->getPointerOperand());
+  if (!GEP)
+    return std::nullopt;
+
+  Value *Base = GEP->getPointerOperand();
+  if (!Info.IV || valueReachesFrom(Base, Info.IV))
+    return std::nullopt;
+
+  const SCEV *Offset =
+      SE->getMinusSCEV(SE->getSCEV(GEP), SE->getSCEV(Base));
+  const auto *AddRec = dyn_cast<SCEVAddRecExpr>(Offset);
+  if (!AddRec || AddRec->getLoop() != C.L || !AddRec->isAffine())
+    return std::nullopt;
+
+  const auto *Step = dyn_cast<SCEVConstant>(AddRec->getStepRecurrence(*SE));
+  if (!Step)
+    return std::nullopt;
+
+  return (uint64_t)std::abs(Step->getAPInt().getSExtValue()) * Distance;
 }
 
 /// A loop too short to be prefetched from the inside can still be prefetched,
@@ -5123,6 +5209,23 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
       n = GrowthFits ? Up : (1u << Log2_32(n));
       LLVM_DEBUG(dbgs() << "  Ring buffer: distance " << Before
                         << " rounded to " << n << "\n");
+    }
+  }
+
+  // The distance is final here and not before: the trip-count fit and the
+  // ring's rounding both move it, and it is the number the clone actually
+  // advances by that decides which line the prefetch names. A prefetch inside
+  // the line this iteration is reading is not early or late, it is nothing --
+  // the demand load brings that line in either way -- and on this path it costs
+  // eight instructions an iteration to ask for it.
+  if (PrefetchIndirectLineGate) {
+    unsigned LineSize = TTI->getCacheLineSize();
+    std::optional<uint64_t> Bytes = indirectByteDistance(C, P.Indirect, n);
+    if (LineSize && Bytes && *Bytes < LineSize) {
+      LLVM_DEBUG(dbgs() << "  Prefetching " << *Bytes << " bytes ahead of a "
+                        << LineSize << "-byte line, skipping\n");
+      PREFETCH_SKIP(NumSkippedByteDistance);
+      return false;
     }
   }
 
