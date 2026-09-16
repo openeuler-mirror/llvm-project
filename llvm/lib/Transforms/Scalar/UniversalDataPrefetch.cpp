@@ -928,6 +928,41 @@ STATISTIC(NumSkippedSameCacheLine, "Candidates already covered by another's line
 STATISTIC(NumStreamingPrefetches,
           "Prefetches asking the hardware to drop the line");
 
+/// Which gate last refused a candidate, for `-prefetch-verbose-dump` to name.
+///
+/// The counters above already hold this, and in the build this pass is measured
+/// in they hold it nowhere: Release with `LLVM_FORCE_ENABLE_STATS` off makes
+/// `STATISTIC` a class whose `operator++` does nothing and which `-stats` never
+/// prints, and takes `LLVM_DEBUG` with it. So every refusal was recorded into
+/// storage that is compiled out, and the one output that survives -- `errs()`
+/// under the verbose dump -- was written only where a prefetch was placed. A
+/// census could say a candidate was reported and never placed; it could not say
+/// what stopped it.
+///
+/// The line number is the load-bearing half. There are seven counters and some
+/// sixty refusal sites, so the counter names a category -- `Safety` covers both
+/// "the callee is indirect" and "the index load is not clamped" -- while
+/// `__LINE__` names exactly one `if`, and names it without anyone having to
+/// invent and then keep correct sixty descriptive strings.
+///
+/// `thread_local` because an LTO link compiles one module per backend thread;
+/// a slot shared across them would report one thread's refusal against
+/// another thread's candidate.
+static thread_local const char *LastSkipCounter = nullptr;
+static thread_local unsigned LastSkipLine = 0;
+
+/// Bump a skip counter and remember which one it was and where.
+///
+/// Every `++NumSkipped*` in this file goes through here. The counter behaves
+/// exactly as before in a build that has counters; the slots are what a build
+/// without them reads.
+#define PREFETCH_SKIP(Counter)                                                 \
+  do {                                                                         \
+    ++(Counter);                                                               \
+    LastSkipCounter = #Counter;                                                \
+    LastSkipLine = __LINE__;                                                   \
+  } while (0)
+
 // ============================================================================
 // Data structures
 // ============================================================================
@@ -1208,6 +1243,18 @@ public:
   void reportCandidate(const PrefetchCandidate &C);
   void reportInsertion(const PrefetchCandidate &C, const PlacementDecision &P);
 
+  /// Name the gate that turned a candidate away, with the same profile figures
+  /// the candidate line carried so a census can be grouped by reason without
+  /// joining the two back together.
+  ///
+  /// Refusals are the candidate lines minus the placed ones, which is how they
+  /// were read until now -- a set difference that says a load was refused and
+  /// nothing about by what. Which of the two questions matters depends on the
+  /// benchmark: 523 places where nothing misses, and 505 refuses 29 of the 31
+  /// candidates whose accesses miss a fifth of the time. The second of those
+  /// cannot be worked on from placement lines at all.
+  void reportRejection(const PrefetchCandidate &C);
+
   /// Drop what the last module's scan found. An LTO link compiles one module
   /// per backend thread and destroys it before the next, so the cache has to
   /// be given up at every module boundary rather than left for a pointer
@@ -1376,7 +1423,7 @@ void UniversalDataPrefetch::precomputeDelinquentInfo() {
             // about the same load from several places; this walk sees each
             // load in the module once.
             if (isTranslationBound(*LPE)) {
-              ++NumSkippedTlbWalk;
+              PREFETCH_SKIP(NumSkippedTlbWalk);
               LLVM_DEBUG(dbgs()
                          << "  Waits on translation, not data (walks "
                          << LPE->tlbWalkShare() << " vs misses "
@@ -1735,7 +1782,7 @@ bool UniversalDataPrefetch::isMissThroughputSaturated(Loop *L) {
 
   LLVM_DEBUG(dbgs() << "  [MissDensity] Skipping loop: memory-throughput "
                        "saturated\n");
-  ++NumSkippedMissDensity;
+  PREFETCH_SKIP(NumSkippedMissDensity);
   return true;
 }
 
@@ -1961,7 +2008,7 @@ bool UniversalDataPrefetch::isOnColdPath(const Instruction *I, Loop *L) {
   LLVM_DEBUG(dbgs() << "  [ColdPath] " << *I << " runs on " << Fraction
                     << " of the iterations of "
                     << L->getHeader()->getName() << ", skipping\n");
-  ++NumSkippedColdPath;
+  PREFETCH_SKIP(NumSkippedColdPath);
   return true;
 }
 
@@ -2143,7 +2190,7 @@ bool UniversalDataPrefetch::distanceWithinReach(Loop *L, unsigned Raw) {
   LLVM_DEBUG(dbgs() << "  Distance " << Raw << " is past the cap of "
                     << PrefetchMaxIterationsAhead
                     << " and nothing bounds the trip count, skipping\n");
-  ++NumSkippedDistance;
+  PREFETCH_SKIP(NumSkippedDistance);
   return false;
 }
 
@@ -2164,7 +2211,7 @@ bool UniversalDataPrefetch::fitDistanceToTripCount(Loop *L,
     LLVM_DEBUG(dbgs() << "  Trip count " << TripCount
                       << " leaves only " << Reduced
                       << " iterations of lead time, skipping\n");
-    ++NumSkippedDistance;
+    PREFETCH_SKIP(NumSkippedDistance);
     return false;
   }
 
@@ -2858,7 +2905,7 @@ void UniversalDataPrefetch::dedupCacheLines(
     }
 
     Covered->Profile = Merged;
-    ++NumSkippedSameCacheLine;
+    PREFETCH_SKIP(NumSkippedSameCacheLine);
 
     LLVM_DEBUG(dbgs() << "  [Dedup] " << *C.Load
                       << " shares a cache line with " << *Covered->Load
@@ -3798,7 +3845,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
         if (!DT->dominates(ArgInst, InsertPt)) {
           LLVM_DEBUG(dbgs() << "  [PartialInline] Arg " << ArgNo
                             << " does not dominate header, skipping\n");
-          ++NumSkippedSafety;
+          PREFETCH_SKIP(NumSkippedSafety);
           return false;
         }
       }
@@ -3814,7 +3861,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
         if (!DT->dominates(ArgInst, InsertPt)) {
           LLVM_DEBUG(dbgs() << "  [PartialInline] Arg " << ArgNo
                             << " does not dominate call site, skipping\n");
-          ++NumSkippedSafety;
+          PREFETCH_SKIP(NumSkippedSafety);
           return false;
         }
       }
@@ -4018,7 +4065,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     if (isa<Constant>(AddrObj) && !isa<GlobalValue>(AddrObj)) {
       LLVM_DEBUG(dbgs() << "  Prefetch address names no object: " << *ClonedPtr
                         << "\n");
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       dropArm();
       continue;
     }
@@ -4039,7 +4086,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     if (!ReachesInsertPt(ClonedPtr)) {
       LLVM_DEBUG(dbgs() << "  Prefetch address does not reach the insertion "
                            "point: " << *ClonedPtr << "\n");
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       dropArm();
       continue;
     }
@@ -5006,20 +5053,20 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
                                                  PlacementDecision &P) {
   if (!analyzeIndirectAccess(C, P.Indirect)) {
     LLVM_DEBUG(dbgs() << "  Indirect access analysis failed, skipping\n");
-    ++NumSkippedDistance;
+    PREFETCH_SKIP(NumSkippedDistance);
     return false;
   }
 
   const LoadProfileEntry *TargetProfile = getLoadProfile(C.Load);
   if (!TargetProfile || !isDelinquentLoad(*TargetProfile)) {
     LLVM_DEBUG(dbgs() << "  Target load not delinquent, skipping indirect\n");
-    ++NumSkippedDistance;
+    PREFETCH_SKIP(NumSkippedDistance);
     return false;
   }
 
   unsigned IterTime = estimateIterationTime(C.L);
   if (IterTime == 0) {
-    ++NumSkippedDistance;
+    PREFETCH_SKIP(NumSkippedDistance);
     return false;
   }
 
@@ -5084,7 +5131,7 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
 
   BasicBlock *Preheader = C.L->getLoopPreheader();
   if (!Preheader) {
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -5107,7 +5154,7 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   IVBoundRoute Route =
       classifyIVBound(C.L, P.Indirect.IV, *SE, BoundProbe, EndVal, LastVal);
   if (Route == IVBoundRoute::None) {
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
   bool CanBoundCheck =
@@ -5122,7 +5169,7 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   if (!CanBoundCheck && !P.Indirect.IndexLoads.empty()) {
     LLVM_DEBUG(dbgs() << "  No loop bound to clamp the index load's "
                          "address to, skipping\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -5169,7 +5216,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     unsigned IterTime = estimateIterationTime(C.L);
     LLVM_DEBUG(dbgs() << "  [findPlacement] IterTime=" << IterTime << "\n");
     if (IterTime == 0) {
-      ++NumSkippedDistance;
+      PREFETCH_SKIP(NumSkippedDistance);
       return P;
     }
 
@@ -5200,7 +5247,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     if (const auto *ConstStride =
             dyn_cast<SCEVConstant>(AddRec->getStepRecurrence(*SE))) {
       if (strideCoveredByHardware(ConstStride->getAPInt().getSExtValue())) {
-        ++NumSkippedDistance;
+        PREFETCH_SKIP(NumSkippedDistance);
         return P;
       }
     } else {
@@ -5223,7 +5270,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     BasicBlock *Preheader = C.L->getLoopPreheader();
     if (!Preheader) {
       LLVM_DEBUG(dbgs() << "  No preheader, skipping\n");
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       return P;
     }
 
@@ -5231,7 +5278,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
                           "prefetch_addr");
     if (!Expander.isSafeToExpand(PrefetchAddrSCEV)) {
       LLVM_DEBUG(dbgs() << "  Prefetch address not safe to expand, skipping\n");
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       return P;
     }
 
@@ -5278,7 +5325,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     Function *Callee = C.CallSite->getCalledFunction();
     if (!Callee) {
       LLVM_DEBUG(dbgs() << "  [DirectionA] No direct callee, skipping\n");
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       return P;
     }
 
@@ -5286,12 +5333,12 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     PlacementDecision::CalleeSliceData SliceInfo;
     if (!analyzeCalleeSlice(Callee, C.Load, C.CallSite, nullptr, SliceInfo)) {
       LLVM_DEBUG(dbgs() << "  [DirectionA] Callee slice unsafe, skipping\n");
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       return P;
     }
 
     if (!shouldPartialInline(Callee, C.CallSite)) {
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       return P;
     }
 
@@ -5330,7 +5377,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     });
 
     if (InsnsBetween < MinInsns) {
-      ++NumSkippedDistance;
+      PREFETCH_SKIP(NumSkippedDistance);
       return P;
     }
 
@@ -5432,7 +5479,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
                           << " < 50% latency " << NeededLatency
                           << " (dist=" << Dist << " iterTime=" << IterTime
                           << "), skipping\n");
-        ++NumSkippedDistance;
+        PREFETCH_SKIP(NumSkippedDistance);
         return false;
       }
     }
@@ -5527,7 +5574,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
                     << " Profitable=" << (Profitable ? "yes" : "no") << "\n");
 
   if (!Profitable) {
-    ++NumSkippedProfit;
+    PREFETCH_SKIP(NumSkippedProfit);
     return false;
   }
 
@@ -5535,7 +5582,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   if (Budget < Cost) {
     LLVM_DEBUG(dbgs() << "  [Budget] needs at least " << Cost
                       << " instructions, " << Budget << " left\n");
-    ++NumSkippedBudget;
+    PREFETCH_SKIP(NumSkippedBudget);
     return false;
   }
 
@@ -5920,7 +5967,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   Module *M = F.getParent();
 
   if (!Preheader) {
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -5930,7 +5977,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   const SCEVAddRecExpr *IndexAddRec = dyn_cast<SCEVAddRecExpr>(IndexPtrSCEV);
   if (!IndexAddRec || !IndexAddRec->isAffine()) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: index ptr not affine AddRec\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -5940,7 +5987,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   SCEVExpander Expander(*SE, M->getDataLayout(), "ring");
   if (!Expander.isSafeToExpand(BaseSCEV) || !Expander.isSafeToExpand(StrideSCEV)) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: SCEV not safe to expand\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -5949,7 +5996,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // iteration, which is what makes element 0 known to be in bounds.
   if (!L->isRotatedForm()) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: loop is not in rotated form\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -5966,7 +6013,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   PHINode *IV = Info.IV;
   Type *IVTy = IV->getType();
   if (!IVTy->isIntegerTy()) {
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -5974,7 +6021,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   if (!Latch || pred_size(Header) != 2 || !isPowerOf2_32(n)) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: need a simplified loop and a "
                        << "power-of-two size (n=" << n << ")\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -5984,7 +6031,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   const SCEV *BTCSCEV = SE->getBackedgeTakenCount(L);
   if (isa<SCEVCouldNotCompute>(BTCSCEV) || !Expander.isSafeToExpand(BTCSCEV)) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: backedge-taken count unavailable\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -6106,7 +6153,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   const SCEV *LastIVSCEV = findIVLastValueSCEV(L, IV, *SE, Expander);
   if (!LastIVSCEV) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: last induction value unavailable\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
   Value *Bound = Expander.expandCodeFor(LastIVSCEV, IVTy,
@@ -6124,7 +6171,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   for (Instruction *I : Info.PreIndexInsts) {
     Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".rb");
     if (!Clone) {
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       return false;
     }
     LLVM_DEBUG(dbgs() << "  Cloned pre-index: " << *Clone << "\n");
@@ -6141,7 +6188,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   }
   if (!NewIndexPtr || NewIndexPtr == OrigIndexPtr) {
     LLVM_DEBUG(dbgs() << "  Cannot find transformed index ptr\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -6165,7 +6212,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   for (Instruction *I : Info.PostIndexInsts) {
     Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".rb");
     if (!Clone) {
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       return false;
     }
     LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
@@ -6181,7 +6228,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   }
   if (!DataPrefetchAddr) {
     LLVM_DEBUG(dbgs() << "  Cannot determine data prefetch address\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
   // Must be a real address. Casting an integer here would silently turn an
@@ -6189,7 +6236,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   if (!DataPrefetchAddr->getType()->isPointerTy()) {
     LLVM_DEBUG(dbgs() << "  Data prefetch address is not a pointer: "
                       << *DataPrefetchAddr << "\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -6294,7 +6341,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   Type *IVTy = IV->getType();
   if (!IVTy->isIntegerTy() && !IVTy->isPointerTy()) {
     LLVM_DEBUG(dbgs() << "  IV is neither an integer nor a pointer\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -6306,7 +6353,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   IVBoundRoute Route = classifyIVBound(L, IV, *SE, BoundExp, EndVal, LastVal);
   if (Route == IVBoundRoute::None) {
     LLVM_DEBUG(dbgs() << "  Cannot get loop bounds for boundary check\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -6353,7 +6400,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     // dereference of an address the loop may never reach. findPlacement rejects
     // that combination; this is the second line of defence.
     LLVM_DEBUG(dbgs() << "  No bound to clamp the index load's address to\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
   LLVM_DEBUG(if (Bound) dbgs() << "  Bound: " << *Bound << "\n");
@@ -6423,7 +6470,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   Value *DataPrefetchAddr = cloneUpto(DataAddrSrc, n, ".pref");
   if (!DataPrefetchAddr) {
     LLVM_DEBUG(dbgs() << "  Cannot determine data prefetch address\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
   // Must be a real address. Casting an integer here would silently turn an
@@ -6431,7 +6478,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   if (!DataPrefetchAddr->getType()->isPointerTy()) {
     LLVM_DEBUG(dbgs() << "  Data prefetch address is not a pointer: "
                       << *DataPrefetchAddr << "\n");
-    ++NumSkippedSafety;
+    PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
@@ -6658,7 +6705,7 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
     // Clone the safe address slice from callee to caller, insert prefetch
     // before the call site. Distance = 0 (one-shot, no loop).
     if (!P.CalleeSlice || !P.CalleeSlice->Safe) {
-      ++NumSkippedSafety;
+      PREFETCH_SKIP(NumSkippedSafety);
       return false;
     }
     return generatePartialInlinePrefetch(C, *P.CalleeSlice, nullptr, 0);
@@ -6725,6 +6772,28 @@ void UniversalDataPrefetch::reportCandidate(const PrefetchCandidate &C) {
   raw_string_ostream OS(Line);
   OS << "[Prefetch] candidate in " << F.getName() << " for ";
   reportCandidateFields(OS, C);
+  OS << "\n";
+  errs() << Line;
+}
+
+void UniversalDataPrefetch::reportRejection(const PrefetchCandidate &C) {
+  if (!PrefetchVerboseDump)
+    return;
+  std::string Line;
+  raw_string_ostream OS(Line);
+  OS << "[Prefetch] rejected in " << F.getName() << " for ";
+  reportCandidateFields(OS, C);
+  OS << " reason=";
+  if (LastSkipCounter) {
+    // The counters are all named NumSkippedSomething; the prefix says nothing
+    // the word `rejected` has not already said.
+    OS << StringRef(LastSkipCounter).drop_front(StringRef("NumSkipped").size())
+       << "@" << LastSkipLine;
+  } else {
+    // A refusal path that bumps no counter. That is a finding about the pass,
+    // not a hole in this line: it names a gate nobody ever instrumented.
+    OS << "Unrecorded@0";
+  }
   OS << "\n";
   errs() << Line;
 }
@@ -6827,6 +6896,11 @@ bool UniversalDataPrefetch::run() {
     LLVM_DEBUG(dbgs() << "\n[UniversalPrefetch] Processing candidate: "
                       << *C.Load << "\n");
     reportCandidate(C);
+    // Whatever a previous candidate's refusal left behind says nothing about
+    // this one. A gate that bumps no counter has to come out as unrecorded
+    // rather than as the last gate that did.
+    LastSkipCounter = nullptr;
+    LastSkipLine = 0;
 
     // Step 2: For Layer 2 (cross-function), try partial inlining.
     // Clone the safe address computation from the callee, offset the IV
@@ -6834,12 +6908,14 @@ bool UniversalDataPrefetch::run() {
     if (C.Layer == CandidateLayer::CrossFunction) {
       Function *Callee = C.CallSite->getCalledFunction();
       if (!Callee) {
-        ++NumSkippedSafety;
+        PREFETCH_SKIP(NumSkippedSafety);
+        reportRejection(C);
         continue;
       }
 
       if (!shouldPartialInline(Callee, C.CallSite)) {
-        ++NumSkippedSafety;
+        PREFETCH_SKIP(NumSkippedSafety);
+        reportRejection(C);
         continue;
       }
 
@@ -6847,40 +6923,50 @@ bool UniversalDataPrefetch::run() {
       PlacementDecision::CalleeSliceData SliceInfo;
       if (!analyzeCalleeSlice(Callee, C.Load, C.CallSite, C.L, SliceInfo)) {
         LLVM_DEBUG(dbgs() << "  Layer 2: callee slice unsafe, skipping\n");
-        ++NumSkippedSafety;
+        PREFETCH_SKIP(NumSkippedSafety);
+        reportRejection(C);
         continue;
       }
 
       // Compute prefetch distance
       unsigned IterTime = estimateIterationTime(C.L);
       if (IterTime == 0) {
-        ++NumSkippedDistance;
+        PREFETCH_SKIP(NumSkippedDistance);
+        reportRejection(C);
         continue;
       }
       unsigned Distance = latencyInIterations(C.Profile, IterTime);
-      if (!distanceWithinReach(C.L, Distance))
+      if (!distanceWithinReach(C.L, Distance)) {
+        reportRejection(C);
         continue;
+      }
       if (Distance > PrefetchMaxIterationsAhead) {
         LLVM_DEBUG(dbgs() << "  Layer 2: distance " << Distance << " capped at "
                           << PrefetchMaxIterationsAhead << "\n");
         Distance = PrefetchMaxIterationsAhead;
       }
 
-      if (!fitDistanceToTripCount(C.L, Distance))
+      if (!fitDistanceToTripCount(C.L, Distance)) {
+        reportRejection(C);
         continue;
+      }
 
       // Check profitability with TTI-based cost model
       PlacementDecision P;
       P.Dir = PrefetchDirection::DirectionB; // reuse DirectionB for cost
       P.CalleeSlice = std::move(SliceInfo);
-      if (!isProfitable(C, P))
+      if (!isProfitable(C, P)) {
+        reportRejection(C);
         continue;
+      }
 
       // Generate code
       unsigned Before = countHotPathInsts(C.L);
       if (generatePartialInlinePrefetch(C, *P.CalleeSlice, C.L, Distance)) {
         chargeBudget(countHotPathInsts(C.L) - Before);
         Changed = true;
+      } else {
+        reportRejection(C);
       }
       continue;
     }
@@ -6889,6 +6975,7 @@ bool UniversalDataPrefetch::run() {
     PlacementDecision P = findPlacement(C);
     if (P.Dir == PrefetchDirection::Skip) {
       LLVM_DEBUG(dbgs() << "  Skipped: no valid placement\n");
+      reportRejection(C);
       continue;
     }
 
@@ -6925,6 +7012,7 @@ bool UniversalDataPrefetch::run() {
     // Step 5: Check profitability
     if (!isProfitable(C, P)) {
       LLVM_DEBUG(dbgs() << "  Skipped: not profitable\n");
+      reportRejection(C);
       continue;
     }
 
@@ -6936,6 +7024,8 @@ bool UniversalDataPrefetch::run() {
       chargeBudget(countHotPathInsts(P.TargetLoop) - Before);
       Changed = true;
       reportInsertion(C, P);
+    } else {
+      reportRejection(C);
     }
   }
 

@@ -2100,3 +2100,149 @@ bool UniversalDataPrefetch::strideCoveredByHardware(int64_t StrideBytes) const {
 3. `FastBaseline` 换成来自 TTI / profile 的值，并拆掉 `MaxLatency` 钳位（§17.5）。
 
 先做第 1 条：它是唯一一条已经被反汇编逐条证实、且不需要新的延迟模型的。
+
+---
+
+## 18. 505.mcf_r 为什么只插 2 条：给 dump 补上拒绝原因之后的普查（2026-09-16）
+
+### 18.1 问的是什么
+
+523 的问题是**不该插的猛插**（§17.9）。交接文档 §7 第 5 条挂着一个相反的、
+一直没解释的现象：505.mcf_r 是教科书式的 MLP 受限指针追逐负载，pass 却几乎不插。
+这一节问的是：**505 的候选被哪一道闸门拒掉的。**
+
+单一变量：无。这是一次普查，不是 A/B，不涉及运行时间。
+
+### 18.2 先撞上的墙：这个问题在当时无法回答
+
+每一处拒绝都 `++NumSkipped*`，而本机的构建是
+
+```
+CMAKE_BUILD_TYPE:STRING=Release
+LLVM_ENABLE_ASSERTIONS:BOOL=OFF
+LLVM_FORCE_ENABLE_STATS:BOOL=OFF
+```
+
+`NDEBUG` + `LLVM_FORCE_ENABLE_STATS=OFF` 使 `STATISTIC` 退化成一个 `operator++`
+什么都不做、`-stats` 永远不打印的类，`LLVM_DEBUG` 一并消失。所以 **pass 把每一次
+拒绝的理由记进了一块不存在的存储**，唯一活着的输出 `-prefetch-verbose-dump`
+只在放置成功那条路上写。普查能算出"某个候选被报告过、从未被放置"（拒绝 =
+candidate 行减 placed 行），但说不出被谁拒的。
+
+就算重建打开 stats 也不对路：统计量是每次运行的总数，它说"41 个候选没过安全检查"，
+不说"这一条 load 没过这一道检查"，而这里问的正是逐条。
+
+排除过的怀疑对象：`-prefetch-top-n` 默认 `0`（= 全部），505 的链接命令也没设它，
+所以不是排序截断。这一条用一次 grep 就排除了；剩下的每一个假设都需要一次实验，
+因为没有任何一行可读。
+
+于是先做诊断：spec `docs/superpowers/specs/2026-09-16-verbose-dump-rejections-design.md`，
+plan `docs/superpowers/plans/2026-09-16-verbose-dump-rejections.md`。
+`-prefetch-verbose-dump` 现在每个被拒的候选多打一行，带 `reason=<计数器>@<行号>`。
+行号是有用的那一半——七个计数器覆盖五十来处拒绝点，`Safety` 从"被调函数是间接调用"
+一直盖到"索引 load 没有夹紧"，而行号唯一指向一个 `if`。
+新增 lit：`llvm/test/Transforms/UniversalDataPrefetch/rejection-reason.ll`，
+已验证**不打补丁时 FAIL**（`PROFIT` / `BUDGET` 两个前缀报 "expected string not found"），
+打补丁后整套 96/96。
+
+### 18.3 命令与原始计数
+
+```bash
+pgrep -c specperl          # 0
+cd build_relase && ninja opt clang lld llc llvm-create-load-profile
+cd /home/lzy/speccpu2017 && unset ANTHROPIC_API_KEY
+bash upf_tools/scripts/dump.sh 505.mcf_r upf_opt
+# link 1 rc=0  2 placed   →  /tmp/upfdump/505.mcf_r.upf_opt/dump.txt (197 行)
+```
+
+归档链接行里的相关旗标只有 `-prefetch-max-miss-density=0` 与
+`-prefetch-min-latency=15`，**没有 `-prefetch-top-n`**。
+
+| 项 | 数 |
+|---|---|
+| 带 profile 的函数 | 4（`master` 43、`spec_qsort` 56、`primal_bea_mpp` 28、`cost_compare` 8） |
+| profiled loads | 135 |
+| candidate 行 | 65 |
+| dedup（同 cache line 合并） | 41 |
+| **placed** | **2** |
+| **rejected** | **63** |
+| 唯一 (位置, count, avg) | 46 |
+| `cachemiss ≥ 0.20` 的 candidate/placed 行 | **33**，其中 placed **2** |
+
+放置的两条：`pbeampp.c:132`（count=154679 avg=42 miss=0.267）、
+`pbeampp.c:105`（count=154 avg=65 miss=0.390）。
+两条都在 `primal_bea_mpp`，都不是缺失最重的。
+
+**放置数在打补丁前后都是 2**，这是本次改动只是诊断、没有改行为的证据。
+
+### 18.4 结果：`reason=` 直方图
+
+| reason | 层 | 条数 | 那一行是什么 |
+|---|---|---|---|
+| `Distance@5056` | loop | **37** | `tryIndirectPlacement()` 第一行，`analyzeIndirectAccess()` 返回 false |
+| `Safety@5336` | chain | 17 | Direction A：`analyzeCalleeSlice()` 失败 |
+| `Safety@5157` | loop | 3 | `classifyIVBound()` 给出 `IVBoundRoute::None` |
+| `Safety@6917` | callee | 2 | Layer 2：`shouldPartialInline()` 拒绝 |
+| `Distance@5380` | chain | 2 | Direction A：`InsnsBetween < MinInsns`，提前量不够 |
+| `Profit@5577` | loop | **1** | `isProfitable()` 的 `Benefit > Overhead × 1.5` |
+| `Distance@5250` | loop | 1 | `strideCoveredByHardware()`，步长不足一条 cache line |
+
+`Budget` 一条都没有——预算 40 条指令一次都没耗尽过。
+
+### 18.5 高缺失候选的去向：一边倒
+
+把 `cachemiss ≥ 0.20` 的候选单独拎出来，**它们的拒绝原因全部是
+`Distance@5056`**，无一例外。`avg ≥ 200` 周期的逐条：
+
+| 位置 | 层 | count | avg | miss | reason |
+|---|---|---|---|---|---|
+| `psimplex.c:189` | loop | 5 | 394 | 1.000 | `Distance@5056` |
+| `pbla.c:60` | loop | 68 | 345 | 1.000 | `Distance@5056` |
+| `pbla.c:73` | loop | 9 | 345 | 1.000 | `Distance@5056` |
+| `pbla.c:60`(另一处内联) | loop | 68 | 345 | 1.000 | `Distance@5056` |
+| `pbla.c:60` | loop | 75 | 306 | 0.514 | `Distance@5056` |
+| `pbla.c:60`(另一处内联) | loop | 75 | 306 | 0.514 | `Distance@5056` |
+| `pbla.c:70` | loop | 53 | 289 | 0.320 | `Distance@5056` |
+| `pbla.c:72` | loop | 21 | 289 | 0.333 | `Distance@5056` |
+| `pbla.c:70`(另一处内联) | loop | 53 | 289 | 0.320 | `Distance@5056` |
+| `pbla.c:72`(另一处内联) | loop | 21 | 289 | 0.333 | `Distance@5056` |
+
+### 18.6 结论
+
+**505 不是被阈值饿死的，是被地址分析饿死的。**
+`analyzeIndirectAccess()` 拿不下这些地址，于是 `tryIndirectPlacement()` 在
+第一行就返回，后面的距离、成本、收益、预算全部没有被问到。
+`Profit` 只拒了 1 条，`Budget` 拒了 0 条。
+
+这条结论有两个直接后果：
+
+1. **交接文档 §7.8 第 2、3 条（`isProfitable()` 里 `Count` 两边约掉、
+   `FastBaseline=4` 与 `MaxLatency` 钳位）对 505 不产生任何影响。**
+   它们改的是闸门刻度，而 505 的候选根本没走到那些闸门。
+   这两条仍然是真问题，但它们的适用范围只有 523 那一侧。
+2. 523 的"猛插"和 505 的"不插"**不是同一个毛病的两面**。前者是缺一道字节距离闸门
+   （§17.9），后者是地址分析覆盖不到指针追逐的形状。两者要分开做。
+
+### 18.7 一个附带发现：计数器的名字是错的
+
+`analyzeIndirectAccess()` 失败记的是 `NumSkippedDistance`，但它失败的原因与距离
+无关——它是地址分解不出来。37 条里的每一条都被记在了一个误导性的类别下。
+在没有 `@行号` 之前，这 37 条会被读成"距离算不出来"，从而把排查引向距离模型，
+而真正的问题在地址分析。**这正是只有类别、没有位置的计数器会造成的误导**，
+也是这次把行号一并打出来的理由。
+
+### 18.8 这一节推翻/更新了什么
+
+- **交接文档 §7 第 5 条**"505.mcf_r 只有 3 条插入，这个反常现象还没有解释"——
+  现在解释了：63 条拒绝里 37 条（含全部高缺失候选）卡在 `analyzeIndirectAccess()`。
+  顺带更正插入条数：本轮实测是 **2** 条，不是 3 条。
+- **没有推翻 §17 的任何结论**。§17 讲的是 523，这一节讲的是 505，两组数据不冲突。
+
+### 18.9 下一步
+
+1. 看 `pbla.c:60` / `pbla.c:70` 这几条 load 的地址在 IR 里到底长什么样，
+   以及 `analyzeIndirectAccess()` 在哪一步放弃。这是纯读代码 + 一次
+   `-print-after` 的工作，不需要测量。
+2. §17.9 那条字节距离闸门（523 那一侧）照原计划做。
+3. 这次的诊断行让"哪一道闸门"成为可测量的量，后续每一次覆盖率改动都可以用
+   同一张直方图前后对比来验收，不必反汇编。
