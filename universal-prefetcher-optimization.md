@@ -2910,14 +2910,31 @@ for b in 531.deepsjeng_r 541.leela_r 557.xz_r; do bash upf_tools/scripts/dump.sh
 
 | 拒绝点 | 条数 | 是什么 |
 |---|---|---|
-| `Safety@7248` | **180** | `C.CallSite->getCalledFunction()` 返回空——调用点没有可解析的直接被调者 |
-| `Safety@7257` | 16 | `shouldPartialInline()` 拒绝 |
+| `Safety@7248` | **180** | `shouldPartialInline()` 拒绝——**被调者是递归函数** |
+| `Safety@7257` | 16 | `analyzeCalleeSlice()` 说切片不安全 |
 | `Distance@5282` | 18 | `tryIndirectPlacement()` 第一行的 `analyzeIndirectAccess()` 失败（饿死 505 的同一道门，§18） |
 | `Profit@5820` | 3 | `isProfitable()` 说不划算 |
 | `Distance@5725` | 2 | 覆盖不到 `slowLatency` 的一半 |
 
 按源码行看，最集中的四处是 `search.cpp:131`（35）、`search.cpp:963`（27）、
 `search.cpp:841`（27）、`search.cpp:132`（22），全部是 `Safety@7248`。
+
+**`Safety@7248` 是 `shouldPartialInline()` 里的递归检查**
+（`UniversalDataPrefetch.cpp:3158`—`3168`：被调者体内只要有一条调用自己的指令
+就返回 false）。531 是国际象棋引擎，这些候选的被调者是 `qsearch` 和 `search`，
+**它们按定义就是递归的**——`qsearch` 在自己体内调用自己（`search.cpp:611` 等），
+`search` 自调 26 处。所以这不是"某个调用点解析不出来"，是
+**这一层撞上了这个子项的算法形状**。541 的 12 条 `Safety@7248` 同理：
+leela 的 `UCTSearch::play_simulation` 也是自递归的（`UCTSearch.cpp:60`/`:67`）。
+
+> ⚠️ **一处当场更正**：本节初稿把 `Safety@7248` 写成
+> "`C.CallSite->getCalledFunction()` 返回空、调用点没有直接被调者"，
+> 那是数错了行——`if (!Callee)` 那道门在 `:7242`，`:7248` 是它下面一道。
+> 而且那个说法**在结构上就不可能成立**：Layer 2 候选只在
+> `CB->getCalledFunction()` 非空且非声明时才会被建出来（`:2790`），
+> 所以到放置阶段不可能再变成空。写下一个归因之前先问它能不能被构造出来，
+> 比核对行号更省事。`0a70ba313026` 的提交信息里有这个错误说法，
+> 由本节和 `0a70ba313026` 之后的更正提交负责纠正。
 
 **原因二，531 里没有东西可以预取。** 219 个候选的 `cachemiss`
 **最大值是 0.005**，L3 份额最大 0.005，`dram` 全部是 0。典型的一条：
@@ -2945,7 +2962,8 @@ for b in 531.deepsjeng_r 541.leela_r 557.xz_r; do bash upf_tools/scripts/dump.sh
 （`0x20f0` / `0x41e8` / `0x62e0`，相邻差约 8440 字节）加四条寄存器变址。
 **交接文档 §7.8 第 7 条里"541 有 7 条 prfm"是一个放置点的产物，不是七个。**
 
-45 条拒绝：`Distance@5282` 23 条、`Safety@7248` 12 条、DirectionA 的
+45 条拒绝：`Distance@5282` 23 条、`Safety@7248` 12 条（同样是递归检查，
+leela 的 `play_simulation` 自递归）、DirectionA 的
 `analyzeCalleeSlice` (`Safety@5579`) 6 条与 `shouldPartialInline` (`Safety@5584`) 2 条、
 `Profit@5820` 1 条、`Distance@2291` 1 条（trip count 折半之后仍短于
 `PrefetchMinShortLoopDistance`）。候选按层分是 `loop` 25 / `callee` 12 / `chain` 9。
@@ -2980,9 +2998,18 @@ for b in 531.deepsjeng_r 541.leela_r 557.xz_r; do bash upf_tools/scripts/dump.sh
   （全套候选 `cachemiss ≤ 0.005`），同时 90% 的候选落在一条从未在任何子项上
   成功过的路径（Layer 2）。**不要给 531 排 base vs upf**：两侧 `prfm` 都是 0，
   那一组等价于再跑一次零差异对照。
-- **Layer 2 的死因第一次有了具体位置。** §15.4 和 §20.9 只知道它"哪儿都没插成"，
-  现在知道它死在 `UniversalDataPrefetch.cpp:7248`——调用点解析不出直接被调者，
-  在 531 上一家占掉 180/219。它是虚调用还是 ThinLTO 下可解析的情形，还没查。
+- **Layer 2 的死因第一次有了具体位置，而且是一道可以讨论的闸门。**
+  §15.4 和 §20.9 只知道它"哪儿都没插成"，现在知道它死在
+  `shouldPartialInline()` 的递归检查（`UniversalDataPrefetch.cpp:3158`），
+  在 531 上一家占掉 180/219，在 541 上占 12/45。
+  **值得质疑这道闸门的必要性**：Layer 2 并不把被调者整个内联进来，它只把
+  地址切片克隆到调用者的循环里，而切片是从**调用点的实参**算起的；
+  被调者体内有没有自调用，跟"这段地址计算能不能提前算"没有明显关系。
+  递归确实带来一件事——profile 里那条 load 的 count 是所有递归层次加起来的，
+  提前量只覆盖最外层那一次调用——但那是收益估计的问题（`isProfitable()`），
+  不是安全性问题，而这道闸门挡在安全检查里。
+  **这是 Layer 2 从"死代码"变成"可能只是被一行过严的检查关着"的第一个线索**，
+  但在有 spec、lit 和普查之前，它只是线索。
 - **541 值得一组 base vs upf**，因为它量的是 9 条换 7 条这个真实替换；
   它的符号会直接影响"UPF 该不该和 `LoopDataPrefetch` 互斥"这个设计问题。
 - **557 不值得**：两条 `prfm`、唯一有 miss 的候选权重是 2。
