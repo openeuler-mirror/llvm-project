@@ -700,6 +700,32 @@ static cl::opt<bool> PrefetchIndirectLineGate(
              "genuine b[a[i]], whose target is whatever a[i+n] holds -- the "
              "candidate is left alone."));
 
+// analyzeIndirectAccess() would take a loop's induction variable only if its
+// recurrence stepped by a constant, and a header PHI it refuses as the
+// induction variable sinks the whole analysis -- so a loop stepping by a value
+// it only learns at run time was refused before its address slice had been
+// looked at. The direct SCEVAddRec path has never had that restriction. It is
+// what keeps 505.mcf_r's heaviest indirect candidate out: pbeampp.c:135 reads
+// arc->tail->potential in `for( ; arc < *end_arc; arc += num_threads )`, a
+// textbook double indirection whose only unusual feature is that num_threads
+// is a parameter.
+//
+// What the constant bought was the *sign* of the step, which decides the
+// direction of the clamp that keeps a cloned load inside its object. With a
+// run-time step the sign is a run-time value, so the loop pays one more
+// instruction -- an xor of the clamp's comparison against a loop-invariant
+// "the step is negative", computed once in the preheader. Off by default until
+// a paired A/B on 505.mcf_r clears a zero-difference control: this adds
+// instructions to a binary rather than removing them, so a census showing more
+// placements is not on its own a reason to turn it on. See the spec,
+// docs/superpowers/specs/2026-09-17-nonconstant-indirect-step-design.md.
+static cl::opt<bool> PrefetchNonConstantIndirectStep(
+    "prefetch-nonconstant-indirect-step", cl::init(false), cl::Hidden,
+    cl::desc("Let the cloned-slice path take a loop whose induction variable "
+             "steps by a loop-invariant value that is not a compile-time "
+             "constant, settling the direction of its bound check at run "
+             "time."));
+
 // Which of the three ways of reaching a load are allowed to produce
 // candidates. Both default on; they exist to bisect a regression down to the
 // path that caused it, which is the only method that has held up here --
@@ -945,6 +971,8 @@ STATISTIC(NumPromotedPrefetches,
 STATISTIC(NumSkippedSameCacheLine, "Candidates already covered by another's line");
 STATISTIC(NumSkippedByteDistance,
           "Cloned-slice candidates prefetching inside the line being read");
+STATISTIC(NumSkippedRingNonConstStep,
+          "Ring-buffer candidates whose step is not a compile-time constant");
 STATISTIC(NumStreamingPrefetches,
           "Prefetches asking the hardware to drop the line");
 
@@ -1020,10 +1048,29 @@ struct PrefetchCandidate {
 struct IndirectAccessInfo {
   /// The loop induction variable PHI node.
   PHINode *IV = nullptr;
-  /// Constant step of the induction variable.
-  int64_t Step = 0;
-  /// Whether the step is positive.
-  bool PositiveStep = true;
+  /// The step of \p IV's recurrence, **signed**, in whatever units \p IV counts
+  /// in -- the loop's own units for an integer, bytes for a pointer. It is
+  /// loop-invariant but not necessarily a constant: under
+  /// `-prefetch-nonconstant-indirect-step` it can be any loop-invariant SCEV
+  /// safe to expand, and then its sign is not known until the loop runs. Every
+  /// consumer of it is written so that only clampAdvancedIV() cares about the
+  /// sign, and that one settles it at run time.
+  const SCEV *Step = nullptr;
+
+  /// \p Step split into the magnitude-and-sign pair the pass used to store,
+  /// when it is a compile-time constant; nullopt when it is not.
+  ///
+  /// Every path that existed before a run-time step was allowed goes through
+  /// this, so a constant-step loop keeps producing exactly the instructions it
+  /// always did -- including the choice between an `sle` and an `sge` clamp,
+  /// which the run-time form expresses differently and equivalently.
+  std::optional<std::pair<int64_t, bool>> constStep() const {
+    const auto *C = dyn_cast_or_null<SCEVConstant>(Step);
+    if (!C)
+      return std::nullopt;
+    int64_t S = C->getAPInt().getSExtValue();
+    return std::make_pair(S < 0 ? -S : S, S > 0);
+  }
 
   /// The intermediate index loads (e.g. a[i] in b[a[i]]). There is more than
   /// one when the address needs several at the same level, as
@@ -3743,13 +3790,24 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
 /// inside the object by the clamp around them rather than by the GEP, and the
 /// two operands the clamp compares are allowed to be outside it -- see
 /// retreatIV -- which inbounds would make poison.
-static Value *advanceIV(Value *IV, int64_t Off, IRBuilder<> &Builder,
+///
+/// \p Off is a value rather than a number because a loop may step by an amount
+/// it only learns at run time; it is loop-invariant in that case and the caller
+/// has already materialised it outside the loop, so this emits the same one
+/// instruction either way.
+static Value *advanceIV(Value *IV, Value *Off, IRBuilder<> &Builder,
                         const Twine &Name) {
   if (IV->getType()->isPointerTy())
-    return Builder.CreateGEP(Builder.getInt8Ty(), IV, Builder.getInt64(Off),
-                             Name);
-  return Builder.CreateAdd(IV, ConstantInt::getSigned(IV->getType(), Off),
-                           Name);
+    return Builder.CreateGEP(Builder.getInt8Ty(), IV, Off, Name);
+  return Builder.CreateAdd(IV, Off, Name);
+}
+
+static Value *advanceIV(Value *IV, int64_t Off, IRBuilder<> &Builder,
+                        const Twine &Name) {
+  Value *OffV = IV->getType()->isPointerTy()
+                    ? Builder.getInt64(Off)
+                    : ConstantInt::getSigned(IV->getType(), Off);
+  return advanceIV(IV, OffV, Builder, Name);
 }
 
 /// The same move backwards: `V - Off`.
@@ -3759,13 +3817,22 @@ static Value *advanceIV(Value *IV, int64_t Off, IRBuilder<> &Builder,
 /// so the result may well be an address before the object -- it is compared
 /// against and never read. Kept beside advanceIV rather than folded into it by
 /// negating the offset, so that each stays the operation it reads as.
-static Value *retreatIV(Value *V, int64_t Off, IRBuilder<> &Builder,
+static Value *retreatIV(Value *V, Value *Off, IRBuilder<> &Builder,
                         const Twine &Name) {
   if (V->getType()->isPointerTy())
-    return Builder.CreateGEP(Builder.getInt8Ty(), V, Builder.getInt64(-Off),
+    return Builder.CreateGEP(Builder.getInt8Ty(), V, Builder.CreateNeg(Off),
                              Name);
-  return Builder.CreateSub(V, ConstantInt::getSigned(V->getType(), Off), Name);
+  return Builder.CreateSub(V, Off, Name);
 }
+
+static Value *retreatIV(Value *V, int64_t Off, IRBuilder<> &Builder,
+                        const Twine &Name) {
+  Value *OffV = V->getType()->isPointerTy()
+                    ? Builder.getInt64(Off)
+                    : ConstantInt::getSigned(V->getType(), Off);
+  return retreatIV(V, OffV, Builder, Name);
+}
+
 
 // Rebuild, at the loop header, the caller's computation of \p V from the
 // induction variable, with \p SafeIV standing in for the IV. Returns the
@@ -3797,7 +3864,7 @@ static Value *retreatIV(Value *V, int64_t Off, IRBuilder<> &Builder,
 /// order two addresses by the sign bit, which for a pointer is part of the
 /// address rather than a sign, and an object straddling that boundary would
 /// have its clamp inverted.
-static Value *clampAdvancedIV(Value *IV, int64_t Offset, Value *Bound,
+static Value *clampAdvancedIV(Value *IV, Value *Offset, Value *Bound,
                               bool PositiveStep, IRBuilder<> &Builder) {
   Value *Advanced = advanceIV(IV, Offset, Builder, "iv_advanced");
   Value *Limit = retreatIV(Bound, Offset, Builder, "iv_limit");
@@ -3808,6 +3875,47 @@ static Value *clampAdvancedIV(Value *IV, int64_t Offset, Value *Bound,
   Value *Cmp = Builder.CreateICmp(Pred, IV, Limit, "bound_check");
   return Builder.CreateSelect(Cmp, Advanced, Bound, "safe_iv");
 }
+
+static Value *clampAdvancedIV(Value *IV, int64_t Offset, Value *Bound,
+                              bool PositiveStep, IRBuilder<> &Builder) {
+  Value *OffV = IV->getType()->isPointerTy()
+                    ? Builder.getInt64(Offset)
+                    : ConstantInt::getSigned(IV->getType(), Offset);
+  return clampAdvancedIV(IV, OffV, Bound, PositiveStep, Builder);
+}
+
+/// The same clamp for a loop whose step has no sign until it runs.
+///
+/// \p StepIsNegative is that sign as a loop-invariant `i1`, computed once
+/// wherever \p Offset was. Rather than choose between two predicates, the one
+/// predicate is emitted and its result turned round when the step runs
+/// backwards -- one `xor` against a value the loop does not recompute, instead
+/// of a second comparison.
+///
+/// \p NegOffset is `-Offset`, built where \p Offset was, so that the limit is
+/// one instruction here exactly as it is in the constant-step clamp: a pointer
+/// walked back by a run-time offset would otherwise negate it every iteration.
+/// The whole cost of this form over that one is therefore the single `xor`.
+///
+/// The turn is exact and not an approximation. Backwards, the clamp wants
+/// `IV >= Limit`, while `!(IV <= Limit)` is `IV > Limit`; the two differ only
+/// at `IV == Limit`, and there `Advanced == IV + Offset == Limit + Offset ==
+/// Bound`, so the select returns the same value on either arm. The cheaper
+/// form is therefore the correct one.
+static Value *clampAdvancedIVRuntimeDir(Value *IV, Value *Offset,
+                                        Value *NegOffset, Value *Bound,
+                                        Value *StepIsNegative,
+                                        IRBuilder<> &Builder) {
+  Value *Advanced = advanceIV(IV, Offset, Builder, "iv_advanced");
+  Value *Limit = advanceIV(Bound, NegOffset, Builder, "iv_limit");
+  Value *Cmp = Builder.CreateICmp(IV->getType()->isPointerTy()
+                                      ? CmpInst::ICMP_ULE
+                                      : CmpInst::ICMP_SLE,
+                                  IV, Limit, "bound_check");
+  Value *Dir = Builder.CreateXor(Cmp, StepIsNegative, "bound_dir");
+  return Builder.CreateSelect(Dir, Advanced, Bound, "safe_iv");
+}
+
 
 Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
                                                Value *V,
@@ -4675,6 +4783,13 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   if (!L || !TargetLoad)
     return false;
 
+  // Borrowed for its isSafeToExpand query on the induction variable's step;
+  // nothing is expanded here. The step has to be rebuildable in the preheader
+  // for a run-time-step loop to be usable at all, and the answer must be the
+  // same one codegen will get, so it is asked before the candidate is accepted
+  // rather than after work has been done on it.
+  SCEVExpander StepProbe(*SE, TargetLoad->getDataLayout(), "prefetch_step");
+
   // Only process loads in the main loop body, not in epilogue/exit blocks
   // that are created by loop unrolling. The load's block must be dominated
   // by the loop header and must be part of the loop.
@@ -4703,12 +4818,30 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
           LoopStores.push_back(SI);
       }
 
+  // The step an induction variable is accepted for. A constant step is always
+  // taken. A step the loop only learns at run time is taken when the option
+  // allows it and the value can be rebuilt where the clamp needs it -- the step
+  // of an affine recurrence is loop-invariant by construction, but
+  // "loop-invariant" is not the same as "safe to materialise": a udiv in it
+  // would be a division hoisted out of whatever guarded it.
+  //
+  // Two places below decide what the induction variable is -- the DFS, which
+  // stops there, and the PostOrder scan, which records it -- and they have to
+  // decide it the same way. A PHI the DFS declines to recognise is walked
+  // through as an ordinary value, and the scan then refuses the whole slice for
+  // having found no induction variable at all.
+  auto stepUsable = [&](const SCEV *StepSCEV) {
+    return isa<SCEVConstant>(StepSCEV) ||
+           (PrefetchNonConstantIndirectStep &&
+            StepProbe.isSafeToExpand(StepSCEV));
+  };
+
   auto isLoopIV = [&](PHINode *PN) {
     if (!SE->isSCEVable(PN->getType()))
       return false;
     const auto *AddRec = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(PN));
     return AddRec && AddRec->getLoop() == L &&
-           isa<SCEVConstant>(AddRec->getStepRecurrence(*SE));
+           stepUsable(AddRec->getStepRecurrence(*SE));
   };
 
   // DFS post-order worklist: (instruction, expanded)
@@ -4880,20 +5013,18 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       // (more robust than InductionDescriptor for unrolled loops)
       const SCEV *PHISCEV = SE->getSCEV(PN);
       const auto *AddRec = dyn_cast<SCEVAddRecExpr>(PHISCEV);
-      if (AddRec && AddRec->getLoop() == L) {
+      if (AddRec && AddRec->getLoop() == L && AddRec->isAffine()) {
         const SCEV *StepSCEV = AddRec->getStepRecurrence(*SE);
-        if (const auto *ConstStep = dyn_cast<SCEVConstant>(StepSCEV)) {
+        if (stepUsable(StepSCEV)) {
           Info.IV = PN;
-          Info.Step = ConstStep->getAPInt().getSExtValue();
-          Info.PositiveStep = Info.Step > 0;
-          if (!Info.PositiveStep)
-            Info.Step = -Info.Step;
+          Info.Step = StepSCEV;
           FoundIV = true;
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] Found IV: " << *PN
-                            << " step=" << Info.Step << "\n");
+                            << " step=" << *StepSCEV << "\n");
           continue;
         }
       }
+
       // Not an induction variable. It stays in the slice only if the DFS
       // recognised it as an arm merge or as carrying a value across the back
       // edge, and recorded what to rebuild it from.
@@ -5118,7 +5249,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
 
   LLVM_DEBUG({
     dbgs() << "  [IndirectAccess] Analysis succeeded!\n";
-    dbgs() << "    IV: " << *Info.IV << " step=" << Info.Step << "\n";
+    dbgs() << "    IV: " << *Info.IV << " step=" << *Info.Step << "\n";
     dbgs() << "    IndexLoads (" << Info.IndexLoads.size() << "):\n";
     for (auto *I : Info.IndexLoads)
       dbgs() << "      " << *I << "\n";
@@ -6076,6 +6207,29 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     return false;
   }
 
+  // This path keeps the constant step the rest of the cloned-slice path has
+  // given up, and refuses here rather than further down where the failure would
+  // be incidental.
+  //
+  // The reason is what the clamped value becomes. Everywhere else it addresses
+  // a prefetch, so a bound that stops a step short of the truth costs one
+  // prefetch; here the clamped read is stored in the ring and handed back n
+  // iterations later as the index an iteration really uses, which is why this
+  // function asks findIVLastValueSCEV directly instead of going through
+  // classifyIVBound. That needs a backedge-taken count, and a loop whose step
+  // has no sign until it runs does not have one -- so a run-time step would
+  // fail below in any case, as a safety refusal that says nothing about why.
+  // Refusing it here sends the candidate to the non-ring cloned-slice path,
+  // which can take it.
+  auto RingStep = Info.constStep();
+  if (!RingStep) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: step is not a constant\n");
+    PREFETCH_SKIP(NumSkippedRingNonConstStep);
+    return false;
+  }
+  const int64_t RingStepMag = RingStep->first;
+  const bool RingStepPositive = RingStep->second;
+
   // Get index load's pointer SCEV (must be AddRec — checked in analysis)
   Value *IndexLoadPtr = IndexLoad->getPointerOperand();
   const SCEV *IndexPtrSCEV = SE->getSCEV(IndexLoadPtr);
@@ -6252,8 +6406,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // to know whether the latch tests the induction variable or its increment,
   // which differs between a counting-up and a counting-down loop; evaluating
   // the recurrence at the backedge-taken count does not have to know.
-  int64_t OffsetVal = Info.PositiveStep ? (int64_t)n * Info.Step
-                                        : -(int64_t)n * Info.Step;
+  int64_t OffsetVal = RingStepPositive ? (int64_t)n * RingStepMag
+                                       : -(int64_t)n * RingStepMag;
 
   const SCEV *LastIVSCEV = findIVLastValueSCEV(L, IV, *SE, Expander);
   if (!LastIVSCEV) {
@@ -6265,7 +6419,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
                                         Preheader->getTerminator());
 
   Value *SafeIV =
-      clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep, Builder);
+      clampAdvancedIV(IV, OffsetVal, Bound, RingStepPositive, Builder);
 
   LLVM_DEBUG(dbgs() << "  SafeIV: " << *SafeIV << "\n");
 
@@ -6440,8 +6594,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   // Info.Step is in the same units either way, being read off the recurrence
   // SCEV built for this very PHI. Anything else -- a floating-point recurrence
   // is the only other thing a header PHI can be -- has no such arithmetic and
-  // never reaches here, analyzeIndirectAccess having required a constant-step
-  // integer or pointer recurrence.
+  // never reaches here, analyzeIndirectAccess having required an affine integer
+  // or pointer recurrence.
   PHINode *IV = Info.IV;
   Type *IVTy = IV->getType();
   if (!IVTy->isIntegerTy() && !IVTy->isPointerTy()) {
@@ -6449,6 +6603,59 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
+
+  // The step, and how much of it is known now.
+  //
+  // A constant step is spent as a magnitude and a sign, exactly as it was
+  // before run-time steps were allowed, so that nothing about the code emitted
+  // for such a loop changes. A step the loop only learns at run time is
+  // materialised once in the preheader, together with its sign as an `i1`; both
+  // are loop-invariant, so the only thing the loop body gains is the one `xor`
+  // clampAdvancedIVRuntimeDir emits. Without a preheader there is nowhere to
+  // put either, and the candidate is refused.
+  auto ConstStep = Info.constStep();
+  Value *StepVal = nullptr;      // the signed step, when it is not a constant
+  Value *NegStepVal = nullptr;   // and its negation, so no loop has to make it
+  Value *StepIsNegative = nullptr;
+  if (!ConstStep) {
+    BasicBlock *Preheader = L->getLoopPreheader();
+    if (!Preheader) {
+      LLVM_DEBUG(dbgs() << "  Run-time step with no preheader to build it in\n");
+      PREFETCH_SKIP(NumSkippedSafety);
+      return false;
+    }
+    Instruction *PreTerm = Preheader->getTerminator();
+    SCEVExpander StepExp(*SE, M->getDataLayout(), "prefetch_step");
+    StepVal = StepExp.expandCodeFor(Info.Step, Info.Step->getType(), PreTerm);
+    NegStepVal = StepExp.expandCodeFor(SE->getNegativeSCEV(Info.Step),
+                                       Info.Step->getType(), PreTerm);
+    IRBuilder<> PreBuilder(PreTerm);
+    StepIsNegative = PreBuilder.CreateICmpSLT(
+        StepVal, ConstantInt::get(StepVal->getType(), 0), "step_neg");
+  }
+
+  // `IV` moved \p Distance iterations on, as a value where the clamp needs it,
+  // and the same amount back. Loop-invariant in both forms -- a constant, or a
+  // preheader multiply -- so neither costs the loop body anything.
+  auto offsetFor = [&](unsigned Distance, bool Negated) -> Value * {
+    if (ConstStep) {
+      int64_t Mag = ConstStep->first * (int64_t)Distance;
+      int64_t Signed = ConstStep->second ? Mag : -Mag;
+      if (Negated)
+        Signed = -Signed;
+      return IVTy->isPointerTy()
+                 ? (Value *)ConstantInt::getSigned(Builder.getInt64Ty(), Signed)
+                 : (Value *)ConstantInt::getSigned(IVTy, Signed);
+    }
+    Type *StepTy = Info.Step->getType();
+    const SCEV *Off =
+        SE->getMulExpr(SE->getConstant(StepTy, Distance), Info.Step);
+    if (Negated)
+      Off = SE->getNegativeSCEV(Off);
+    SCEVExpander OffExp(*SE, M->getDataLayout(), "prefetch_off");
+    return OffExp.expandCodeFor(Off, StepTy,
+                                L->getLoopPreheader()->getTerminator());
+  };
 
   // Where the induction variable stands at the end, by whichever route can say.
   // The same question placement asked, and it must come back the same way.
@@ -6476,9 +6683,16 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   if (P.CanBoundCheck) {
     // One step back from where the induction variable stops, whichever way it
     // runs -- a subtraction for an integer, that many bytes back for a pointer.
+    // `End - Step` says it in one expression for a signed step, so a run-time
+    // step needs no sign here; a constant one keeps the two-armed form it has
+    // always emitted, which for a negative step is an addition of a positive
+    // magnitude rather than a subtraction of a negative one.
     auto stepBack = [&](Value *End, IRBuilder<> &B) {
-      return Info.PositiveStep ? retreatIV(End, Info.Step, B, "loop_bound")
-                               : advanceIV(End, Info.Step, B, "loop_bound");
+      if (ConstStep)
+        return ConstStep->second
+                   ? retreatIV(End, ConstStep->first, B, "loop_bound")
+                   : advanceIV(End, ConstStep->first, B, "loop_bound");
+      return advanceIV(End, NegStepVal, B, "loop_bound");
     };
     // Three arms, in order. First the recurrence, whose value is the last one
     // the induction variable takes and so is already the bound: walking it back
@@ -6528,12 +6742,17 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     DenseMap<Value *, Value *> &VMap = Stage->second;
 
     if (IsNewStage) {
-      int64_t OffsetVal = Info.PositiveStep ? (int64_t)Distance * Info.Step
-                                            : -(int64_t)Distance * Info.Step;
-      Value *SafeIV =
-          Bound ? clampAdvancedIV(IV, OffsetVal, Bound, Info.PositiveStep,
-                                  Builder)
-                : advanceIV(IV, OffsetVal, Builder, "iv_advanced");
+      Value *OffsetVal = offsetFor(Distance, /*Negated=*/false);
+      Value *SafeIV;
+      if (!Bound)
+        SafeIV = advanceIV(IV, OffsetVal, Builder, "iv_advanced");
+      else if (ConstStep)
+        SafeIV = clampAdvancedIV(IV, OffsetVal, Bound, ConstStep->second,
+                                 Builder);
+      else
+        SafeIV = clampAdvancedIVRuntimeDir(IV, OffsetVal,
+                                           offsetFor(Distance, /*Negated=*/true),
+                                           Bound, StepIsNegative, Builder);
       LLVM_DEBUG(dbgs() << "  Advanced IV for " << Distance
                         << " iterations ahead: " << *SafeIV << "\n");
       VMap[IV] = SafeIV;
