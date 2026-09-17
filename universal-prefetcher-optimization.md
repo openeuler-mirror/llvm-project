@@ -2874,3 +2874,123 @@ A=base（`mcf_r_base.upf_a`），B=upf 带今天的全套默认（`mcf_r_base.up
   （502 只有 §17.2 那 8 轮未跑完的"持平"形状）。523 和 505 的收益来自两个
   完全不同的机制——523 是删掉有害放置点，505 是放出原本够不到的放置点——
   这两条都不能用来预测第三个子项。
+
+
+## 21. 531/541/557 的覆盖率：531 那个零是过度确定的（2026-09-18）
+
+问的是交接文档 §7.8 第 7 条挂了很久的那件事：**531.deepsjeng_r 一条预取都插不进去，
+为什么没人看过。** 541 有 7 条 `prfm`、557 有 2 条，也一并普查，因为"插得少"和
+"插不进去"未必是同一个原因。
+
+```bash
+cd /home/lzy/speccpu2017
+for b in 531.deepsjeng_r 541.leela_r 557.xz_r; do bash upf_tools/scripts/dump.sh $b upf_opt; done
+```
+
+三次串行链接（§20.9 之后 `dump.sh` 默认 `--thinlto-jobs=1`，所以这些计数是可复现的
+真值，不是并行普查的下界）。三个子项归档的链接命令里都**没有钉任何预取旗标**，
+只有 `-enable-universal-prefetcher` / `-prefetch-profile-file` /
+`-prefetch-verbose-dump` / `-prefetch-max-miss-density=0` / `-prefetch-min-latency=15`，
+所以 pass 跑的就是今天的默认值（行闸门开、非常量步长开）——不存在 §17.1b 那种
+被配置钉死的情况。原始工件：`upf-measurement/results/531_541_557_census.log`。
+
+### 21.1 三个子项的总账
+
+| 子项 | candidate | placed | rejected | 重链接二进制 `prfm` |
+|---|---|---|---|---|
+| 531.deepsjeng_r | 219 | **0** | 219 | 0 |
+| 541.leela_r | 46 | 1 | 45 | 7 |
+| 557.xz_r | 4 | 2 | 2 | 2 |
+
+### 21.2 531 的零：两个互相独立的原因，任意一个单独成立就够
+
+**原因一，九成候选根本不在 loop 层。** 219 个候选按层分是
+**`callee` 199 / `loop` 20 / `chain` 0**，而这 199 个 Layer 2 候选里有
+**196 个死在 Layer 2 的前两道门**：
+
+| 拒绝点 | 条数 | 是什么 |
+|---|---|---|
+| `Safety@7248` | **180** | `C.CallSite->getCalledFunction()` 返回空——调用点没有可解析的直接被调者 |
+| `Safety@7257` | 16 | `shouldPartialInline()` 拒绝 |
+| `Distance@5282` | 18 | `tryIndirectPlacement()` 第一行的 `analyzeIndirectAccess()` 失败（饿死 505 的同一道门，§18） |
+| `Profit@5820` | 3 | `isProfitable()` 说不划算 |
+| `Distance@5725` | 2 | 覆盖不到 `slowLatency` 的一半 |
+
+按源码行看，最集中的四处是 `search.cpp:131`（35）、`search.cpp:963`（27）、
+`search.cpp:841`（27）、`search.cpp:132`（22），全部是 `Safety@7248`。
+
+**原因二，531 里没有东西可以预取。** 219 个候选的 `cachemiss`
+**最大值是 0.005**，L3 份额最大 0.005，`dram` 全部是 0。典型的一条：
+
+```
+[Prefetch] rejected in _Z7qsearchP7state_tiiii for search.cpp:294 layer=callee
+  count=3489 avg=15 max=574 src=L1:0.996/L2:0.004/L3:0.000/dram:0.000
+  tlbwalk=0.008 cachemiss=0.000 slowlat=574.0 exposed=4.4 reason=Safety@7248
+```
+
+它们被当成 delinquent load，靠的是 `max=574` 这种单点长延迟配上配置里的
+`-prefetch-min-latency=15`；在 miss 率上它们是彻底的 L1 常驻负载。
+**所以即使上面那五道门全开，531 也只会多发指令而不会少等内存。**
+
+这一条要点名记下来：**`isDelinquentLoad()` 今天只看延迟（`avg` / `max`），
+不看 `src` 分布**，于是"延迟长但全在 L1 命中"的候选可以一路走到放置逻辑跟前，
+531 上它们没被放置纯属别的门碰巧拦下了。这正是 §17.9 在 523 上付出
++1.114% 指令买到的那种东西，只是那一次的直接原因是字节距离而不是 miss 份额。
+
+### 21.3 541：一个放置点发七条 `prfm`，而 base 那侧有九条
+
+541 的唯一放置点在 `GameState::play_move`，`stl_vector.h:367`
+（`count=106 src=L1:0.830/L2:0.132/L3:0.038 tlbwalk=0.208 trip=63 dist=6`）。
+反汇编显示**这 7 条 `prfm` 全部在这一个函数里**——三条定偏移
+（`0x20f0` / `0x41e8` / `0x62e0`，相邻差约 8440 字节）加四条寄存器变址。
+**交接文档 §7.8 第 7 条里"541 有 7 条 prfm"是一个放置点的产物，不是七个。**
+
+45 条拒绝：`Distance@5282` 23 条、`Safety@7248` 12 条、DirectionA 的
+`analyzeCalleeSlice` (`Safety@5579`) 6 条与 `shouldPartialInline` (`Safety@5584`) 2 条、
+`Profit@5820` 1 条、`Distance@2291` 1 条（trip count 折半之后仍短于
+`PrefetchMinShortLoopDistance`）。候选按层分是 `loop` 25 / `callee` 12 / `chain` 9。
+
+**普查之外的发现，比覆盖率本身要紧**：把归档的两个可执行文件数一遍，
+
+| 子项 | base（`upf_base`）的 `prfm` | upf（`upf_opt`）的 `prfm` |
+|---|---|---|
+| 531 | 0 | 0 |
+| **541** | **9** | **7** |
+| 557 | 0 | 2 |
+
+541 的 base 里那 9 条是 `LoopDataPrefetch` 发的。两个预取 pass 在 pass 流水线里是
+`else if`，开 UPF 就把 `LoopDataPrefetch` 关掉，**所以 541 的 base vs upf 测的不是
+"加不加预取"，而是"拿 LoopDataPrefetch 的 9 条换 UPF 的 7 条"**。这个陷阱此前只
+以口头经验存在（记忆 `project_upf_disables_loopdataprefetch`），现在有了具体的子项
+和具体的条数。531 是 0 换 0，557 是 0 换 2。
+
+### 21.4 557：四个候选，其中唯一一个真在 miss 的权重是 2
+
+557 全部只有 4 个候选。2 个放置，都在同一条 `liblzma/lz/lz_decoder.h:105`
+（`count=7469 slowlat=678.9 exposed=30.0 trip=574`，两个距离 `datadist=85` 和 `54`），
+正好对上二进制里的 2 条 `prfm`。2 个拒绝都是 `Distance@5282`。
+
+其中 `lzma2_decoder.c:174` 是这三个子项 269 个候选里**唯一一个 miss 率像样的**
+（`L1:0.000/L2:0.500/L3:0.500 cachemiss=0.500 tlbwalk=1.000 exposed=64.0`），
+但它的 `count=2`——权重是噪声级，即使放置了也不会出现在任何计时里。
+
+### 21.5 结论
+
+- **531 的零不是覆盖率问题，是子项问题。** 它没有内存瓶颈可供利用
+  （全套候选 `cachemiss ≤ 0.005`），同时 90% 的候选落在一条从未在任何子项上
+  成功过的路径（Layer 2）。**不要给 531 排 base vs upf**：两侧 `prfm` 都是 0，
+  那一组等价于再跑一次零差异对照。
+- **Layer 2 的死因第一次有了具体位置。** §15.4 和 §20.9 只知道它"哪儿都没插成"，
+  现在知道它死在 `UniversalDataPrefetch.cpp:7248`——调用点解析不出直接被调者，
+  在 531 上一家占掉 180/219。它是虚调用还是 ThinLTO 下可解析的情形，还没查。
+- **541 值得一组 base vs upf**，因为它量的是 9 条换 7 条这个真实替换；
+  它的符号会直接影响"UPF 该不该和 `LoopDataPrefetch` 互斥"这个设计问题。
+- **557 不值得**：两条 `prfm`、唯一有 miss 的候选权重是 2。
+
+### 21.6 这一节更新了什么
+
+- **交接文档 §7.8 第 7 条结案**（531/541/557 的覆盖率），§7 第 4 条
+  （Layer 2 是死代码）补上死因位置。
+- **§18 的结论扩大了适用范围**：`analyzeIndirectAccess()` 是 505 的头号拒绝原因，
+  在 541 上同样是头号（23/45），在 557 上是全部（2/2）。它是整套里最贵的一道门。
+- **不推翻任何已有小节。** 531 的 0 条 `prfm` 与此前的记录一致，这里补的是原因。
