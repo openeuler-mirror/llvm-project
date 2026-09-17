@@ -714,13 +714,20 @@ static cl::opt<bool> PrefetchIndirectLineGate(
 // direction of the clamp that keeps a cloned load inside its object. With a
 // run-time step the sign is a run-time value, so the loop pays one more
 // instruction -- an xor of the clamp's comparison against a loop-invariant
-// "the step is negative", computed once in the preheader. Off by default until
-// a paired A/B on 505.mcf_r clears a zero-difference control: this adds
-// instructions to a binary rather than removing them, so a census showing more
-// placements is not on its own a reason to turn it on. See the spec,
+// "the step is negative", computed once in the preheader. See the spec,
 // docs/superpowers/specs/2026-09-17-nonconstant-indirect-step-design.md.
+//
+// On by default since 2026-09-18. It was held off until it could be shown to
+// pay, because it adds instructions to a binary rather than removing them: a
+// paired A/B on 505.mcf_r is +3.78% (n=10, 95%CI [+3.02%, +4.53%], 10/10
+// rounds agreeing) against a same-protocol zero-difference control of +0.21%
+// (95%CI [-0.52%, +0.94%]), the two intervals disjoint. Across the other eight
+// subjects it changes nothing: a replayed link with the option off and on
+// gives one sha256 for each of 500, 502, 520, 523, 525, 531, 541 and 557. So
+// the cost is paid only where the shape occurs, and where it occurs it pays.
+// universal-prefetcher-optimization.md §20.7 and §20.8.
 static cl::opt<bool> PrefetchNonConstantIndirectStep(
-    "prefetch-nonconstant-indirect-step", cl::init(false), cl::Hidden,
+    "prefetch-nonconstant-indirect-step", cl::init(true), cl::Hidden,
     cl::desc("Let the cloned-slice path take a loop whose induction variable "
              "steps by a loop-invariant value that is not a compile-time "
              "constant, settling the direction of its bound check at run "
