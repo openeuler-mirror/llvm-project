@@ -2455,6 +2455,8 @@ upf_tools/scripts/pair_knob.sh 523.xalancbmk_r 10 \
    §17.9 的结论只能说"这一项开销已消除"，不能说"523 上预取器已经赚钱"。~~
    **实测反超成立：+2.66%，CI [+2.01%, +3.31%]，10/10 轮同向。**
 3. §17.4 的"58 处放置点"与本轮普查的 27 对不上（§19.6），复核之前不要拿两者相减。
+   **原因已在 §20.4/§20.6 查明**：523 这个规模上单次 dump 普查的行计数本身就有
+   约 ±10% 的随机误差（并行后端往一个 stderr 写，行被截断丢失），两个数都不精确。
 
 ### 19.12 523 upf（闸门开、当前默认）vs base：预取器第一次在一个子项上赚钱（2026-09-17）
 
@@ -2517,3 +2519,128 @@ A=base（`cpuxalan_r_base.upf_a`），B=upf 开闸门（`cpuxalan_r_base.upf_b`�
   （§17.9 反汇编点名的 `ValueStore::contains` 等）；502/505 的普查里闸门几乎没动东西。
   500/505/520/525/531/541/557 的 base vs upf 至今一组都没测过，本节不对它们说任何话。
 
+
+## 20. 非常量步长：505.mcf_r 普查，以及一把一直在用的尺子其实不可复现（2026-09-17）
+
+问的是：`analyzeIndirectAccess()` 放松 `SCEVConstant` 步长要求之后（spec
+`docs/superpowers/specs/2026-09-17-nonconstant-indirect-step-design.md`，
+选项 `-prefetch-nonconstant-indirect-step`，默认 false），505 那个最高权重的
+被拒候选 `pbeampp.c:135` 是否真的被放出来，别处是否被误伤。
+
+原始工件：`upf-measurement/results/505_ncstep_census.log`（汇总、二进制指纹、
+523 对照），`505_ncstep_census_off.txt` / `505_ncstep_census_on.txt`（两份完整 dump）。
+
+### 20.1 第一次普查是空的，原因是链接器没重建
+
+第一次普查 off/on 两侧的 reason 直方图逐字节相同，`pbeampp.c:135` 照旧
+`reason=Distance@5260`。补丁没问题，**重建漏了**：
+
+```
+build_relase/bin/opt   2026-09-17 18:13:49   ← 含最后一次修复
+build_relase/bin/lld   2026-09-17 17:25:45   ← 不含
+```
+
+最后一次修复之后只跑了 `ninja opt`。`dump.sh` 是 `-Wl,-mllvm,` 走 lld 的 LTO
+后端，所以那次普查跑的是**打补丁前的 pass**。识别它的线索是拒绝行号：普查报
+`Distance@5260`，而当前 `opt` 报 `Distance@5275`，差 15 行正是这次改动的行数。
+把新 `opt` 直接跑在 505 的 `pbeampp.o` 位码上，`pbeampp.c:135` 就是 `placed`。
+
+这是"链接失败仍返回 0"（§11.10、交接文档 §5）的同族陷阱：**普查照样出数，只是
+出的是旧 pass 的数。** `ninja opt` 只够跑 lit；任何普查或 SPEC 测量都必须
+`ninja clang lld`。
+
+### 20.2 505.mcf_r 普查（重建 lld 之后）
+
+```bash
+cd /home/lzy/speccpu2017 && unset ANTHROPIC_API_KEY
+for V in false true; do
+  bash upf_tools/scripts/dump.sh 505.mcf_r upf_opt \
+    -Wl,-mllvm,-prefetch-nonconstant-indirect-step=$V
+done
+```
+
+| | off | on |
+|---|---|---|
+| candidate | 65 | 65 |
+| **placed** | **2** | **4** |
+| reason=Distance | **40** | **38** |
+| reason=Safety | 22 | 22 |
+| reason=Profit | 1 | 1 |
+
+少掉的 2 条 `Distance` **恰好就是两条 `pbeampp.c:135`**。按 file:line 逐行 diff，
+其余 23 个站点全等：`pbla.c` 11 条、`treeup.c` 4 条、`psimplex.c` 8 条、
+`pbeampp.c` 其它 9 条，一条不动。
+
+这正是 spec 预言的形状——`pbla.c`/`treeup.c` 是指针追逐，
+`analyzeIndirectAccess()` 在 `if (!FoundIV)` 拒掉它们，跟步长怎么表示无关，
+放松步长不可能救到它们。普查证实了这个论断，没有出现"放松一个条件顺手放过一片"。
+
+新增的两个放置点是同一个候选的两级：`arc->tail`（`datadist=18 iter=25`）和
+`arc->head`（`datadist=27 iter=17`），都在 `for.body40`。
+
+**二进制层面**（`upf_tools/scripts/dump.sh` 写到 `/tmp` 的 `bin1`）：off 两次链接
+字节相同（sha `7ca79184…`），2 条 `prfm`；on 是 6 条。新增的预取真的进了可执行
+文件，没有落在 ThinLTO 导入副本里（skill 里记的那个 1990→15 的坑）。
+
+### 20.3 发出的代码就是 spec 承诺的一条 `xor`
+
+真实 505 循环，不是缩减样例：
+
+```llvm
+preheader:   %step_neg = icmp slt i64 %20, 0
+for.body40:  %iv_advanced = getelementptr i8, ptr %arc.0214, i64 %22
+             %iv_limit    = getelementptr i8, ptr %loop_bound, i64 %23
+             %bound_check = icmp ule ptr %arc.0214, %iv_limit
+             %bound_dir   = xor i1 %bound_check, %step_neg     ; 唯一新增
+             %safe_iv     = select i1 %bound_dir, ptr %iv_advanced, ptr %loop_bound
+```
+
+循环体内没有任何 `sub i64 0,`：偏移和它的负值都在循环外展开。常量步长的钳位在
+头部本来就发 `%iv_advanced`/`%iv_limit`/`%bound_check`/`%safe_iv` 这四条，所以
+增量精确是一条 `xor`。§19 刚刚证明"退化来源是每迭代多出的指令"，这一条的账因此
+必须算清楚，而它算得清。
+
+### 20.4 523 对照：旗标对二进制毫无影响，但 dump 普查本身不可复现
+
+先看到 523 的 placed 从 19 变 18，于是用**同一个旗标**再跑一次普查：
+
+| 523 普查 | candidate | placed | rejected |
+|---|---|---|---|
+| off 第一次 | 490 | 19 | 479 |
+| off 第二次（同旗标） | 518 | **16** | 499 |
+| on | 467 | 18 | 442 |
+
+同旗标两次的 diff 有 **204 行**，计数在几十个跟步长毫无关系的函数里随机上下漂。
+所以"19→18"不是效应。根因：**384 路并行 ThinLTO 后端往同一个 stderr 写 dump，
+`errs()` 不做跨线程行原子，行被互相截断并丢失，每次链接丢的不一样。**
+
+换用确定性的量——off、on、off 三次链接：**三个二进制 sha256 完全相同**
+（`a3ada5ed…`），各 22 条 `prfm`。旗标在 523 上是彻底的 no-op，对照干净。
+
+### 20.5 结论
+
+- **验收通过。** `pbeampp.c:135` 从 `reason=Distance@` 变成 `placed`，
+  `Distance` 只掉 2（就是它自己），`pbla.c`/`treeup.c` 的拒绝原位不动，
+  523 二进制字节不变，每迭代代价一条 `xor`。
+- **默认仍然是 false。** 这个改动是往二进制里**加**指令，"放置点变多"本身不是
+  好消息。按 spec 写下的条件，翻默认要等 505.mcf_r 的配对 A/B 越过同协议零差异
+  对照，形状照 §19.8/§19.9。
+- 505.mcf_r **至今没有任何 base vs upf 的测量**，那是另一个数、另一次排队。
+
+### 20.6 这一节推翻了什么
+
+**大项目的单次 dump 普查计数不是精确数。** 523 上同旗标两次相差 3 个 placed、
+20 个 rejected、28 个 candidate，约 ±10%。凡是引用 523 单次普查逐点计数的地方
+都要按这个精度重读：
+
+- **§17.4 的"58 处放置点"**、§19.6 里与它对不上的"27"——两个数都是单次读数，
+  §19.11 第 3 条说的"复核之前不要相减"现在有了具体原因，而且比原先想的更严重：
+  不是两次构建之间变了，是同一次构建里这个数就不稳。
+- **§19.8 里的"链接进去的 `prfm/prfum` 115 → 111"不受影响**，那是从二进制数的，
+  是确定性的量。本节的教训正好是二者的分界：**dump 行计数不可复现，二进制指纹
+  和 `prfm` 计数可复现。**
+- 505 不受影响：它模块少，两次 off 普查逐行相同。
+
+整改办法（尚未实施）：给 `upf_tools/scripts/dump.sh` 拼命令处加
+`-Wl,--thinlto-jobs=1`，普查即可复现，代价是一次链接变慢；并在收尾输出里附上
+`sha256sum` 与 `prfm` 计数，让每次普查自带一个确定性的旁证。
