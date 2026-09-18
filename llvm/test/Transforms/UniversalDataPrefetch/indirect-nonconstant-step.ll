@@ -90,16 +90,18 @@ exit:
   ret i64 %acc.next
 }
 
-; The rejection is analyzeIndirectAccess()'s, reported through the counter
-; tryIndirectPlacement() charges its first line to. The line number is matched
-; loosely: pinning it would break this test on any edit above the refusal.
-; OFF-DAG: [Prefetch] rejected in scan_runtime_step for scan.c:4 {{.*}} reason=Distance@{{[0-9]+}}
+; The rejection is analyzeIndirectAccess()'s, and since
+; 2026-09-18-indirect-refusal-attribution-design.md it says so itself rather
+; than being charged to tryIndirectPlacement()'s first line. The line number is
+; matched loosely: pinning it would break this test on any edit above the
+; refusal.
+; OFF-DAG: [Prefetch] rejected in scan_runtime_step for scan.c:4 {{.*}} reason=Indirect@{{[0-9]+}}
 ; OFF-DAG: [Prefetch] placed in scan_const_step for scan.c:14
 ; OFF-NOT: [Prefetch] placed in scan_runtime_step
 
 ; ON-DAG: [Prefetch] placed in scan_runtime_step for scan.c:4
 ; ON-DAG: [Prefetch] placed in scan_const_step for scan.c:14
-; ON-NOT: reason=Distance@
+; ON-NOT: reason=Indirect@
 
 ; IR-LABEL: define i64 @scan_runtime_step
 ; The sign of the step, decided once where the loop is entered ...

@@ -968,6 +968,8 @@ STATISTIC(NumSkippedProfit, "Candidates skipped by profitability check");
 STATISTIC(NumSkippedBudget, "Candidates skipped by budget limit");
 STATISTIC(NumSkippedSafety, "Candidates skipped by safety check");
 STATISTIC(NumSkippedDistance, "Candidates skipped by distance check");
+STATISTIC(NumSkippedIndirect,
+          "Candidates skipped because the address did not decompose");
 STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
 STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
 STATISTIC(NumSkippedTlbWalk,
@@ -4787,8 +4789,10 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
 
   LoadInst *TargetLoad = C.Load;
   Loop *L = C.L;
-  if (!L || !TargetLoad)
+  if (!L || !TargetLoad) {
+    PREFETCH_SKIP(NumSkippedIndirect);
     return false;
+  }
 
   // Borrowed for its isSafeToExpand query on the induction variable's step;
   // nothing is expanded here. The step has to be rebuildable in the preheader
@@ -4800,14 +4804,18 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // Only process loads in the main loop body, not in epilogue/exit blocks
   // that are created by loop unrolling. The load's block must be dominated
   // by the loop header and must be part of the loop.
-  if (!L->contains(TargetLoad->getParent()))
+  if (!L->contains(TargetLoad->getParent())) {
+    PREFETCH_SKIP(NumSkippedIndirect);
     return false;
+  }
 
   // Unrolling leaves epilogue blocks inside the loop that the header does not
   // dominate; the cloned address computation has to be reachable from wherever
   // the prefetch is placed, so those are out.
-  if (!DT->dominates(L->getHeader(), TargetLoad->getParent()))
+  if (!DT->dominates(L->getHeader(), TargetLoad->getParent())) {
+    PREFETCH_SKIP(NumSkippedIndirect);
     return false;
+  }
 
   // Collect the loop's memory writers. The unvarying walk below asks all of
   // them: a call that writes the chased pointer out from under the clone is
@@ -4858,8 +4866,10 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // Start from the pointer operand of the target load
   Value *StartPtr = TargetLoad->getPointerOperand()->stripPointerCasts();
   Instruction *StartInst = dyn_cast<Instruction>(StartPtr);
-  if (!StartInst)
+  if (!StartInst) {
+    PREFETCH_SKIP(NumSkippedIndirect);
     return false;
+  }
   Worklist.push_back({StartInst, false});
 
   // Post-order result (definitions before uses)
@@ -4892,6 +4902,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Slice operand from outside "
                              "the loop is not available at the header: "
                           << *I << "\n");
+        PREFETCH_SKIP(NumSkippedIndirect);
         return false;
       }
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Skip non-loop instruction: "
@@ -4927,6 +4938,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         if (!buildPhiSelectRecipe(PN, L, R)) {
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] PHI is not an arm merge: "
                             << *PN << "\n");
+          PREFETCH_SKIP(NumSkippedIndirect);
           return false;
         }
         Info.PhiSelects[PN] = R;
@@ -5039,6 +5051,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         continue;
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I
                         << " SCEV: " << *PHISCEV << "\n");
+      PREFETCH_SKIP(NumSkippedIndirect);
       return false;
     }
 
@@ -5091,6 +5104,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Load addressed by another "
                              "load, and no object to hold its address in: "
                           << *LI << "\n");
+        PREFETCH_SKIP(NumSkippedIndirect);
         return false;
       }
 
@@ -5109,6 +5123,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         if (AA->isMustAlias(LoadLoc, StoreLoc)) {
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] Index load must-alias with "
                                "store, skipping\n");
+          PREFETCH_SKIP(NumSkippedIndirect);
           return false;
         }
       }
@@ -5132,6 +5147,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       if (CB->mayWriteToMemory() || !CB->doesNotThrow() || !CB->willReturn()) {
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call with side effects: "
                           << *I << "\n");
+        PREFETCH_SKIP(NumSkippedIndirect);
         return false;
       }
       // Reading memory is allowed, but only of a call the loop itself makes.
@@ -5146,6 +5162,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call reads memory on an "
                              "argument read ahead of the loop: "
                           << *I << "\n");
+        PREFETCH_SKIP(NumSkippedIndirect);
         return false;
       }
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call allowed: " << *I << "\n");
@@ -5199,6 +5216,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       }
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Diamond arm may fault: " << *I
                         << "\n");
+      PREFETCH_SKIP(NumSkippedIndirect);
       return false;
     }
   }
@@ -5209,6 +5227,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       for (Instruction *I : PostOrder)
         dbgs() << "    " << *I << "\n";
     });
+    PREFETCH_SKIP(NumSkippedIndirect);
     return false;
   }
 
@@ -5279,7 +5298,10 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
                                                  PlacementDecision &P) {
   if (!analyzeIndirectAccess(C, P.Indirect)) {
     LLVM_DEBUG(dbgs() << "  Indirect access analysis failed, skipping\n");
-    PREFETCH_SKIP(NumSkippedDistance);
+    // No PREFETCH_SKIP here on purpose. The analysis has thirteen ways to give
+    // up and each one records its own line; stamping this line over them would
+    // put every one of them back into a single bucket, which is what this
+    // function used to do and what made 4678 of 502.gcc_r's refusals mute.
     return false;
   }
 
