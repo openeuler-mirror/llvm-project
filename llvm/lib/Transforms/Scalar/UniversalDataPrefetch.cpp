@@ -1505,6 +1505,7 @@ private:
 
   // --- Step 2: Partial inlining for Layer 2 candidates ---
   bool shouldPartialInline(Function *Callee, CallBase *CB);
+  bool callerArgIsLoaded(CallBase *CB, Loop *L, const Argument *IVArg);
   bool analyzeCalleeSlice(Function *Callee, LoadInst *CalleeLoad,
                           CallBase *CB, Loop *L,
                           PlacementDecision::CalleeSliceData &Info);
@@ -3447,6 +3448,38 @@ static bool callMayWriteTransitively(Function *G,
   return false;
 }
 
+/// Whether the value the Layer 2 clone will substitute for \p IVArg is one it
+/// reads out of memory.
+///
+/// cloneCallerChain() rebuilds the caller's chain from the induction variable
+/// to the actual argument on top of the advanced IV, and a load on that chain
+/// is one it performs itself. This walks the same chain under the same stop
+/// condition -- anything that already dominates the insertion point is taken
+/// as it stands, so it is the value the loop has already validated and not a
+/// speculative one -- and reports whether a load lies on it.
+bool UniversalDataPrefetch::callerArgIsLoaded(CallBase *CB, Loop *L,
+                                              const Argument *IVArg) {
+  unsigned ArgNo = IVArg->getArgNo();
+  if (ArgNo >= CB->arg_size())
+    return true; // no actual argument to inspect; assume the worst
+  Instruction *InsertPt = &*L->getHeader()->getFirstInsertionPt();
+  SmallPtrSet<Value *, 16> Visited;
+  SmallVector<Value *, 8> Worklist{CB->getArgOperand(ArgNo)};
+  while (!Worklist.empty()) {
+    Value *Cur = Worklist.pop_back_val();
+    if (!Visited.insert(Cur).second)
+      continue;
+    auto *I = dyn_cast<Instruction>(Cur);
+    if (!I || DT->dominates(I, InsertPt))
+      continue;
+    if (isa<LoadInst>(I))
+      return true;
+    for (Use &U : I->operands())
+      Worklist.push_back(U.get());
+  }
+  return false;
+}
+
 bool UniversalDataPrefetch::analyzeCalleeSlice(
     Function *Callee, LoadInst *CalleeLoad, CallBase *CB, Loop *L,
     PlacementDecision::CalleeSliceData &Info) {
@@ -3712,19 +3745,38 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
     }
   }
 
-  // Reject second-level indirection inside the slice.
+  // Second-level indirection inside the slice.
   //
   // One argument is advanced -- the one the caller computes from its induction
   // variable -- and every other is passed through as it stands. So what the
   // clone computes differently from the callee is exactly what it reaches from
   // that argument, and a load reached from it returns the value belonging to a
-  // later iteration. The advance is clamped to the loop bound, so the load
-  // stays inside its own array and the value is merely the wrong one, which the
-  // final address is allowed to be: it is only handed to llvm.prefetch. Feeding
-  // it into the address of *another* load makes it a real faulting dereference,
-  // since nothing bounds a value read out of memory.
+  // later iteration. That value is allowed to be the wrong one, because the
+  // only thing downstream of the slice is llvm.prefetch. Feeding it into the
+  // address of *another* load is a real faulting dereference, since nothing
+  // bounds a value read out of memory.
   //
-  // A load the advanced argument does not reach is not that. Its address is the
+  // Whether the advanced argument is itself already such a value depends on
+  // what the caller does with its induction variable. When it computes the
+  // argument arithmetically -- gep arr, i; hash[i] & mask -- clamping i to the
+  // loop bound bounds the argument, and the callee's first load off it stays
+  // inside its own array. When the caller's chain from the IV to the argument
+  // contains a *load*, it does not: clamping bounds which slot is read, not
+  // what the slot holds. 502.gcc_r's volatile_refs_p passes XEXP(x, i), and an
+  // rtunion slot holds an integer as often as it holds an rtx. So the callee's
+  // opening load is second-level with respect to the code actually emitted,
+  // and callerArgIsLoaded() is what tells the two cases apart: in the second
+  // the argument enters the walk already speculative.
+  //
+  // A speculative load is not refused outright. SVE's ldnf1 answers zero where
+  // an ordinary load would raise, which turns an unvalidated dereference into a
+  // wrong value, and a wrong value is what the final address is permitted to
+  // be. The reasoning is the one written below for the post-dominance case;
+  // this is the other way a slice load can be one the callee would not have
+  // performed. A load with no non-faulting form -- volatile, atomic, an odd
+  // width, no SVE in the caller -- still takes the candidate down.
+  //
+  // A load the advanced argument does not reach is neither. Its address is the
   // one the callee itself computes and it returns the same value, so nothing
   // below it is speculative either. This is the pointer chase a hash lookup
   // opens with -- this->rep_->mask, off a parameter no iteration changes -- and
@@ -3737,6 +3789,8 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
   if (Info.IVArg) {
     SmallPtrSet<const Value *, 16> Advanced{Info.IVArg};
     SmallPtrSet<const Value *, 16> Speculative;
+    if (L && callerArgIsLoaded(CB, L, Info.IVArg))
+      Speculative.insert(Info.IVArg);
     for (Instruction *I : Info.Slice) {
       auto ReachedBy = [&](const SmallPtrSetImpl<const Value *> &S) {
         return any_of(I->operands(), [&](const Use &U) {
@@ -3745,12 +3799,20 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       };
       bool FromAdvanced = ReachedBy(Advanced);
       bool FromSpeculative = ReachedBy(Speculative);
-      if (isa<LoadInst>(I)) {
+      if (auto *LI = dyn_cast<LoadInst>(I)) {
         if (FromSpeculative) {
-          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject second-level load: "
+          if (!canUseNonFaultingLoad(LI)) {
+            LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject second-level load: "
+                              << *I << "\n");
+            PREFETCH_SKIP(NumSkippedSlice);
+            return false;
+          }
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Second-level load, using "
+                               "non-faulting load: "
                             << *I << "\n");
-          PREFETCH_SKIP(NumSkippedSlice);
-          return false;
+          Info.NonFaultingLoads.insert(LI);
+          Speculative.insert(I);
+          continue;
         }
         if (FromAdvanced)
           Speculative.insert(I);
