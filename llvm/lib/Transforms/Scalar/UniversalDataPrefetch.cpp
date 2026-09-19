@@ -810,6 +810,18 @@ static cl::opt<bool> PrefetchNonConstantIndirectStep(
              "constant, settling the direction of its bound check at run "
              "time."));
 
+// What is cloned into the caller is the address slice, and analyzeCalleeSlice()
+// decides what may be in that -- a self-call may not, because a callee holding
+// a delinquent load reads memory. A self-call elsewhere in the callee is not
+// the clone's concern, and refusing for it was the single gate that left
+// 531.deepsjeng_r with no prefetch at all. Off until the A/B in
+// universal-prefetcher-optimization.md clears its control.
+// docs/superpowers/specs/2026-09-20-partial-inline-recursion-scope-design.md.
+static cl::opt<bool> PrefetchPartialInlineRecursive(
+    "prefetch-partial-inline-recursive", cl::init(false), cl::Hidden,
+    cl::desc("Partially inline a callee that calls itself somewhere its "
+             "address slice does not reach."));
+
 // Which of the three ways of reaching a load are allowed to produce
 // candidates. Both default on; they exist to bisect a regression down to the
 // path that caused it, which is the only method that has held up here --
@@ -3274,14 +3286,20 @@ bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
   // may be in that -- an invoke may not, nor a landing pad, which is the part
   // of exception handling that could not be copied out of place.
 
-  // Check for recursive calls
-  for (BasicBlock &BB : *Callee) {
-    for (Instruction &I : BB) {
-      if (auto *CB2 = dyn_cast<CallBase>(&I)) {
-        if (CB2->getCalledFunction() == Callee) {
-          LLVM_DEBUG(dbgs() << "  [PartialInline] Callee is recursive\n");
-          PREFETCH_SKIP(NumSkippedInline);
-          return false;
+  // Nor is a self-call elsewhere in the callee. One the slice reaches is
+  // refused by analyzeCalleeSlice's call check, since a callee that holds a
+  // delinquent load reads memory; one it does not reach has nothing to do
+  // with the clone. The scan of the whole body stays only as the measured
+  // baseline for the option.
+  if (!PrefetchPartialInlineRecursive) {
+    for (BasicBlock &BB : *Callee) {
+      for (Instruction &I : BB) {
+        if (auto *CB2 = dyn_cast<CallBase>(&I)) {
+          if (CB2->getCalledFunction() == Callee) {
+            LLVM_DEBUG(dbgs() << "  [PartialInline] Callee is recursive\n");
+            PREFETCH_SKIP(NumSkippedInline);
+            return false;
+          }
         }
       }
     }
