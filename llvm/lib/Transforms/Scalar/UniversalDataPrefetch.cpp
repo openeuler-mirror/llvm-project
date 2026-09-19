@@ -7435,6 +7435,15 @@ bool UniversalDataPrefetch::run() {
       unsigned Before = countHotPathInsts(C.L);
       if (generatePartialInlinePrefetch(C, *P.CalleeSlice, C.L, Distance)) {
         chargeBudget(countHotPathInsts(C.L) - Before);
+        // Filled in here rather than above so that only the report changes:
+        // isProfitable reads both fields, and setting them before it would move
+        // the decision, not just the line describing it. A successful Layer 2
+        // placement used to leave no trace at all in the dump, which is why
+        // 502.gcc_r's census read 94 placements against 253 linked prfm.
+        P.TargetLoop = C.L;
+        P.Distance = Distance;
+        P.IterTime = estimateIterationTime(C.L);
+        reportInsertion(C, P);
         Changed = true;
       } else {
         reportRejection(C);
