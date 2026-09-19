@@ -1071,6 +1071,11 @@ STATISTIC(NumSkippedSafety, "Candidates skipped by safety check");
 STATISTIC(NumSkippedDistance, "Candidates skipped by distance check");
 STATISTIC(NumSkippedIndirect,
           "Candidates skipped because the address did not decompose");
+STATISTIC(NumSkippedSlice,
+          "Candidates skipped because the callee's address slice could not be "
+          "extracted");
+STATISTIC(NumSkippedInline,
+          "Candidates skipped because the callee could not be partially inlined");
 STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
 STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
 STATISTIC(NumSkippedColdShare,
@@ -3252,12 +3257,15 @@ PostDominatorTree &UniversalDataPrefetch::getCalleePDT(Function *Callee) {
 
 bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
                                                  CallBase *CB) {
-  if (!Callee || Callee->isDeclaration() || Callee->empty())
+  if (!Callee || Callee->isDeclaration() || Callee->empty()) {
+    PREFETCH_SKIP(NumSkippedInline);
     return false;
+  }
 
   // Check for vararg
   if (Callee->isVarArg()) {
     LLVM_DEBUG(dbgs() << "  [PartialInline] Callee is vararg\n");
+    PREFETCH_SKIP(NumSkippedInline);
     return false;
   }
 
@@ -3272,6 +3280,7 @@ bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
       if (auto *CB2 = dyn_cast<CallBase>(&I)) {
         if (CB2->getCalledFunction() == Callee) {
           LLVM_DEBUG(dbgs() << "  [PartialInline] Callee is recursive\n");
+          PREFETCH_SKIP(NumSkippedInline);
           return false;
         }
       }
@@ -3423,8 +3432,10 @@ static bool callMayWriteTransitively(Function *G,
 bool UniversalDataPrefetch::analyzeCalleeSlice(
     Function *Callee, LoadInst *CalleeLoad, CallBase *CB, Loop *L,
     PlacementDecision::CalleeSliceData &Info) {
-  if (!Callee || Callee->isDeclaration() || Callee->empty())
+  if (!Callee || Callee->isDeclaration() || Callee->empty()) {
+    PREFETCH_SKIP(NumSkippedSlice);
     return false;
+  }
 
   // DFS post-order extraction with safety checks
   SmallPtrSet<Instruction *, 32> Visited;
@@ -3432,8 +3443,10 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
 
   Value *StartPtr = CalleeLoad->getPointerOperand()->stripPointerCasts();
   Instruction *StartInst = dyn_cast<Instruction>(StartPtr);
-  if (!StartInst)
+  if (!StartInst) {
+    PREFETCH_SKIP(NumSkippedSlice);
     return false;
+  }
   Worklist.push_back({StartInst, false});
 
   while (!Worklist.empty()) {
@@ -3452,12 +3465,14 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       // Reject stores (side effects)
       if (isa<StoreInst>(I)) {
         LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject store: " << *I << "\n");
+        PREFETCH_SKIP(NumSkippedSlice);
         return false;
       }
       // Reject volatile loads
       if (auto *LI = dyn_cast<LoadInst>(I)) {
         if (LI->isVolatile()) {
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject volatile load: " << *I << "\n");
+          PREFETCH_SKIP(NumSkippedSlice);
           return false;
         }
       }
@@ -3468,12 +3483,14 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
         if (CB2->mayReadOrWriteMemory() || !CB2->doesNotThrow() ||
             !CB2->willReturn() || CB2->hasOperandBundles()) {
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject side-effect call: " << *I << "\n");
+          PREFETCH_SKIP(NumSkippedSlice);
           return false;
         }
       }
       // Reject invoke instructions
       if (isa<InvokeInst>(I)) {
         LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject invoke: " << *I << "\n");
+        PREFETCH_SKIP(NumSkippedSlice);
         return false;
       }
       // A pad names the point an unwind edge arrives at. It is not a value that
@@ -3483,6 +3500,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       // worth prefetching, so there is nothing to lose by refusing it.
       if (I->isEHPad() || I->getParent()->isEHPad()) {
         LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject EH pad: " << *I << "\n");
+        PREFETCH_SKIP(NumSkippedSlice);
         return false;
       }
       // A load out of one of the callee's own stack slots cannot be cloned:
@@ -3502,6 +3520,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           if (!Fwd) {
             LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject load from a stack slot "
                                  "with no reachable store: " << *I << "\n");
+            PREFETCH_SKIP(NumSkippedSlice);
             return false;
           }
           Info.Forwarded[LI2] = Fwd;
@@ -3515,6 +3534,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       // worth prefetching and cannot be rebuilt in the caller either.
       if (isa<AllocaInst>(I)) {
         LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject alloca: " << *I << "\n");
+        PREFETCH_SKIP(NumSkippedSlice);
         return false;
       }
       // A PHI is not cloned: the block it would be cloned into has none of the
@@ -3544,6 +3564,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           if (!Entry) {
             LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject PHI carried by a callee "
                                  "loop: " << *I << "\n");
+            PREFETCH_SKIP(NumSkippedSlice);
             return false;
           }
           Info.Forwarded[PN] = Entry;
@@ -3587,6 +3608,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
     LLVM_DEBUG(dbgs() << "  [CalleeSlice] Address slice too large: "
                       << Info.Slice.size() << " > "
                       << PrefetchPartialInlineThreshold << "\n");
+    PREFETCH_SKIP(NumSkippedSlice);
     return false;
   }
 
@@ -3709,6 +3731,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
         if (FromSpeculative) {
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject second-level load: "
                             << *I << "\n");
+          PREFETCH_SKIP(NumSkippedSlice);
           return false;
         }
         if (FromAdvanced)
@@ -3768,6 +3791,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
                    << LI->getParent()->getName()
                    << " does not post-dominate entry): " << *I << "\n";
           });
+          PREFETCH_SKIP(NumSkippedSlice);
           return false;
         }
       }
@@ -3855,6 +3879,7 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Load's address is computed "
                                "from a value a write may replace: "
                             << *I << "\n");
+          PREFETCH_SKIP(NumSkippedSlice);
           return false;
         }
         bool Replaced = any_of(WindowWrites, [&](Instruction *W) {
@@ -5707,14 +5732,12 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     PlacementDecision::CalleeSliceData SliceInfo;
     if (!analyzeCalleeSlice(Callee, C.Load, C.CallSite, nullptr, SliceInfo)) {
       LLVM_DEBUG(dbgs() << "  [DirectionA] Callee slice unsafe, skipping\n");
-      PREFETCH_SKIP(NumSkippedSafety);
+      // The callee stamped its own exit; a stamp here would overwrite it.
       return P;
     }
 
-    if (!shouldPartialInline(Callee, C.CallSite)) {
-      PREFETCH_SKIP(NumSkippedSafety);
+    if (!shouldPartialInline(Callee, C.CallSite))
       return P;
-    }
 
     // Check instruction gap between call site and load
     unsigned MinInsns = PrefetchCallChainMinInsns;
@@ -7385,7 +7408,7 @@ bool UniversalDataPrefetch::run() {
       }
 
       if (!shouldPartialInline(Callee, C.CallSite)) {
-        PREFETCH_SKIP(NumSkippedSafety);
+        // The callee stamped its own exit; a stamp here would overwrite it.
         reportRejection(C);
         continue;
       }
@@ -7394,7 +7417,6 @@ bool UniversalDataPrefetch::run() {
       PlacementDecision::CalleeSliceData SliceInfo;
       if (!analyzeCalleeSlice(Callee, C.Load, C.CallSite, C.L, SliceInfo)) {
         LLVM_DEBUG(dbgs() << "  Layer 2: callee slice unsafe, skipping\n");
-        PREFETCH_SKIP(NumSkippedSafety);
         reportRejection(C);
         continue;
       }
