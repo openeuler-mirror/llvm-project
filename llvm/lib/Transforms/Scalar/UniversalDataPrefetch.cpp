@@ -235,6 +235,47 @@ getLoadProfileMetadata(const Instruction &I) {
   return E;
 }
 
+/// The name of the module-level node holding how many load samples the whole
+/// profile contains.
+///
+/// Asking whether a load matters to the program needs a denominator, and the
+/// prefetch pass is a function pass that never opens the profile -- only the
+/// annotator does. So the annotator records the total while it still holds the
+/// reader, and the prefetch pass reads it back off the module.
+///
+/// Named metadata rather than a module flag: flags are merged when modules are,
+/// and a merge of two unequal totals is a diagnostic rather than a choice. Two
+/// modules annotated from the same profile do hold the same number, but a
+/// module compiled without the annotator holds none, and that asymmetry should
+/// not be able to fail a link.
+static constexpr const char *ProfileTotalMDName = "llvm.prefetch.profile.total";
+
+static void setProfileTotalCount(Module &M, uint64_t Total) {
+  LLVMContext &Ctx = M.getContext();
+  NamedMDNode *NMD = M.getOrInsertNamedMetadata(ProfileTotalMDName);
+  NMD->clearOperands();
+  NMD->addOperand(MDNode::get(
+      Ctx, ConstantAsMetadata::get(
+               ConstantInt::get(Type::getInt64Ty(Ctx), Total))));
+}
+
+/// What setProfileTotalCount wrote, or zero where nothing did. Zero means the
+/// total is unknown, never that the profile was empty: a gate dividing by it
+/// has to leave the candidate alone rather than refuse it.
+static uint64_t getProfileTotalCount(const Module &M) {
+  const NamedMDNode *NMD = M.getNamedMetadata(ProfileTotalMDName);
+  if (!NMD || NMD->getNumOperands() != 1)
+    return 0;
+  const MDNode *Op = NMD->getOperand(0);
+  if (!Op || Op->getNumOperands() != 1)
+    return 0;
+  auto *CAM = dyn_cast<ConstantAsMetadata>(Op->getOperand(0));
+  if (!CAM)
+    return 0;
+  auto *CI = dyn_cast<ConstantInt>(CAM->getValue());
+  return CI ? CI->getZExtValue() : 0;
+}
+
 // ============================================================================
 // Annotation: profile -> !load_prof
 // ============================================================================
@@ -442,7 +483,29 @@ void LoadProfileAnnotator::reportUnmatchedProfile(
                     << F.getName() << "\n");
 }
 
+/// Every load sample the profile holds, including the ones recorded against
+/// functions inlined into others.
+///
+/// This is a property of the profile file rather than of the module in hand, so
+/// under ThinLTO every backend module arrives at the same number and a load's
+/// share of the program does not depend on which module it was compiled in.
+static uint64_t sumLoadProfileCounts(const FunctionSamples &FS) {
+  uint64_t Total = 0;
+  for (const auto &KV : FS.getLoadProfiles())
+    Total += KV.second.Count;
+  for (const auto &CS : FS.getCallsiteSamples())
+    for (const auto &KV : CS.second)
+      Total += sumLoadProfileCounts(KV.second);
+  return Total;
+}
+
 void LoadProfileAnnotator::annotateModule(Module &M) {
+  uint64_t TotalCount = 0;
+  for (const auto &KV : Reader.getProfiles())
+    TotalCount += sumLoadProfileCounts(KV.second);
+  if (TotalCount)
+    setProfileTotalCount(M, TotalCount);
+
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
@@ -579,6 +642,20 @@ static cl::opt<unsigned> PrefetchMinProfileCount(
              "says one access was, and every shape the model can read off it "
              "is at full confidence. Zero, the default, keeps today's "
              "behaviour of admitting any nonzero count."));
+
+static cl::opt<float> PrefetchMinProfileCountShare(
+    "prefetch-min-profile-count-share", cl::init(0.0f), cl::Hidden,
+    cl::desc("Skip a load holding a smaller fraction of the profile's load "
+             "samples than this. Candidate ranking and -prefetch-top-n are "
+             "both per function, so the hottest load in a function the program "
+             "barely enters is selected on the same terms as the hottest load "
+             "in the program, and nothing else the pass asks of a candidate is "
+             "a question about the program rather than about the load. A "
+             "fraction rather than a count because a count scales with how "
+             "long the profiling run lasted, which makes no value of it "
+             "portable between profiles. Zero, the default, keeps today's "
+             "behaviour. Has no effect where the annotation pass did not run, "
+             "since that is what records the denominator."));
 
 static cl::opt<bool> PrefetchIncludeL2(
     "prefetch-include-l2", cl::init(false), cl::Hidden,
@@ -951,6 +1028,30 @@ static bool isDelinquentLoad(const LoadProfileEntry &P) {
   return ES >= PrefetchMinExposedStall;
 }
 
+/// Whether \p P accounts for too little of the program to be worth an
+/// instruction in every iteration of its loop, \p Total being every load
+/// sample the profile holds.
+///
+/// Kept out of isDelinquentLoad on purpose. That runs before cache lines are
+/// merged, so removing an entry there changes which candidates are folded into
+/// which and what merged count and latency the survivors end up with -- the
+/// existing absolute floor sits there and was measured adding a placement it
+/// was only meant to be able to remove. This is asked after the merge instead,
+/// where it can only subtract.
+///
+/// A zero \p Total means no annotator recorded one, which is not the same as a
+/// profile with no samples in it. An unknown denominator leaves every candidate
+/// alone; read as zero it would refuse every one of them.
+static bool isBelowProfileCountShare(const LoadProfileEntry &P,
+                                     uint64_t Total) {
+  if (PrefetchMinProfileCountShare <= 0.0f || Total == 0)
+    return false;
+  // In double: a long profiling run reaches counts a float cannot tell from
+  // their neighbours, and the shares being compared run down to 10^-6.
+  double Share = (double)P.Count / (double)Total;
+  return Share < (double)PrefetchMinProfileCountShare;
+}
+
 // ============================================================================
 // Statistics
 // ============================================================================
@@ -972,6 +1073,8 @@ STATISTIC(NumSkippedIndirect,
           "Candidates skipped because the address did not decompose");
 STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
 STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
+STATISTIC(NumSkippedColdShare,
+          "Candidates skipped as too small a share of the program's samples");
 STATISTIC(NumSkippedTlbWalk,
           "Loads skipped as waiting on translation rather than on data");
 STATISTIC(NumPreLoopPrefetches, "Prefetches inserted in a loop preheader");
@@ -1260,6 +1363,10 @@ struct PlacementDecision {
 struct DelinquentInfo {
   DenseSet<Function *> FuncsWithDelinquentLoads;
   DenseMap<Function *, unsigned> FuncInsns;
+  /// Every load sample the profile holds, as the annotator recorded it on the
+  /// module; zero where no annotator ran. Module-scoped like everything else
+  /// here, and read by isBelowProfileCountShare.
+  uint64_t ProfileTotalCount = 0;
   // The module the pointers above belong to. This is a function pass, so the
   // scan is cached across the functions of one module; the pointers are
   // meaningless once a different module is being compiled.
@@ -1274,6 +1381,7 @@ struct DelinquentInfo {
   void clear() {
     FuncsWithDelinquentLoads.clear();
     FuncInsns.clear();
+    ProfileTotalCount = 0;
     ForModule = nullptr;
   }
 };
@@ -1488,6 +1596,7 @@ void UniversalDataPrefetch::precomputeDelinquentInfo() {
 
   CachedInfo.FuncsWithDelinquentLoads.clear();
   CachedInfo.FuncInsns.clear();
+  CachedInfo.ProfileTotalCount = getProfileTotalCount(M);
 
   // Pass 1: Find functions containing delinquent loads
   for (Function &Func : M) {
@@ -7254,6 +7363,15 @@ bool UniversalDataPrefetch::run() {
     // rather than as the last gate that did.
     LastSkipCounter = nullptr;
     LastSkipLine = 0;
+
+    // Asked here rather than anywhere earlier: cache lines have been merged by
+    // now, so refusing a candidate removes it and changes nothing about the
+    // ones that stay.
+    if (isBelowProfileCountShare(C.Profile, CachedInfo.ProfileTotalCount)) {
+      PREFETCH_SKIP(NumSkippedColdShare);
+      reportRejection(C);
+      continue;
+    }
 
     // Step 2: For Layer 2 (cross-function), try partial inlining.
     // Clone the safe address computation from the callee, offset the IV
