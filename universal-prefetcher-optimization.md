@@ -3517,7 +3517,7 @@ SPEC config 的 `%{mincount}`。§15.3 在 502 上按 **mincount=5** 跑过 n=10
 | 541.leela_r | 9.05% | 72.82% |
 | 557.xz_r | 7.47% | 56.08% |
 
-## 29. 把递归扫描收窄到地址切片：普查先行，A/B 在跑（2026-09-20）
+## 29. 把递归扫描收窄到地址切片：普查先行，A/B 作废（2026-09-20）
 
 ### 29.1 问的是什么
 
@@ -3593,7 +3593,7 @@ count=3444 avg=9 max=203 src=L1:0.994/... cachemiss=0.000 dist=1
 指令（`iter=1535/1537/1539`，同一个 `hdr@1059:d1`）。
 `generatePartialInlinePrefetch()` 没有做块内去重，这是一条独立的欠账。
 
-### 29.5 A/B（在跑，结果待补）
+### 29.5 A/B 作废：502 侧段错误，而计分把崩溃算成了收益
 
 普查只说"插了更多预取且一条没丢"，不说时间。验收标准是
 **没有任何子项退化**，不是收益多大。
@@ -3624,4 +3624,167 @@ python3 upf_tools/scripts/swap_merge.py upf_tools/results/recinline.$N.log rec0 
 +44 条，普查侧是 +58 个放置点——差额是落在 ThinLTO 导入定义里、没进最终二进制
 的那部分，和 §22.6 欠的那笔"放置数 vs prfm 数"对账是同一笔账。
 
-**原始轮次与结论在队列跑完后补进本节。**
+#### 这一轮没有产出任何时间数据
+
+`upf_tools/results/recinline.502.log` 的原始轮次：
+
+```
+# warm-up (discarded): rec0=225 rec1=3.28
+round 1  rec0=225  rec1=3.50      round 6   rec0=225  rec1=3.32
+round 2  rec0=225  rec1=3.30      round 7   rec0=225  rec1=3.26
+round 3  rec0=226  rec1=3.27      round 8   rec0=225  rec1=3.27
+round 4  rec0=225  rec1=3.28      round 9   rec0=226  rec1=3.27
+round 5  rec0=225  rec1=3.28      round 10  rec0=226  rec1=3.28
+== 502.gcc_r  rec0_median=225  rec1_median=3.28
+   配对: +98.67% (正=rec1 更快)  95%CI [+98.50%, +98.83%]  0/10 轮 rec1 更慢
+```
+
+**`rec1` 那一侧是崩溃，不是快。** 3.28 s 是段错误退出的时间。队列在第二组
+第 2 轮被中止（`TaskStop`，`pgrep -c specperl` 随后为 0），500/531/541/505
+四个子项一轮都没跑，本节没有可用的时间结论。
+
+崩溃点用 `gdb -batch -ex run -ex bt` 定位，在 `rtlanal.c:2110`：
+
+```
+volatile_refs_p+188:  add   x8, x21, x8, lsl #3
+volatile_refs_p+192:  ldur  x8, [x8, #-8]        ; XEXP(x, i+D)，i+D 已钳位
+volatile_refs_p+196:  ldrh  w8, [x8]             ; GET_CODE(那个值) —— SIGSEGV
+volatile_refs_p+200:  prfm  pldl1keep, [x19, x8]
+```
+
+调用栈 `cse_main → df_analyze → fast_dce → prescan_insns_for_dce →
+deletable_insn_p → volatile_refs_p → volatile_refs_p`。故障的不是 `prfm`
+（`prfm` 对任何地址都不会故障），是**为了算出预取地址而提前两条发出的普通
+load**。根因、修法和验证见 §30；这个选项**不是**根因，它只是让一个从任何
+"实参由调用者从内存读出"的 Layer 2 候选都能触发的缺陷现了形。
+
+#### 两条方法上的账
+
+1. **`ignore_errors = 1` 会把崩溃计分。** SPEC 配置里这一项让链接失败仍然
+   退出 0（§22 的坑），这次进一步暴露出**运行**失败也照样进计时。
+   `pair_knob.sh` 的 `built()` 只检查可执行文件存不存在，分不出"跑得快"和
+   "跑崩了"。修法见 §30.4。
+2. **一侧比另一侧快 68 倍时，不要先去解释它。** 这一条 +98.67%、CI 半宽
+   0.17%、10/10 轮同号的结果在统计上完美，而它描述的是一个不存在的效应。
+   统计量越干净越要先问"这两侧跑的是同一个工作量吗"。
+
+A/B 必须从头重跑，前提是先把崩溃检测加进 `pair_knob.sh`。
+
+## 30. 用非故障载入读掉那条会 SIGSEGV 的切片 load（2026-09-20）
+
+### 30.1 问的是什么
+
+§29.5 的段错误。`analyzeCalleeSlice()` 拒绝地址切片里的二级间接，并在
+`UniversalDataPrefetch.cpp:3717` 的注释里写明了放过一级的理由：
+
+> The advance is clamped to the loop bound, so the load stays inside its own
+> array and the value is merely the wrong one.
+
+这半句只在**调用者用算术从归纳变量算出实参**时成立（`gep arr, i`、
+`hash[i] & mask`）。`volatile_refs_p` 传的是 `XEXP(x, i)`——**从内存读出来的**。
+钳位 `i` 限定的是读哪个槽，不是槽里装的是什么，而 `rtunion` 的一个槽装整数和
+装 `rtx` 一样常见。于是被调的第一条 load 相对于**实际发射的代码**已经是二级
+解引用，而相对于**唯一检查它的分析**还是一级：
+
+- `cloneCallerChain()`（`:4081`）管自己这一层，拒绝二级 load，但它放行的一级
+  load 结果是"投机的"这件事随函数返回而消失；
+- `analyzeCalleeSlice()` 以 `Advanced = {IVArg}`、`Speculative = {}` 重新起头，
+  于是被调那条 load 是 `FromAdvanced` 而不是 `FromSpeculative`，被放行。
+
+**单一变量**：`callerArgIsLoaded()` 判定 + 把 `FromSpeculative` 的 load 从
+"拒绝"改成"降级为 SVE `ldnf1`"。两侧编译器只差这一个改动
+（`3671a4b2329a`，参照侧是 `26d088910e05` 对应的 `census/attr` 普查）。
+
+### 30.2 lit：先证明不打补丁会 FAIL
+
+`llvm/test/Transforms/UniversalDataPrefetch/callee-slice-speculative-arg.ll`。
+调用者循环读出它要传的实参（`probe(arr[i])`），被调以一条对该指针的 load 开头。
+**不打补丁时两条 RUN 都 FAIL**，默认那条克隆出的正是 502 的形状：
+
+```llvm
+%e.pref    = load ptr, ptr %g.pref, align 8    ; caller 链，下标已钳位
+%code.pref = load i64, ptr %e.pref, align 8    ; ← 会 SIGSEGV 的那条
+%ga.pref   = getelementptr [0 x i64], ptr @tab, i64 0, i64 %code.pref
+call void @llvm.prefetch.p0(ptr %ga.pref, i32 0, i32 0, i32 1)
+```
+
+打补丁后 PASS，第二条 load 变成 `setffr` / `ptrue.nxv2i1` / `ldnf1.nxv2i64` /
+`extractelement`；`-prefetch-use-non-faulting-loads=false` 那条则一条 prefetch
+都不发（候选整体放弃），把回退路径也钉住。全量 104 个测试通过。
+
+### 30.3 端到端：崩溃消失，输出逐字节相同
+
+同一条命令行（`gcc-pp.c -O3 -finline-limit=0 -fif-conversion -fif-conversion2`），
+都在 `run_base_refrate_upf_rec1.0000` 下、都开 `-prefetch-partial-inline-recursive`：
+
+| | 修前二进制 | 修后二进制 |
+|---|---|---|
+| `gdb -batch -ex run -ex bt` | **SIGSEGV**，栈同 §29.5 | **exited normally**，退出码 0 |
+| 输出 `.s` | 截断 | 13433194 字节，与默认（`rec0`）二进制的输出**逐字节相同** |
+| 二进制里 `ldnf1`/`setffr` | 72 | 124 |
+| 放置数 | 425 | 416（−9） |
+
+`rtlanal.c:2110` 那个候选现在不是被静默降级，而是降级之后在 `Profit@6054`
+被成本模型否掉——`ldnf1` 序列要计价。逐字节相同的输出是这条路径**语义无损**
+的最强证据：走的是同一段代码，只是额外发了一批不会故障的读。
+
+### 30.4 默认路径的代价：九个子项一共 −2
+
+`census_all.sh nfspec`，对照 `census/attr`（§28 的那一份），默认开关，
+单一变量就是本节这个改动：
+
+| 子项 | 候选 | attr | nfspec | 差 |
+|---|---|---|---|---|
+| 500.perlbench_r | 4297 | 17 | 17 | 0 |
+| **502.gcc_r** | 28933 | **367** | **365** | **−2** |
+| 505.mcf_r | 65 | 4 | 4 | 0 |
+| 520.omnetpp_r | 46 | 1 | 1 | 0 |
+| 523.xalancbmk_r | 566 | 19 | 19 | 0 |
+| 525.x264_r | 1420 | 49 | 49 | 0 |
+| 531.deepsjeng_r | 219 | 0 | 0 | 0 |
+| 541.leela_r | 46 | 1 | 1 | 0 |
+| 557.xz_r | 4 | 2 | 2 | 0 |
+| **合计** | | **460** | **458** | **−2** |
+
+把改动引入的行号位移对齐（`:3450` 以下 +33，`:3715` 以上 +62）之后，这 −2
+的来龙去脉可以逐条对上账：
+
+| 计数点（按新行号） | 含义 | 502 attr → nfspec | 525 attr → nfspec |
+|---|---|---|---|
+| `Slice@3814` | 二级 load，旧的一刀拒绝 | 175 → **0** | 11 → **0** |
+| `Slice@3807` | 投机 load 但没有非故障形式，仍拒绝（新增） | 0 → **46** | 0 → 0 |
+| `Slice@3874` | 后支配检查 | 496 → 486 | 0 → 0 |
+| `Slice@3962` | **写窗口**检查 | 3311 → **3450（+139）** | 80 → **91（+11）** |
+| `Profit@6054` | 收益模型 | 1620 → **1622（+2）** | 847 → 847 |
+
+502 上原来在二级 load 那一刀被拒的 175 个候选，46 个因为没有非故障形式仍然被拒
+（`i16`/`i32`/`i64` 之外的宽度、或者所在函数已经用掉了 FFR），129 个被降级放行；
+这 129 个加上后支配处少拒的 10 个，**139 个全部死在紧接着的写窗口检查上**。
+525 的 11 个同样全部被降级、随后全部死在写窗口，放置数一个没动。真正的净损失
+只有 `Profit` 多拒的 2 个。
+
+**结论**：默认路径上这次改动实质是空操作（−2/460，且只在一个子项上），
+而在递归选项那条路上它消掉了段错误、多出 52 条非故障载入序列。
+
+### 30.5 这一节暴露的两笔欠账
+
+1. **写窗口检查现在是跨函数路径最大的一道单点闸门。** 139/140 个被救出来的
+   候选死在 `UniversalDataPrefetch.cpp:3962` 一带，而它和后支配、二级 load 是
+   同一类问题（克隆读到了被调本不会读的东西），却仍然是"拒绝"而不是"降级"。
+   §29.3 里 502 的 `Slice@3962` 本来就有 3311，现在 3450。这是
+   "怎么让大家都有优化"最直接的下一块。
+2. **`Profit@6054` 把 `volatile_refs_p` 否掉，正好是统一门限问题的实证。**
+   成本模型按指令条数记固定常数，`ldnf1` 序列一进来就把一个
+   `L1:0.998`、`cachemiss=0.000` 的候选压到线下。和 §29.4 的 531、§23.4 的
+   逐函数排名是同一件事：该换成按停顿份额算的门限，而不是再加子项专用常数。
+
+### 30.6 这一节更新了什么
+
+- 推翻 `UniversalDataPrefetch.cpp:3717` 原注释里"advance 被钳位所以 load 留在
+  自己数组里"这半句（只在调用者用算术算实参时成立）。
+- 给 §29.5 的 A/B 结论定性为**作废**，并说明必须重跑。
+- 设计文档 §5.2 的 `-prefetch-use-non-faulting-loads` 与
+  `-prefetch-partial-inline-recursive` 两条、以及 §3 里第二级间接检查的描述，
+  已随本节同步。
+- 提交：`d2e390816070`（spec + plan）、`3671a4b2329a`（改动 + lit 测试）。
+
