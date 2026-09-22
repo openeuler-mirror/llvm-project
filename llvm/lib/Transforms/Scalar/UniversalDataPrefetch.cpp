@@ -7943,6 +7943,14 @@ void UniversalDataPrefetch::reportRejection(const PrefetchCandidate &C) {
   raw_string_ostream OS(Line);
   OS << "[Prefetch] rejected in " << F.getName() << " for ";
   reportCandidateFields(OS, C);
+  // The same quantity the `placed` line reports, so that the two sides of a
+  // census can be read against each other. Several gates refuse on a
+  // comparison against this number -- the chain pipeline's minimum iteration
+  // time above all -- and without it a census can see such a gate fire but not
+  // what it fired on, so the threshold it enforces cannot be calibrated from
+  // one. Layer 3 candidates are attached to a call chain rather than to a
+  // loop and have none to report.
+  OS << " iter=" << (C.L ? estimateIterationTime(C.L) : 0);
   OS << " reason=";
   if (LastSkipCounter) {
     // The counters are all named NumSkippedSomething; the prefix says nothing
