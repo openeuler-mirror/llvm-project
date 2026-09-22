@@ -707,7 +707,8 @@ static cl::opt<float> PrefetchMaxTlbWalkShare(
              "refusal took 74 of xalancbmk's 192 prefetches and 45 of gcc's "
              "784 -- both winners -- while moving omnetpp, the one confirmed "
              "regression, by a single prefetch. Kept as a knob because the "
-             "question recurs; see universal-prefetcher-optimization.md."));
+             "question recurs; see "
+             "universal-prefetcher-spec2017-optimization.md."));
 
 static cl::opt<int> PrefetchAArch64StreamingLevel(
     "prefetch-aarch64-streaming-level", cl::init(-1), cl::Hidden,
@@ -803,7 +804,7 @@ static cl::opt<bool> PrefetchIndirectLineGate(
 // subjects it changes nothing: a replayed link with the option off and on
 // gives one sha256 for each of 500, 502, 520, 523, 525, 531, 541 and 557. So
 // the cost is paid only where the shape occurs, and where it occurs it pays.
-// universal-prefetcher-optimization.md §20.7 and §20.8.
+// universal-prefetcher-spec2017-optimization.md §20.7 and §20.8.
 static cl::opt<bool> PrefetchNonConstantIndirectStep(
     "prefetch-nonconstant-indirect-step", cl::init(true), cl::Hidden,
     cl::desc("Let the cloned-slice path take a loop whose induction variable "
@@ -864,7 +865,7 @@ static cl::opt<unsigned> PrefetchChainLocality(
 // a delinquent load reads memory. A self-call elsewhere in the callee is not
 // the clone's concern, and refusing for it was the single gate that left
 // 531.deepsjeng_r with no prefetch at all. Off until the A/B in
-// universal-prefetcher-optimization.md clears its control.
+// universal-prefetcher-spec2017-optimization.md clears its control.
 // docs/superpowers/specs/2026-09-20-partial-inline-recursion-scope-design.md.
 static cl::opt<bool> PrefetchPartialInlineRecursive(
     "prefetch-partial-inline-recursive", cl::init(false), cl::Hidden,
@@ -1051,7 +1052,8 @@ static float cacheSlowShare(const LoadProfileEntry &P) {
 /// AArch64 a prfm translates its address and fills the TLB like any other
 /// access, and xalancbmk's hot XMLReader scanning loads -- which reach no cache
 /// level the profile can name and are delinquent on their walk share alone --
-/// are on the winning side. See universal-prefetcher-optimization.md §8.
+/// are on the winning side. See universal-prefetcher-spec2017-optimization.md
+/// §8.
 ///
 /// Two conditions, so that neither alone turns away loads worth fetching for. A
 /// load that walks on one access in twenty walks too rarely for the walk to be
