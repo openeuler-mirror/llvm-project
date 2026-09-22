@@ -37,6 +37,7 @@
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
+#include "llvm/Analysis/MustExecute.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -810,6 +811,54 @@ static cl::opt<bool> PrefetchNonConstantIndirectStep(
              "constant, settling the direction of its bound check at run "
              "time."));
 
+// The one recurrence the sliced paths refuse that is worth having: a load
+// whose own result, fed back through the back edge, is the index of its next
+// access -- a hash-chain slot, a probe sequence, a linked walk. The distance
+// is not a choice here -- one step of the chain is the furthest any
+// speculation can see without walking it -- so the prefetch is a copy of the
+// load at the top of the loop, one step early, issuing the prefetch that
+// covers the copy's own next step. The copy reads ahead of the loop only in
+// the sense of running the load the loop is about to run in the same
+// iteration; where the loop can break out before that, the copy is read with
+// SVE's non-faulting load, the same stand-in the slice paths use for a load
+// with no object to bound it in.
+static cl::opt<bool> PrefetchChainPipeline(
+    "prefetch-chain-pipeline", cl::init(false), cl::Hidden,
+    cl::desc("Prefetch a load whose own value is the index of its next "
+             "access by copying the load one iteration early and prefetching "
+             "the slot the copy names."));
+
+// What a chain loop has to carry besides the chain itself for the copy to be
+// worth its instruction: work the prefetch and the out-of-order core can
+// hide the miss behind. A bare chain -- the load, the test, the branch --
+// has none, and the copy there only moves the miss it was meant to remove.
+//
+// The quantity compared against is estimateIterationTime()'s, which is not a
+// count of instructions but the target's reciprocal-throughput cost of one
+// iteration weighted by block frequency -- issue slots, near enough to cycles
+// to be read as them. zlib's hash-chain loop measures around twenty-five of
+// them; a bare linked walk measures a handful. Eight is between the two and
+// has no other justification than that, so it is a knob rather than a
+// constant until a census of chain loops gives it one.
+static cl::opt<unsigned> PrefetchChainMinIteration(
+    "prefetch-chain-min-iteration", cl::init(8), cl::Hidden,
+    cl::desc("Refuse a chain-slot prefetch whose loop body issues for fewer "
+             "than this many cycles (estimateIterationTime's units), there "
+             "being nothing in it for a prefetch to land behind."));
+
+// What a prefetched chain slot is worth keeping. The line has one known
+// consumer -- the next iteration's copy -- and llvm.prefetch's locality
+// argument is defined by how many times the line is read: 0 not again, 1
+// once, 3 high reuse. One is the structurally correct answer for a walk that
+// never comes back, and on AArch64 it is what keeps the slot out of a 64KB L1
+// that the loop's own working set needs. It is a knob because a chain whose
+// tails are shared -- zlib's own prev[] is re-walked by later searches -- may
+// have reuse this does not encode, and only a measurement can say.
+static cl::opt<unsigned> PrefetchChainLocality(
+    "prefetch-chain-locality", cl::init(1), cl::Hidden,
+    cl::desc("Locality hint (0-3) for a chain-slot prefetch, the default 1 "
+             "saying the slot is read once and not kept."));
+
 // What is cloned into the caller is the address slice, and analyzeCalleeSlice()
 // decides what may be in that -- a self-call may not, because a callee holding
 // a delinquent load reads memory. A self-call elsewhere in the callee is not
@@ -1077,6 +1126,11 @@ STATISTIC(NumPrefetchesDirBIndirect, "Prefetches inserted (Direction B indirect)
 STATISTIC(NumPrefetchesDirA, "Prefetches inserted (Direction A, call-chain)");
 STATISTIC(NumPartialInlined, "Partial inlining performed");
 STATISTIC(NumRingBuffersUsed, "Ring buffers used for two-level indirect");
+STATISTIC(NumChainPipelines, "Chain-slot prefetches inserted (one-step copy)");
+STATISTIC(NumSkippedChainCover,
+          "Chain candidates whose step a single iteration cannot cover");
+STATISTIC(NumSkippedChainRead,
+          "Chain candidates whose copy cannot be read safely");
 STATISTIC(NumSkippedProfit, "Candidates skipped by profitability check");
 STATISTIC(NumSkippedBudget, "Candidates skipped by budget limit");
 STATISTIC(NumSkippedSafety, "Candidates skipped by safety check");
@@ -1158,7 +1212,14 @@ enum class PrefetchDirection {
   // Issued from the loop the load is in, but a distance counted in the
   // iterations of the loop enclosing it, because the inner one is too short to
   // supply that distance itself.
-  DirectionBPromoted
+  DirectionBPromoted,
+  // A load whose own value is the index of its next access -- a hash-chain
+  // slot, a probe sequence, a linked walk -- prefetched by copying the load
+  // to the top of the loop and prefetching the slot the copy names. The
+  // distance is not a choice: one step of the chain is all that can be known
+  // without walking the chain, so it is always 1, and what the copy's own
+  // miss is covered by is the prefetch the previous iteration issued.
+  DirectionBChain
 };
 
 /// A delinquent load identified as a prefetch candidate.
@@ -1263,6 +1324,21 @@ struct IndirectAccessInfo {
   /// the loop has not reached yet to be advanced to: getting there means
   /// walking it, which is the work the prefetch was meant to get ahead of.
   DenseMap<const PHINode *, Value *> CarriedPhis;
+
+  /// The header PHI of a self-referential chain: the load's value, fed back
+  /// through the back edge, is the index of the load's next access. The
+  /// recurrence matchCarriedPhi refuses is here exactly the shape wanted --
+  /// reaching iteration i+1 means walking one dependent step, and the walk is
+  /// what DirectionBChain turns into the copy at the top of the loop. Set
+  /// only when that one step is the whole distance: the projection from the
+  /// PHI to the load's address (a mask, a zext, a GEP on an invariant base)
+  /// is everything between them, and no other memory access than the target
+  /// load itself is on the path.
+  PHINode *ChainPhi = nullptr;
+
+  /// The load the chain walks, kept beside ChainPhi for the cost and the
+  /// codegen, which copy it and need to know which read they are copying.
+  LoadInst *ChainLoad = nullptr;
 
   /// Slice divisions whose divisor the clone has to force off the values that
   /// trap before running them.
@@ -1538,6 +1614,8 @@ private:
 
   // --- Step 6: Code generation ---
   bool generateCode(PrefetchCandidate &C, const PlacementDecision &P);
+  bool generateChainPrefetchCode(PrefetchCandidate &C,
+                                 const PlacementDecision &P);
   bool generateIndirectPrefetchCode(PrefetchCandidate &C,
                                     const PlacementDecision &P);
   bool generateIndirectPrefetchCodeWithRingBuffer(
@@ -1577,9 +1655,13 @@ private:
                                     const PlacementDecision &P);
   /// Emits a prefetch of \p Addr at \p B's insertion point, taking the cache
   /// hint from what the profile says about the load the prefetch covers.
-  /// \p P is null where nothing is known about that load.
+  /// \p P is null where nothing is known about that load. \p Locality, where
+  /// set, takes the place of the hint: the chain-slot caller has a structure
+  /// that says more than any profile does, its slot being read once and never
+  /// again, and asks for the lowest keep hint outright.
   CallInst *emitPrefetch(IRBuilder<> &B, Value *Addr,
-                         const LoadProfileEntry *P);
+                         const LoadProfileEntry *P,
+                         std::optional<unsigned> LocalityHint = std::nullopt);
   unsigned emitPreLoopPrefetches(Loop *L, const SCEVAddRecExpr *AddRec,
                                  unsigned Distance, const LoadProfileEntry *P);
   unsigned countInsnsBefore(Instruction *I);
@@ -2653,8 +2735,9 @@ static std::optional<unsigned> aarch64StreamingLevel() {
 /// every load -- a line read once should not be kept -- and on AArch64 the
 /// streaming form needs a different intrinsic, so the call is built here rather
 /// than at each of the nine sites that used to spell it out.
-CallInst *UniversalDataPrefetch::emitPrefetch(IRBuilder<> &B, Value *Addr,
-                                              const LoadProfileEntry *P) {
+CallInst *UniversalDataPrefetch::emitPrefetch(
+    IRBuilder<> &B, Value *Addr, const LoadProfileEntry *P,
+    std::optional<unsigned> LocalityHint) {
   // The two paths below do not accept the same addresses. llvm.prefetch is
   // overloaded on its pointer and would follow Addr into any address space,
   // while llvm.aarch64.prefetch takes a plain ptr and is not overloaded, so an
@@ -2667,6 +2750,10 @@ CallInst *UniversalDataPrefetch::emitPrefetch(IRBuilder<> &B, Value *Addr,
 
   unsigned Locality =
       PrefetchUseStreamingHint && P && isStreamingLoad(*P) ? 0 : 3;
+  // A caller with structural knowledge of its own outlives any the profile
+  // has; its word is taken over the hint's.
+  if (LocalityHint)
+    Locality = *LocalityHint;
   if (Locality == 0)
     ++NumStreamingPrefetches;
 
@@ -4592,6 +4679,99 @@ static bool matchCarriedPhi(PHINode *PN, const Loop *L, Value *&Carried) {
   return true;
 }
 
+/// The shape matchCarriedPhi refuses and this one takes: a header PHI whose
+/// carried value is the target load's own result fed back through the back
+/// edge, so that the load's value this iteration is its index the next. That
+/// is a hash-chain slot, a probe sequence, a linked walk -- the loop's real
+/// work is the chain, and the prefetch that helps it is not an address
+/// computed further ahead but the same load run one step earlier, with the
+/// prefetch it issues covering the copy's own next step.
+///
+/// Everything on the path from the carried value back to the PHI has to be a
+/// projection of the load's result into the load's own address -- a zext or
+/// trunc, an `and` whose other operand is loop-invariant (the mask is what
+/// keeps the index inside the table), a GEP on a loop-invariant base whose
+/// only loop-varying index is on this path. Anything else -- a second load,
+/// a call, a division, another PHI -- and the step is not a projection, so
+/// neither the copy nor its prefetch address can be built from it, and the
+/// candidate goes.
+static bool matchChainPhi(PHINode *PN, const Loop *L, LoadInst *TargetLoad) {
+  if (PN->getParent() != L->getHeader() || PN->getNumIncomingValues() != 2)
+    return false;
+  BasicBlock *Latch = L->getLoopLatch();
+  BasicBlock *Preheader = L->getLoopPreheader();
+  if (!Latch || !Preheader || PN->getBasicBlockIndex(Latch) < 0 ||
+      PN->getBasicBlockIndex(Preheader) < 0)
+    return false;
+
+  auto *FromLatch = dyn_cast<Instruction>(PN->getIncomingValueForBlock(Latch));
+  if (!FromLatch || !L->contains(FromLatch->getParent()))
+    return false;
+
+  // Walk from the carried value back to the PHI, admitting only projections.
+  // The walk is over the same operand edges matchCarriedPhi's recurrence walk
+  // takes; here what it meets decides whether the recurrence is the chain
+  // rather than whether there is one.
+  SmallVector<Instruction *, 8> Worklist{FromLatch};
+  SmallPtrSet<Instruction *, 8> Seen{FromLatch};
+  bool ReachedLoad = false;
+  while (!Worklist.empty()) {
+    Instruction *I = Worklist.pop_back_val();
+    if (I == PN)
+      continue;
+    if (I == TargetLoad) {
+      ReachedLoad = true;
+      for (Value *Op : I->operands())
+        if (auto *OpInst = dyn_cast<Instruction>(Op))
+          if (L->contains(OpInst->getParent()) && Seen.insert(OpInst).second)
+            Worklist.push_back(OpInst);
+      continue;
+    }
+    // A zext/sext/trunc only changes the width of what came before it.
+    if (isa<ZExtInst>(I) || isa<SExtInst>(I) || isa<TruncInst>(I)) {
+    } else if (auto *BO = dyn_cast<BinaryOperator>(I)) {
+      // The mask. The operand not on the chain has to be loop-invariant, and
+      // the other one is what the walk continues along -- which the operand
+      // loop below does without caring which is which, so long as exactly one
+      // of them is in-loop and the other is not.
+      if (BO->getOpcode() != Instruction::And)
+        return false;
+      unsigned InLoop = 0;
+      for (Value *Op : BO->operands())
+        if (auto *OpInst = dyn_cast<Instruction>(Op))
+          if (L->contains(OpInst->getParent()) && !Seen.count(OpInst))
+            InLoop++;
+      // A mask both of whose operands are in the loop is not a projection.
+      // Both outside is fine -- it is a second, invariant operand the outer
+      // walk will have visited on its own terms.
+      if (InLoop > 1)
+        return false;
+    } else if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+      // The base has to be loop-invariant: it is the table the chain walks,
+      // and an address that moves with the iteration is not a projection of
+      // the chain value.
+      auto *Base = dyn_cast<Instruction>(GEP->getPointerOperand());
+      if (Base && L->contains(Base->getParent()) && !Seen.count(Base))
+        return false;
+    } else {
+      // Anything else -- a second load, a store, a call, a division, another
+      // PHI -- is work the copy would have to do, not a projection it can
+      // redo on the value the copy itself loaded.
+      return false;
+    }
+    for (Value *Op : I->operands())
+      if (auto *OpInst = dyn_cast<Instruction>(Op))
+        if (L->contains(OpInst->getParent()) && Seen.insert(OpInst).second)
+          Worklist.push_back(OpInst);
+  }
+
+  // The PHI has to be reached -- the feedback edge is what makes the load's
+  // value the next index -- and it has to be reached through the target
+  // load, or the recurrence runs through some other value and this is a
+  // projection of something the copy cannot produce.
+  return ReachedLoad;
+}
+
 bool UniversalDataPrefetch::buildPhiSelectRecipe(
     PHINode *PN, Loop *L, IndirectAccessInfo::SelectRecipe &R) {
   if (PN->getNumIncomingValues() < 2)
@@ -5145,6 +5325,19 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
               Worklist.push_back({CarriedInst, false});
           continue;
         }
+        // The carried value feeding back into the PHI is the one recurrence
+        // worth having: the load's own result as its own next index. The
+        // address slice below is a projection of it, and the prefetch runs
+        // the load one step early rather than computing an address further
+        // ahead. Recognised only when the option is on; nothing downstream
+        // looks at ChainPhi otherwise.
+        if (PrefetchChainPipeline && matchChainPhi(PN, L, TargetLoad)) {
+          Info.ChainPhi = PN;
+          Info.ChainLoad = TargetLoad;
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Chain PHI: " << *PN
+                            << "\n");
+          continue;
+        }
         // Any other PHI merges the arms of a branch or a switch. What that
         // terminator tests is not one of the PHI's operands but is needed to
         // rebuild it as selects, so pull it into the slice too.
@@ -5260,8 +5453,11 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
 
       // Not an induction variable. It stays in the slice only if the DFS
       // recognised it as an arm merge or as carrying a value across the back
-      // edge, and recorded what to rebuild it from.
-      if (Info.PhiSelects.count(PN) || Info.CarriedPhis.count(PN))
+      // edge, and recorded what to rebuild it from -- or as the chain the
+      // load walks, whose recurrence is the schedule rather than something to
+      // rebuild.
+      if (Info.PhiSelects.count(PN) || Info.CarriedPhis.count(PN) ||
+          PN == Info.ChainPhi)
         continue;
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I
                         << " SCEV: " << *PHISCEV << "\n");
@@ -5436,13 +5632,24 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   }
 
   if (!FoundIV) {
-    LLVM_DEBUG({
-      dbgs() << "  [IndirectAccess] No IV found. PostOrder (" << PostOrder.size() << "):\n";
-      for (Instruction *I : PostOrder)
-        dbgs() << "    " << *I << "\n";
-    });
-    PREFETCH_SKIP(NumSkippedIndirect);
-    return false;
+    // A chain needs no induction variable: the distance is not a number of
+    // iterations to advance one to but the single step of the chain itself,
+    // and the address the prefetch is issued on is a projection of the load's
+    // own value. The analysis is valid on that footing alone; the placement
+    // that follows decides whether one step is worth an instruction a
+    // iteration.
+    if (Info.ChainPhi) {
+      LLVM_DEBUG(dbgs() << "  [IndirectAccess] No IV, but a chain: the "
+                           "recurrence is the schedule\n");
+    } else {
+      LLVM_DEBUG({
+        dbgs() << "  [IndirectAccess] No IV found. PostOrder (" << PostOrder.size() << "):\n";
+        for (Instruction *I : PostOrder)
+          dbgs() << "    " << *I << "\n";
+      });
+      PREFETCH_SKIP(NumSkippedIndirect);
+      return false;
+    }
   }
 
   // Split the slice around the index loads. Codegen clones the pre-index
@@ -5489,7 +5696,10 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
 
   LLVM_DEBUG({
     dbgs() << "  [IndirectAccess] Analysis succeeded!\n";
-    dbgs() << "    IV: " << *Info.IV << " step=" << *Info.Step << "\n";
+    if (Info.ChainPhi)
+      dbgs() << "    Chain: " << *Info.ChainPhi << "\n";
+    else
+      dbgs() << "    IV: " << *Info.IV << " step=" << *Info.Step << "\n";
     dbgs() << "    IndexLoads (" << Info.IndexLoads.size() << "):\n";
     for (auto *I : Info.IndexLoads)
       dbgs() << "      " << *I << "\n";
@@ -5530,6 +5740,36 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   if (IterTime == 0) {
     PREFETCH_SKIP(NumSkippedDistance);
     return false;
+  }
+
+  // A chain recognised by the analysis and not accompanied by an induction
+  // variable the slice could advance instead: the schedule is not a distance
+  // picked from the latency but the one step of the chain itself. The lead a
+  // step buys is bounded -- one to two iterations plus whatever the
+  // out-of-order core overlaps on its own -- and a step whose stall is
+  // longer than that is not covered, only shortened. Partial cover is still
+  // worth having: zlib's hash-chain loop keeps a third of its miss behind a
+  // fifteen-instruction body, and the measured win of the same arrangement
+  // written by hand was three percent. What is not worth having is a bare
+  // chain -- load, test, branch and nothing else -- where the copy's own
+  // miss lands on the critical path it was meant to remove. The body has to
+  // carry some work for the prefetch to land behind, and its instruction
+  // count is asked for that directly rather than a cycles-of-cover equality
+  // the profile's worst-case latency would ask for and no loop could give.
+  if (P.Indirect.ChainPhi && !P.Indirect.IV) {
+    if (IterTime < PrefetchChainMinIteration) {
+      LLVM_DEBUG(dbgs() << "  Chain step needs a body to land behind, "
+                        << IterTime << " is too little, skipping\n");
+      PREFETCH_SKIP(NumSkippedChainCover);
+      return false;
+    }
+    P.Dir = PrefetchDirection::DirectionBChain;
+    P.TargetLoop = C.L;
+    P.DataDistance = 1;
+    P.IterTime = IterTime;
+    LLVM_DEBUG(dbgs() << "  [DirectionBChain] one-step copy, iteration "
+                      << IterTime << " cycles of body to land behind\n");
+    return true;
   }
 
   // The data prefetch is always worth issuing: reaching &b[...] means
@@ -5940,7 +6180,8 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   // average over all of them: a load slow one time in ten has an average a
   // single iteration of lead time already clears, and clearing it hides
   // nothing.
-  if (P.TargetLoop && C.Profile.AvgLatency > 0) {
+  if (P.TargetLoop && C.Profile.AvgLatency > 0 &&
+      P.Dir != PrefetchDirection::DirectionBChain) {
     unsigned IterTime = estimateIterationTime(P.TargetLoop);
     if (IterTime > 0) {
       unsigned Dist = P.Distance;
@@ -5968,7 +6209,27 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   // Overhead computation using TTI instruction cost when available
   float Overhead;
 
-  if (P.Dir == PrefetchDirection::DirectionBIndirect &&
+  if (P.Dir == PrefetchDirection::DirectionBChain) {
+    // One copy of the load and one projection of its result, both at the top
+    // of the loop, plus the prefetch. The copy's read is covered by the
+    // prefetch the previous iteration issued -- that is the arrangement, not
+    // an aspiration -- so it is charged as a hit, and the projection is a
+    // mask and an address on values already in registers. Where the copy is
+    // read without faulting the sequence stands in for the load, which is the
+    // three instructions the slice paths charge for the same stand-in.
+    const IndirectAccessInfo &Info = P.Indirect;
+    unsigned ComputeCost =
+        computeSliceCostTTI(Info.PreIndexInsts) + phiSelectCost(Info);
+    float CopyCost = canUseNonFaultingLoad(C.Load)
+                         ? (float)(L1LatencyCycles + 3)
+                         : L1LatencyCycles;
+    // The projection runs twice -- once on the PHI for the copy's address,
+    // once on the copy's result for the prefetch's -- but its inputs are
+    // registers both times, so it is compute, not latency, and rides the IPC
+    // multiplier with the rest.
+    Overhead = ((float)ComputeCost * 2 * PrefetchIpcMultiplier + CopyCost + 1) *
+               C.Profile.Count;
+  } else if (P.Dir == PrefetchDirection::DirectionBIndirect &&
       !P.Indirect.IndexLoads.empty()) {
     // Two-level indirect: either mechanism adds an ahead read of the index
     // array, a[iv+n], and what that costs depends on the array's cache
@@ -6102,6 +6363,15 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     // is the slice up to that load built a second time, plus the call. Where two
     // of them were scheduled the same distance that second time is built once.
     Cost += deepStageClones(Info, P).size() + P.numDeepPrefetches();
+  } else if (P.Dir == PrefetchDirection::DirectionBChain) {
+    // The copy -- a load, or the four instructions a non-faulting read of it
+    // takes -- and the projection of its result. The projection of the PHI
+    // that addresses the copy is the loop's own address computation moved, so
+    // GVN folds it back rather than the loop carrying two.
+    const IndirectAccessInfo &Info = P.Indirect;
+    Cost += 2 * Info.PreIndexInsts.size();
+    if (Info.ChainLoad && canUseNonFaultingLoad(Info.ChainLoad))
+      Cost += 3;
   } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
     // One address and one call per line of the span, all of them in the inner
     // preheader, which is on the enclosing loop's hot path.
@@ -6790,6 +7060,328 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   return true;
 }
 
+/// Whether the chain value is masked on its way from \p ChainPhi to the
+/// address \p TargetLoad reads, by something the loop cannot vary.
+///
+/// This is asked of the path rather than of the slice. A scan of the whole
+/// slice for any `and` with a loop-invariant operand answers a different
+/// question -- one an unrelated mask on an unrelated value satisfies -- and
+/// what the copy's safety rests on is that *the index it uses* is the one the
+/// program declared bounded. So the walk starts at the load's pointer and goes
+/// back towards the PHI over the projection, and the first `and` it meets with
+/// one operand inside the loop and one outside is the mask.
+///
+/// It is a statement of the program's, not a proof: nothing here shows the
+/// mask is no wider than the table it indexes. The caller reaches for it only
+/// where the must-execute argument has already failed.
+/// Whether some value on the operand path from \p V back through the loop is
+/// the chain PHI. Used to tell the operand of a mask that carries the chain
+/// from the one that is the mask.
+static bool reachesChainPhi(const Value *V, const PHINode *ChainPhi,
+                            const Loop *L) {
+  SmallVector<const Value *, 8> Worklist{V};
+  SmallPtrSet<const Value *, 8> Seen;
+  while (!Worklist.empty()) {
+    const Value *W = Worklist.pop_back_val();
+    if (W == ChainPhi)
+      return true;
+    if (!Seen.insert(W).second)
+      continue;
+    const auto *I = dyn_cast<Instruction>(W);
+    if (!I || !L->contains(I->getParent()))
+      continue;
+    for (const Value *Op : I->operand_values())
+      Worklist.push_back(Op);
+  }
+  return false;
+}
+
+static bool chainIndexIsMasked(const PHINode *ChainPhi,
+                               const LoadInst *TargetLoad, const Loop *L) {
+  SmallVector<const Value *, 8> Worklist{
+      TargetLoad->getPointerOperand()->stripPointerCasts()};
+  SmallPtrSet<const Value *, 8> Seen;
+  while (!Worklist.empty()) {
+    const Value *V = Worklist.pop_back_val();
+    if (V == ChainPhi || !Seen.insert(V).second)
+      continue;
+    const auto *I = dyn_cast<Instruction>(V);
+    if (!I || !L->contains(I->getParent()))
+      continue;
+    if (const auto *BO = dyn_cast<BinaryOperator>(I))
+      if (BO->getOpcode() == Instruction::And) {
+        // One operand has to carry the chain and the other has to be the
+        // mask, and which is which has to be established rather than
+        // assumed: an `and` of two loop-invariant values sitting in the
+        // address says nothing about the chain index, and an `and` of two
+        // values that both move with the loop masks nothing. Only when
+        // exactly one operand moves with the loop *and* that operand leads
+        // back to the chain PHI is this the loop's statement of the table's
+        // extent.
+        const Value *Moving = nullptr;
+        unsigned InLoop = 0;
+        for (const Value *Op : BO->operand_values())
+          if (const auto *OpInst = dyn_cast<Instruction>(Op))
+            if (L->contains(OpInst->getParent())) {
+              InLoop++;
+              Moving = Op;
+            }
+        if (InLoop == 1 && reachesChainPhi(Moving, ChainPhi, L))
+          return true;
+      }
+    for (const Value *Op : I->operand_values())
+      Worklist.push_back(Op);
+  }
+  return false;
+}
+
+/// The chain-slot schedule: copy the load to the top of the loop, and prefetch
+/// the slot the copy names. What the copy reads is the address the loop's own
+/// iteration is about to read -- the projection of the PHI it enters with --
+/// so on an iteration that reaches the load the copy has run the same access
+/// a little early and nothing more. An iteration that leaves the loop before
+/// the load (a `break`) is the one place the copy is ahead of the program
+/// rather than of the schedule, and what keeps that read from faulting is
+/// either the mask, provably holding the address inside the object, or SVE's
+/// non-faulting load standing in for the copy.
+///
+/// The prefetch address is the same projection run on the copy's result: the
+/// chain value one step on, masked and scaled the way the loop masks and
+/// scales every step. Steady state, each copy's miss is covered by the
+/// prefetch the previous iteration's copy issued, and the loop carries a hit
+/// and a prefetch in place of a miss.
+bool UniversalDataPrefetch::generateChainPrefetchCode(
+    PrefetchCandidate &C, const PlacementDecision &P) {
+  Loop *L = P.TargetLoop;
+  const IndirectAccessInfo &Info = P.Indirect;
+  LoadInst *TargetLoad = C.Load;
+  PHINode *ChainPhi = Info.ChainPhi;
+
+  if (!L || !ChainPhi || TargetLoad != Info.ChainLoad) {
+    PREFETCH_SKIP(NumSkippedSafety);
+    return false;
+  }
+
+  // The copy has to be a real read of memory, which a volatile or atomic
+  // access is not one to make twice.
+  if (TargetLoad->isVolatile() || TargetLoad->isAtomic()) {
+    PREFETCH_SKIP(NumSkippedSafety);
+    return false;
+  }
+
+  const DataLayout &DL = F.getDataLayout();
+
+  BasicBlock *Header = L->getHeader();
+  Instruction *InsertPt = &*Header->getFirstInsertionPt();
+
+  // Whether the projection below can be built at all, asked before anything
+  // is inserted so that a refusal leaves the function as it found it.
+  //
+  // The clone loop maps the PHI to a seed and each projection instruction to
+  // its clone, and reuses every other operand as it stands. An operand that is
+  // neither -- a value defined inside the loop but below the header, which the
+  // slice did not carry -- would be reused at an insertion point above its own
+  // definition. That is a use before its definition: the verifier rejects the
+  // module, and in a ThinLTO build the link is what fails. There is no way to
+  // repair it here, so the candidate goes.
+  Value *WantedAddr = TargetLoad->getPointerOperand()->stripPointerCasts();
+  {
+    SmallPtrSet<const Value *, 8> Produced;
+    Produced.insert(ChainPhi);
+    for (Instruction *I : Info.PreIndexInsts) {
+      if (isa<PHINode>(I) || I == TargetLoad)
+        continue;
+      if (any_of(I->operands(),
+                 [&](const Use &U) { return U.get() == TargetLoad; }))
+        continue;
+      for (Value *Op : I->operand_values())
+        if (!Produced.count(Op) && !DT->dominates(Op, InsertPt)) {
+          LLVM_DEBUG(dbgs() << "  [Chain] Projection needs " << *Op
+                            << ", which the header cannot see, skipping\n");
+          PREFETCH_SKIP(NumSkippedSafety);
+          return false;
+        }
+      Produced.insert(I);
+    }
+    if (!Produced.count(WantedAddr) && !DT->dominates(WantedAddr, InsertPt)) {
+      LLVM_DEBUG(dbgs() << "  [Chain] The load's address is not what the "
+                           "projection produces, skipping\n");
+      PREFETCH_SKIP(NumSkippedSafety);
+      return false;
+    }
+  }
+
+  // How the copy is read, in grades of what is known about it.
+  //
+  // What the copy reads is the projection of the PHI this iteration enters
+  // with -- operand for operand the loop's own address computation, which is
+  // why GVN folds the two together. So on any iteration that reaches the
+  // load, the copy has read exactly the bytes the load is about to read, and
+  // no property of the mask is needed to say so. The whole exposure is the
+  // iteration that leaves the loop before reaching the load.
+  //
+  // That has an exact test, and it is the first grade: if the load is
+  // guaranteed to execute on every iteration that begins -- no early exit and
+  // no throwing call between the header and it -- then the copy is not
+  // speculative on any path, whatever it indexes and whether or not it is
+  // masked at all. This proves more than the mask ever could: an unmasked
+  // index walk, which nothing below this grade admits without paying for the
+  // non-faulting sequence, needs no mask to reach it. (It does not yet reach
+  // the bare pointer walk, `p = p->next`: matchChainPhi requires a GEP's base
+  // to be loop-invariant, and there the base is the chain value itself, so
+  // that shape is refused before ever arriving here.)
+  //
+  // Where an early exit does leave the loop before the load -- zlib's
+  // `longest_match` breaks out on a long enough match -- what is left is the
+  // mask. A constant mask over a global or an alloca is still a proof: the
+  // index is held inside the object whatever the loop does. A mask whose
+  // other operand is merely loop-invariant -- zlib's `cur & s->w_mask`, read
+  // from the structure -- is the program's own statement of the table's
+  // extent, and taking it is trust, not proof: nothing here checks that the
+  // mask is no wider than the table. It is the same trust the hand-written
+  // form of this transform, a `__builtin_prefetch` on the masked next slot,
+  // has always asked for, and it buys the loop a plain load where the
+  // non-faulting sequence would cost four instructions -- in a loop small
+  // enough to want a prefetch, the difference between the transform paying
+  // and not. It is asked of the mask actually on the path from the PHI to the
+  // address, not of any `and` anywhere in the slice.
+  //
+  // Nothing of the three -- no must-execute, no mask -- and only SVE's
+  // non-faulting read will do.
+  bool NonFaulting = false;
+  SimpleLoopSafetyInfo SafetyInfo;
+  SafetyInfo.computeLoopSafetyInfo(L);
+  bool MustExecute = SafetyInfo.isGuaranteedToExecute(*TargetLoad, DT, L);
+  if (!MustExecute) {
+    IndirectAccessInfo::PointerBound B;
+    bool ConstantMasked = findPointerBound(TargetLoad, DL, B) &&
+                          maskKeepsAddressInBound(TargetLoad, DL, B);
+    if (!ConstantMasked && !chainIndexIsMasked(ChainPhi, TargetLoad, L)) {
+      if (canUseNonFaultingLoad(TargetLoad)) {
+        NonFaulting = true;
+      } else {
+        LLVM_DEBUG(dbgs() << "  [Chain] The copy runs on iterations the load "
+                             "does not, is not masked, and cannot be read "
+                             "without faulting, skipping\n");
+        PREFETCH_SKIP(NumSkippedChainRead);
+        return false;
+      }
+    }
+  }
+
+  // The copy feeds its own result back into the projection in the PHI's
+  // place, so what the load produces has to be usable there: the same type,
+  // or an integer the builder can widen or narrow into the PHI's integer.
+  // Asked here rather than after the copy is emitted, for the same reason as
+  // the check above -- a refusal below the builder would leave a dead load,
+  // and under a non-faulting read a dead FFR sequence, in the header of a loop
+  // the pass then reports it did not transform.
+  Type *PhiTy = ChainPhi->getType();
+  Type *LoadTy = TargetLoad->getType();
+  if (LoadTy != PhiTy && !(LoadTy->isIntegerTy() && PhiTy->isIntegerTy())) {
+    LLVM_DEBUG(dbgs() << "  [Chain] The copy's value cannot stand in for the "
+                         "chain PHI, skipping\n");
+    PREFETCH_SKIP(NumSkippedSafety);
+    return false;
+  }
+
+  IRBuilder<> Builder(InsertPt);
+
+  // The projection from a chain value to the load's address, cloned with a
+  // chain value of the builder's choosing in the PHI's place. PreIndexInsts
+  // is the slice in topological order with no index load in it -- for a chain
+  // that is exactly the projection -- and everything in it is either a
+  // projection instruction or a value the header can already see, which the
+  // builder reuses as it stands; the check above is what makes that true. The
+  // cast the latch feeds the PHI through is in the slice as the PHI's
+  // operand, but it is the feedback rather than the projection -- the
+  // widening the builder does itself below -- so it is dropped here rather
+  // than cloned against the load it reads.
+  auto projectChainValue = [&](Value *Seed) -> Value * {
+    DenseMap<Value *, Value *> Map;
+    Map[ChainPhi] = Seed;
+    for (Instruction *I : Info.PreIndexInsts) {
+      // The PHI is what the seed stands in for, and a clone of it would have
+      // no incoming edges to bring; nothing else in the projection is a PHI.
+      // The target load is the one thing the projection must never redo --
+      // the copy is the redoing, and it is emitted once, below.
+      if (isa<PHINode>(I) || I == TargetLoad)
+        continue;
+      if (any_of(I->operands(), [&](const Use &U) {
+            return U.get() == TargetLoad;
+          }))
+        continue;
+      auto *Cloned = I->clone();
+      Builder.Insert(Cloned, "chain.proj");
+      for (Use &U : Cloned->operands()) {
+        auto It = Map.find(U.get());
+        if (It != Map.end())
+          U.set(It->second);
+      }
+      Map[I] = Cloned;
+    }
+    // Either the projection produced the address, or the address is a value
+    // the header could already see and is used as it stands. The check above
+    // established that one of the two holds.
+    auto It = Map.find(WantedAddr);
+    return It != Map.end() ? It->second : WantedAddr;
+  };
+
+  // The copy's address: the projection of the PHI, which is the address this
+  // iteration's own load reads and GVN will fold with the loop's copy of it.
+  Value *CopyAddr = projectChainValue(ChainPhi);
+
+  // The copy itself.
+  Value *CopyVal;
+  if (NonFaulting)
+    CopyVal = emitNonFaultingLoad(CopyAddr, TargetLoad->getType(), Builder,
+                                  "chain.copy");
+  else
+    CopyVal = Builder.CreateAlignedLoad(TargetLoad->getType(), CopyAddr,
+                                        TargetLoad->getAlign(),
+                                        "chain.copy");
+
+  // The chain value the copy produced, in whatever the projection wants. A
+  // pointer walk's load already produces it; an index walk's is widened or
+  // narrowed to the PHI's width. The check above established it is one or the
+  // other.
+  Value *Seed = CopyVal;
+  if (LoadTy != PhiTy)
+    Seed = Builder.CreateIntCast(CopyVal, PhiTy, false, "chain.seed");
+
+  // The prefetch: the projection of the copy's result, which is the address
+  // the next iteration's copy reads. Its locality hint is the lowest a keep
+  // can be: a chain slot is read once and left -- the walk never comes back,
+  // and a slot kept in the first level is a line of something hotter evicted
+  // for data the loop is finished with. The profile's streaming verdict
+  // cannot see this -- a chain slot's samples read as cache hits for the same
+  // reason every delinquent load's do, the level a sample names being where
+  // the access was found rather than where it waited -- so the structure says
+  // it instead, through PrefetchChainLocality rather than the profile.
+  Value *PrefetchAddr = projectChainValue(Seed);
+  emitPrefetch(Builder, PrefetchAddr, &C.Profile,
+               /*LocalityHint=*/(unsigned)PrefetchChainLocality);
+
+  ++NumChainPipelines;
+
+  LLVM_DEBUG(dbgs() << "  [Chain] copy at " << Header->getName()
+                    << " reads " << *CopyAddr << "\n"
+                    << "  [Chain] prefetches " << *PrefetchAddr << "\n");
+
+  ORE->emit(OptimizationRemark(DEBUG_TYPE, "ChainPrefetchInserted", TargetLoad)
+            << "Inserted chain-slot prefetch (one-step copy, exposed stall="
+            << ore::NV("ExposedStall",
+                       (unsigned)(PrefetchIncludeL2
+                                      ? exposedStallWithL2(C.Profile,
+                                                           L1LatencyCycles)
+                                      : C.Profile.exposedStall(
+                                            L1LatencyCycles)))
+            << " cycles, iteration=" << ore::NV("IterTime", P.IterTime)
+            << " cycles)");
+
+  return true;
+}
+
 bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     PrefetchCandidate &C, const PlacementDecision &P) {
   Loop *L = P.TargetLoop;
@@ -7260,6 +7852,9 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 
   if (P.Dir == PrefetchDirection::DirectionBPromoted)
     return generatePromotedPrefetchCode(C, P);
+
+  if (P.Dir == PrefetchDirection::DirectionBChain)
+    return generateChainPrefetchCode(C, P);
 
   if (P.Dir == PrefetchDirection::DirectionBIndirect) {
     return generateIndirectPrefetchCode(C, P);
