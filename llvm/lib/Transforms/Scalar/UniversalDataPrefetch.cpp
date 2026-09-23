@@ -1490,9 +1490,12 @@ struct DelinquentInfo {
 namespace {
 
 /// Defined below, next to the other slice codegen; declared here because the
-/// partial-inline clone reaches it first.
+/// partial-inline clone reaches it first. \p Emitted collects the FFR-touching
+/// instructions this call creates, so that the guard on the register can tell
+/// them from anyone else's.
 static Value *emitNonFaultingLoad(Value *Ptr, Type *ValTy,
-                                  IRBuilder<> &Builder, const Twine &Name);
+                                  IRBuilder<> &Builder, const Twine &Name,
+                                  SmallPtrSetImpl<const Instruction *> &Emitted);
 
 /// The core implementation class for universal data prefetching.
 class UniversalDataPrefetch {
@@ -1571,6 +1574,12 @@ private:
 
   // Budget tracking
   unsigned Budget = 0;
+
+  // The FFR-touching instructions this pass has emitted into F, which the
+  // guard in canUseNonFaultingLoad must not count as a reason to refuse the
+  // next candidate. One of these objects exists per function, so this is
+  // per-function state and needs no resetting.
+  SmallPtrSet<const Instruction *, 8> EmittedFFR;
 
   // --- Phase 0: Precompute ---
   void precomputeDelinquentInfo();
@@ -4533,8 +4542,8 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
       if (Info.NonFaultingLoads.count(I)) {
         auto *LoadClone = cast<LoadInst>(Clone);
         Value *V = emitNonFaultingLoad(LoadClone->getPointerOperand(),
-                                       LoadClone->getType(),
-                                       Builder, I->getName() + ".nf");
+                                       LoadClone->getType(), Builder,
+                                       I->getName() + ".nf", EmittedFFR);
         LoadClone->deleteValue();
         ArmMap[I] = V;
         if (I == OrigPtr)
@@ -4941,11 +4950,19 @@ static bool findPointerBound(const LoadInst *LI, const DataLayout &DL,
   return true;
 }
 
-/// Whether anything in \p F depends on the state of the first-fault register.
+/// Whether anything in \p F depends on the state of the first-fault register,
+/// discounting the sequences in \p Emitted, which this pass put there itself.
 /// Nothing here reads FFR, but setting it before each non-faulting load
 /// destroys what a first-faulting sequence elsewhere in the function was about
-/// to read out of it.
-static bool functionUsesFFR(const Function &F) {
+/// to read out of it. That is a statement about somebody else's sequence. The
+/// pass's own is a setffr and the ldnf1 immediately behind it, with no read of
+/// the register anywhere between or after, so a second one of those sets the
+/// register for itself and takes nothing away from the first. Counting them
+/// here made the tier available to whichever candidate the ranking happened to
+/// reach first and to no other in the same function -- see
+/// docs/superpowers/specs/2026-09-23-ffr-self-block-design.md.
+static bool functionUsesFFR(const Function &F,
+                            const SmallPtrSetImpl<const Instruction *> &Emitted) {
   for (const Instruction &I : instructions(F)) {
     const auto *CB = dyn_cast<CallBase>(&I);
     if (!CB)
@@ -4953,6 +4970,8 @@ static bool functionUsesFFR(const Function &F) {
     // Inline asm is opaque and may name FFR directly.
     if (CB->isInlineAsm())
       return true;
+    if (Emitted.contains(CB))
+      continue;
     switch (CB->getIntrinsicID()) {
     case Intrinsic::aarch64_sve_setffr:
     case Intrinsic::aarch64_sve_rdffr:
@@ -5000,14 +5019,15 @@ bool UniversalDataPrefetch::canUseNonFaultingLoad(const LoadInst *LI) const {
   if (TTI->getRegisterBitWidth(TargetTransformInfo::RGK_ScalableVector)
           .getKnownMinValue() == 0)
     return false;
-  return !functionUsesFFR(F);
+  return !functionUsesFFR(F, EmittedFFR);
 }
 
 /// Read \p Ptr without faulting: set every first-fault bit, then load one
 /// element under a predicate that leaves only that element active. A fault
 /// clears the bit rather than raising, and the element reads as zero.
 static Value *emitNonFaultingLoad(Value *Ptr, Type *ValTy,
-                                  IRBuilder<> &Builder, const Twine &Name) {
+                                  IRBuilder<> &Builder, const Twine &Name,
+                                  SmallPtrSetImpl<const Instruction *> &Emitted) {
   // The instruction has integer element forms only, so a pointer is read as
   // the integer of its own width and cast back.
   bool WasPtr = ValTy->isPointerTy();
@@ -5021,12 +5041,19 @@ static Value *emitNonFaultingLoad(Value *Ptr, Type *ValTy,
   auto *VecTy = ScalableVectorType::get(IntTy, MinElts);
   auto *PredTy = ScalableVectorType::get(Builder.getInt1Ty(), MinElts);
 
-  Builder.CreateIntrinsic(Intrinsic::aarch64_sve_setffr, {}, {});
+  Value *SetFFR =
+      Builder.CreateIntrinsic(Intrinsic::aarch64_sve_setffr, {}, {});
   // SVE predicate pattern VL1: one active element.
   Value *Pred = Builder.CreateIntrinsic(Intrinsic::aarch64_sve_ptrue, {PredTy},
                                         {Builder.getInt32(1)});
   Value *Vec = Builder.CreateIntrinsic(Intrinsic::aarch64_sve_ldnf1, {VecTy},
                                        {Pred, Ptr});
+  // The two instructions functionUsesFFR would otherwise refuse the next
+  // candidate in this function for. They are the pass's own, and the pass's
+  // own cannot be disturbed: the setffr above sets the register for the load
+  // right behind it and nothing here reads the register back.
+  Emitted.insert(cast<Instruction>(SetFFR));
+  Emitted.insert(cast<Instruction>(Vec));
   Value *Elt = Builder.CreateExtractElement(Vec, uint64_t(0), Name);
   if (WasPtr)
     Elt = Builder.CreateIntToPtr(Elt, ValTy, Name + ".ptr");
@@ -5158,8 +5185,8 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
   if (Info.NonFaultingLoads.count(I)) {
     auto *LoadClone = cast<LoadInst>(Clone);
     Value *V = emitNonFaultingLoad(LoadClone->getPointerOperand(),
-                                   LoadClone->getType(),
-                                   Builder, I->getName() + Suffix);
+                                   LoadClone->getType(), Builder,
+                                   I->getName() + Suffix, EmittedFFR);
     LoadClone->deleteValue();
     VMap[I] = V;
     return V;
@@ -7337,7 +7364,7 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
   Value *CopyVal;
   if (NonFaulting)
     CopyVal = emitNonFaultingLoad(CopyAddr, TargetLoad->getType(), Builder,
-                                  "chain.copy");
+                                  "chain.copy", EmittedFFR);
   else
     CopyVal = Builder.CreateAlignedLoad(TargetLoad->getType(), CopyAddr,
                                         TargetLoad->getAlign(),
