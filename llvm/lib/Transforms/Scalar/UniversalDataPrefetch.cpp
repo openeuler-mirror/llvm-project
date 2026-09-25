@@ -1747,6 +1747,7 @@ private:
   PlacementDecision findPlacement(PrefetchCandidate &C);
   bool tryIndirectPlacement(PrefetchCandidate &C, PlacementDecision &P);
   bool tryBatchPipelinePlacement(PrefetchCandidate &C, PlacementDecision &P);
+  bool tryBatchPipelineL2(PrefetchCandidate &C, PlacementDecision &P);
   bool analyzeIndirectAccess(PrefetchCandidate &C, IndirectAccessInfo &Info);
   bool buildPhiSelectRecipe(PHINode *PN, Loop *L,
                             IndirectAccessInfo::SelectRecipe &R);
@@ -6955,6 +6956,268 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
   return true;
 }
 
+/// The Layer-2 form of the batch pipeline: the consuming load is in a callee,
+/// reached through an argument the caller fills a batch with.
+///
+/// The motivating shape, in full: `lookup_impl` calls `cmap_find_batch`,
+/// which fills `nodes[]` and returns `found_map`; the verification loop then
+/// calls `netdev_rule_matches_key(rule, ...)` per candidate, and inside that
+/// callee the delinquent load reads `rule->flow.mf[i]` -- a field of the
+/// argument at a fixed offset, through a field-region iterator. The callee's
+/// own view has no array, which is why the Layer-1 recognizer never fires:
+/// the candidate reaches the pass as cross-function, on the caller's loop.
+///
+/// What the caller can see, and what this asks of it:
+///   1. the callee load's address chain, stripped of casts, GEPs and one
+///      variable index, lands on a callee *argument* -- the pointer the
+///      field hangs off -- and the summed constant offsets are the field's
+///      distance from it;
+///   2. at the call site, that argument's value is the same chain-merge PHI
+///      the Layer-1 recognizer admits: one incoming value a plain load from
+///      an array of pointers, the rest the hash-bucket chain; the array is
+///      the batch's own, an alloca, global or argument of the caller;
+///   3. a call ahead of the consuming loop takes the array as an argument
+///      and returns the mask the loop walks -- the fill, as in the Layer-1
+///      cross-function form;
+///   4. the structural lead, as ever, is a floor from the array's declared
+///      extent and the consuming loop's own trip.
+///
+/// The prefetch is the callsite mask-walk loop of the existing batch
+/// codegen, at the callee load's field offset from the array's pointers --
+/// where the manual patch put it, minus the domain knowledge.
+bool UniversalDataPrefetch::tryBatchPipelineL2(PrefetchCandidate &C,
+                                               PlacementDecision &P) {
+  if (!PrefetchBatchPipeline)
+    return false;
+  if (C.Layer != CandidateLayer::CrossFunction || !C.CallSite || !C.L)
+    return false;
+  Loop *B = C.L;
+  Function *Callee = C.CallSite->getCalledFunction();
+  if (!Callee || Callee->isDeclaration())
+    return false;
+  const DataLayout &DL = F.getDataLayout();
+  LLVM_DEBUG(dbgs() << "  [BatchL2] trying callee load " << *C.Load
+                    << " in " << Callee->getName() << "\n");
+
+  // 1. The callee load's chain down to an argument, with the summed constant
+  //    offset and at most one variable index step, mirroring the Layer-1
+  //    chain walk. The bottom must be an Argument of the callee -- anything
+  //    else is a value the callee computed or loaded, and its connection to
+  //    the batch is not one this can see.
+  Value *Addr = C.Load->getPointerOperand()->stripPointerCasts();
+  APInt FieldOff(DL.getPointerTypeSizeInBits(Addr->getType()), 0);
+  Value *Bottom = Addr;
+  for (unsigned Hops = 0; Hops != 8; ++Hops) {
+    Bottom = Bottom->stripPointerCasts();
+    auto *G = dyn_cast<GEPOperator>(Bottom);
+    if (!G)
+      break;
+    APInt Step(DL.getPointerTypeSizeInBits(G->getType()), 0);
+    if (G->accumulateConstantOffset(DL, Step)) {
+      FieldOff += Step.sextOrTrunc(FieldOff.getBitWidth());
+      Bottom = G->getPointerOperand();
+      continue;
+    }
+    if (!any_of(G->indices(), [](Value *Idx) { return !isa<ConstantInt>(Idx); }))
+      break;
+    Bottom = G->getPointerOperand();
+  }
+  Bottom = Bottom->stripPointerCasts();
+  auto *Arg = dyn_cast<Argument>(Bottom);
+  if (!Arg || Arg->getParent() != Callee) {
+    LLVM_DEBUG(dbgs() << "  [BatchL2] chain bottom is not a callee arg: "
+                      << *Bottom << "\n");
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+
+  // 2. At the call site, the argument's value: the chain-merge PHI with an
+  //    array-element load among its incoming values, or that load itself.
+  //    The array base and the element type come off the load as in Layer 1.
+  Value *ArgV = C.CallSite->getArgOperand(Arg->getArgNo());
+  if (!ArgV)
+    return false;
+  ArgV = ArgV->stripPointerCasts();
+  LoadInst *ElemLoad = dyn_cast<LoadInst>(ArgV);
+  if (!ElemLoad) {
+    if (auto *Merge = dyn_cast<PHINode>(ArgV)) {
+      for (Value *In : Merge->incoming_values()) {
+        In = In->stripPointerCasts();
+        if (auto *InLoad = dyn_cast<LoadInst>(In);
+            InLoad && InLoad->isSimple() && InLoad->getFunction() == &F) {
+          ElemLoad = InLoad;
+          break;
+        }
+      }
+    }
+  }
+  if (!ElemLoad || ElemLoad->getFunction() != &F || !ElemLoad->isSimple()) {
+    LLVM_DEBUG(dbgs() << "  [BatchL2] no array-element load at the call "
+                      << "site arg: "
+                      << (ArgV ? *ArgV : *C.CallSite->getArgOperand(0))
+                      << "\n");
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+
+  // The array object, as in Layer 1.
+  Value *ArrRaw = ElemLoad->getPointerOperand()->stripPointerCasts();
+  Value *ArrBase = ArrRaw;
+  if (auto *ArrGEP = dyn_cast<GEPOperator>(ArrRaw)) {
+    unsigned NonConst = 0;
+    for (Value *Idx : ArrGEP->indices())
+      if (!isa<ConstantInt>(Idx))
+        ++NonConst;
+    if (NonConst > 1) {
+      PREFETCH_SKIP(NumSkippedBatchShape);
+      return false;
+    }
+    ArrBase = ArrGEP->getPointerOperand()->stripPointerCasts();
+  }
+  if (!isa<AllocaInst>(ArrBase) && !isa<GlobalVariable>(ArrBase) &&
+      !isa<Argument>(ArrBase)) {
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+
+  // 3. The fill call: as in the Layer-1 cross-function form, a call ahead of
+  //    the consuming loop that takes the array as an argument and stores
+  //    pointers into it through a non-constant index; the mask it returns is
+  //    what the consuming loop reads.
+  BasicBlock *BEntry = B->getLoopPreheader();
+  if (!BEntry)
+    BEntry = B->getHeader();
+  CallBase *FillCall = nullptr;
+  for (BasicBlock *ScanBB = BEntry; ScanBB && !FillCall;
+       ScanBB = DT->getNode(ScanBB) && DT->getNode(ScanBB)->getIDom()
+                     ? DT->getNode(ScanBB)->getIDom()->getBlock()
+                     : nullptr) {
+    for (Instruction &I : *ScanBB) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB == C.CallSite)
+        continue;
+      std::optional<unsigned> ArrayArg;
+      for (unsigned AI = 0; AI < CB->arg_size(); ++AI) {
+        if (CB->getArgOperand(AI)->stripPointerCasts() == ArrBase) {
+          ArrayArg = AI;
+          break;
+        }
+      }
+      if (!ArrayArg)
+        continue;
+      Function *FillCallee = CB->getCalledFunction();
+      if (!FillCallee || FillCallee->isDeclaration())
+        continue;
+      Value *ArgPtr = CB->getArgOperand(*ArrayArg)->stripPointerCasts();
+      bool StoresInto = false;
+      for (BasicBlock &CBB : *FillCallee) {
+        for (Instruction &CI : CBB) {
+          auto *CS = dyn_cast<StoreInst>(&CI);
+          if (!CS || !CS->isSimple())
+            continue;
+          if (!CS->getValueOperand()->getType()->isPointerTy())
+            continue;
+          Value *SP = CS->getPointerOperand()->stripPointerCasts();
+          auto *SG = dyn_cast<GEPOperator>(SP);
+          if (!SG)
+            continue;
+          if (SG->getPointerOperand()->stripPointerCasts() != ArgPtr)
+            continue;
+          if (any_of(SG->indices(),
+                     [](Value *Idx) { return !isa<ConstantInt>(Idx); })) {
+            StoresInto = true;
+            break;
+          }
+        }
+        if (StoresInto)
+          break;
+      }
+      if (StoresInto) {
+        FillCall = CB;
+        break;
+      }
+    }
+  }
+  if (!FillCall) {
+    LLVM_DEBUG({
+      dbgs() << "  [BatchL2] no fill call found for the array " << *ArrBase
+             << "; scanned the dominator chain:";
+      for (BasicBlock *ScanBB = BEntry; ScanBB;
+           ScanBB = DT->getNode(ScanBB) && DT->getNode(ScanBB)->getIDom()
+                         ? DT->getNode(ScanBB)->getIDom()->getBlock()
+                         : nullptr)
+        dbgs() << " " << ScanBB->getName();
+      dbgs() << "\n";
+    });
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+  Value *MaskV = FillCall;
+  if (!MaskV->getType()->isIntegerTy()) {
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+  // The mask must reach the consuming loop. The candidate's own loop may be
+  // nested inside the loop that walks the mask -- a chain walk inside a
+  // found_map iteration, exactly the motivating shape -- so the blocks
+  // asked are the candidate loop's and every enclosing one's, up to the
+  // function's loops that contain the fill call.
+  bool MaskReachesLoop = false;
+  for (Loop *Walk = B; Walk && !MaskReachesLoop; Walk = Walk->getParentLoop())
+    for (BasicBlock *BB : Walk->blocks()) {
+      for (Instruction &I : *BB) {
+        if (is_contained(I.operands(), MaskV)) {
+          MaskReachesLoop = true;
+          break;
+        }
+      }
+      if (MaskReachesLoop)
+        break;
+    }
+  if (!MaskReachesLoop) {
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+
+  // 4. The lead floor, as in Layer 1.
+  unsigned BIters = estimateIterationTime(B);
+  unsigned BTrip = estimateTripCount(B);
+  uint64_t Lead64 = 0;
+  if (BTrip)
+    Lead64 += (uint64_t)BIters * BTrip;
+  if (uint64_t Elems = arrayElementCount(ArrBase, ElemLoad->getType(), DL))
+    Lead64 += (uint64_t)BIters * (Elems / 2);
+  unsigned Lead = (unsigned)std::min<uint64_t>(Lead64, 1u << 20);
+  if (Lead < PrefetchBatchMinLead) {
+    LLVM_DEBUG(dbgs() << "  [BatchL2] lead " << Lead << " under floor\n");
+    PREFETCH_SKIP(NumSkippedBatchLead);
+    return false;
+  }
+
+  P.Dir = PrefetchDirection::DirectionBBatch;
+  P.TargetLoop = B;
+  P.Distance = 0;
+  P.IterTime = 0;
+  P.IndexDistances.clear();
+  P.DeepDistances.clear();
+  P.DataDistance = 0;
+  P.UseRingBuffer = false;
+  P.Indirect = IndirectAccessInfo();
+  P.CalleeSlice.reset();
+  P.BatchOffset = std::move(FieldOff).sextOrTrunc(64);
+  P.BatchLead = Lead;
+  P.BatchStores.clear();
+  P.BatchCall = FillCall;
+  P.BatchMask = MaskV;
+  P.BatchArr = ArrBase;
+  P.BatchElemTy = ElemLoad->getType();
+
+  LLVM_DEBUG(dbgs() << "  [DirectionBBatch-L2] callee load at +"
+                    << P.BatchOffset.getSExtValue() << " off its arg; fill "
+                    << *FillCall << "; lead " << Lead << "\n");
+  return true;
+}
+
 PlacementDecision UniversalDataPrefetch::findPlacement(
     PrefetchCandidate &C) {
   PlacementDecision P;
@@ -9441,6 +9704,38 @@ bool UniversalDataPrefetch::run() {
     // Clone the safe address computation from the callee, offset the IV
     // by the prefetch distance, and insert a prefetch in the loop header.
     if (C.Layer == CandidateLayer::CrossFunction) {
+      // The batch pipeline is asked first under its flag, for the same
+      // reason as in findPlacement: a callee load that reads a field of an
+      // argument the caller filled a batch with has its lead in the loop
+      // boundary, and a mask-walk prefetch at the fill call is the precise
+      // placement where the slice clone's distance schedule is a stand-in.
+      // Both layer's batch recognizers are tried; the callee may itself be
+      // the consumer of a batch its caller filled (L1 form inside the
+      // callee's loops) or the field reader of the caller's batch (L2).
+      if (PrefetchBatchPipeline) {
+        PlacementDecision BP;
+        if (tryBatchPipelineL2(C, BP) && isProfitable(C, BP)) {
+          unsigned BBefore = 0;
+          unsigned BAfter = 0;
+          if (!BP.BatchStores.empty()) {
+            BBefore = countHotPathInsts(
+                LI->getLoopFor(BP.BatchStores.front().Store->getParent()));
+          }
+          if (generateCode(C, BP)) {
+            if (!BP.BatchStores.empty())
+              BAfter = countHotPathInsts(LI->getLoopFor(
+                  BP.BatchStores.front().Store->getParent()));
+            else
+              BAfter = BBefore + 12;
+            chargeBudget(BAfter - BBefore);
+            Changed = true;
+            reportInsertion(C, BP);
+            continue;
+          }
+          reportRejection(C);
+          continue;
+        }
+      }
       Function *Callee = C.CallSite->getCalledFunction();
       if (!Callee) {
         PREFETCH_SKIP(NumSkippedSafety);
