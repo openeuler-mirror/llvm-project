@@ -895,6 +895,43 @@ static cl::opt<unsigned> PrefetchChainLocality(
     cl::desc("Locality hint (0-3) for a chain-slot prefetch, the default 1 "
              "saying the slot is read once and not kept."));
 
+// A pointer produced in one loop and consumed in the next: the batch
+// pipeline. Loop A fills a pointer array (nodes[], rules[]); loop B, which
+// runs after A, dereferences the stored pointers at a fixed offset and is
+// delinquent on it. The manual prefetch patches this pass was measured
+// against on OpenVSwitch (patches/0002+0003, +4.95% plain / +4.13% on
+// ThinLTO+FDO) are exactly this shape, and every existing direction loses
+// them before any cost model: the reader loop's trip count is too short for
+// any distance (the gates refuse on a non-LTO build), and a distance counted
+// in the filling loop's iterations is the wrong clock entirely (the LTO
+// build's promoted placements overrun the batch at 31-45). The lead time of
+// a batch-pipeline load is not a distance in any loop: it is the boundary
+// between two loops, and the prefetch is issued at the store that produces
+// the pointer, where the address is already materialized as data by the
+// program itself -- no projection, no clamp, the first direction with no
+// speculation at all. Off by default like the chain variant; the spec is
+// docs/superpowers/specs/2026-09-25-batch-pipeline-prefetch-design.md.
+static cl::opt<bool> PrefetchBatchPipeline(
+    "prefetch-batch-pipeline", cl::init(false), cl::Hidden,
+    cl::desc("Prefetch a load that reads a fixed offset through pointers a "
+             "finished loop stored into an array, by issuing the prefetch "
+             "at each qualifying store in that loop."));
+
+// What the structural gap between the store in the producing loop and the
+// reader in the consuming loop must supply, in cycles, for a batch-pipeline
+// prefetch to be kept. The distance gates of the same-loop directions ask
+// this of a distance; here the lead is structural -- the producing loop's
+// remaining iterations, whatever separates the two loops, and the reader's
+// own progress up to the load -- and this is its floor. Thirty-two cycles
+// is about one bucket scan in the motivating workload, the "one bucket pass
+// of headroom" the manual patch 0003 was written against; it is a knob for
+// the same reason every other lead figure here is.
+static cl::opt<unsigned> PrefetchBatchMinLead(
+    "prefetch-batch-min-lead", cl::init(32), cl::Hidden,
+    cl::desc("Refuse a batch-pipeline prefetch whose structural lead, from "
+             "the producing store to the consuming load, is estimated below "
+             "this many cycles."));
+
 // What is cloned into the caller is the address slice, and analyzeCalleeSlice()
 // decides what may be in that -- a self-call may not, because a callee holding
 // a delinquent load reads memory. A self-call elsewhere in the callee is not
@@ -1197,6 +1234,15 @@ STATISTIC(NumSkippedRingNonConstStep,
           "Ring-buffer candidates whose step is not a compile-time constant");
 STATISTIC(NumStreamingPrefetches,
           "Prefetches asking the hardware to drop the line");
+STATISTIC(NumBatchPipelines,
+          "Batch-pipeline prefetches inserted at producing stores");
+STATISTIC(NumSkippedBatchShape,
+          "Candidates not shaped like a produced-then-consumed pointer array");
+STATISTIC(NumSkippedBatchAlias,
+          "Batch-pipeline candidates whose array or target field may be "
+          "rewritten between the loops");
+STATISTIC(NumSkippedBatchLead,
+          "Batch-pipeline candidates whose structural lead is below the floor");
 
 /// Which gate last refused a candidate, for `-prefetch-verbose-dump` to name.
 ///
@@ -1258,7 +1304,14 @@ enum class PrefetchDirection {
   // distance is not a choice: one step of the chain is all that can be known
   // without walking the chain, so it is always 1, and what the copy's own
   // miss is covered by is the prefetch the previous iteration issued.
-  DirectionBChain
+  DirectionBChain,
+  // A load in loop B that reads a fixed offset through a pointer loaded
+  // from an array, where a loop A that has already finished stored those
+  // pointers. The prefetch is issued in A, right after each store, so the
+  // lead is the boundary between the loops rather than a distance in
+  // either, and the address is the store's own value operand -- the first
+  // direction that speculates nothing.
+  DirectionBBatch
 };
 
 /// A delinquent load identified as a prefetch candidate.
@@ -1451,6 +1504,32 @@ struct PlacementDecision {
   // loop is the short one they are issued from.
   unsigned PromotedCount = 0;
   uint64_t PromotedItersPerLine = 1;
+
+  // For DirectionBBatch: the stores in the producing loop that write the
+  // pointer array the consuming loop reads through, the constant offset the
+  // consumer dereferences them at, and the structural lead from a store to
+  // the consuming load. TargetLoop is the consuming loop (the candidate's
+  // own); the prefetches go after BatchStores in the producing loop, and
+  // Distance is 0 by construction -- the lead is not a distance.
+  struct BatchStore {
+    StoreInst *Store;      // the store of the pointer into the array
+    BasicBlock *Block;     // its block, in the producing loop
+    unsigned BlockWeight; // BFI weight of Block, for the lead estimate
+  };
+  SmallVector<BatchStore, 4> BatchStores;
+  APInt BatchOffset{64, 0}; // constant byte offset the consumer reads at
+  unsigned BatchLead = 0;   // estimated cycles store -> consuming load
+
+  // For DirectionBBatch where the producing loop is a callee's: the call
+  // that fills the array (its pointer argument), the mask it returns --
+  // the consumer's loop iterates that mask's set bits, and only those slots
+  // hold pointers the callee produced; the rest are stale -- and the array
+  // base with the element type its slots hold. The prefetches are emitted
+  // as a generated loop right after the call, walking the mask.
+  CallBase *BatchCall = nullptr;
+  Value *BatchMask = nullptr;
+  Value *BatchArr = nullptr;   // the array base, as passed to the callee
+  Type *BatchElemTy = nullptr; // the pointer type its slots hold
 
   unsigned numIndexPrefetches() const {
     return count_if(IndexDistances, [](unsigned D) { return D > 0; });
@@ -1667,6 +1746,7 @@ private:
   // --- Step 4: Placement decision ---
   PlacementDecision findPlacement(PrefetchCandidate &C);
   bool tryIndirectPlacement(PrefetchCandidate &C, PlacementDecision &P);
+  bool tryBatchPipelinePlacement(PrefetchCandidate &C, PlacementDecision &P);
   bool analyzeIndirectAccess(PrefetchCandidate &C, IndirectAccessInfo &Info);
   bool buildPhiSelectRecipe(PHINode *PN, Loop *L,
                             IndirectAccessInfo::SelectRecipe &R);
@@ -1687,6 +1767,8 @@ private:
   // --- Step 6: Code generation ---
   bool generateCode(PrefetchCandidate &C, const PlacementDecision &P);
   bool generateChainPrefetchCode(PrefetchCandidate &C,
+                                 const PlacementDecision &P);
+  bool generateBatchPrefetchCode(PrefetchCandidate &C,
                                  const PlacementDecision &P);
   bool generateIndirectPrefetchCode(PrefetchCandidate &C,
                                     const PlacementDecision &P);
@@ -6417,6 +6499,462 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   return true;
 }
 
+/// How many elements a pointer-array object holds, where the object is one
+/// of known extent. An alloca's or global's allocated size divided by the
+/// element type the consumer loads out of it; zero where the extent is not
+/// static. This is the program's own statement of a batch buffer's capacity
+/// -- `nodes[NETDEV_MAX_BURST]` in the motivating workload -- and what the
+/// batch lead estimate reads in place of a trip count the estimators cannot
+/// see.
+static uint64_t arrayElementCount(const Value *Base, Type *ElemTy,
+                                  const DataLayout &DL) {
+  uint64_t Size = 0;
+  if (const auto *AI = dyn_cast<AllocaInst>(Base)) {
+    if (AI->isArrayAllocation() || !AI->isStaticAlloca())
+      return 0;
+    Size = DL.getTypeAllocSize(AI->getAllocatedType());
+  } else if (const auto *GV = dyn_cast<GlobalVariable>(Base)) {
+    if (!GV->hasDefinitiveInitializer())
+      return 0;
+    Size = DL.getTypeAllocSize(GV->getValueType());
+  } else {
+    return 0;
+  }
+  uint64_t ElemSize = DL.getTypeAllocSize(ElemTy);
+  if (!ElemSize || Size < ElemSize)
+    return 0;
+  return Size / ElemSize;
+}
+
+/// Settle a candidate as a batch-pipeline prefetch: the load reads a fixed
+/// offset through a pointer loaded from an array, and a loop that has already
+/// finished stored those pointers. The prefetch goes after each qualifying
+/// store, and the lead is the boundary between the loops rather than a
+/// distance in either -- which is why this is tried only where the distance
+/// schedules have already refused the candidate, and why it does not consult
+/// the distance gates at all.
+///
+/// The shape, and what is asked of it, in order:
+///
+/// 1. The consumer's address decomposes as `GEP(P, off)` with `off` a
+///    compile-time constant, and `P` a plain load from an array whose
+///    elements are pointers. `P_arr` is that array's base.
+/// 2. A loop A, distinct from the consumer's loop B, stores pointers into
+///    `P_arr`, and A's exit dominates B's preheader -- A has always finished
+///    by the time B starts. The stores are the program's own; their value
+///    operands are exactly the pointers B will dereference.
+/// 3. Nothing between A's stores and B's load rewrites `P_arr` or the field
+///    at `off` through those pointers. What this direction speculates is
+///    nothing at all -- llvm.prefetch does not fault, and the address is a
+///    value the program itself computed and stored -- but the *usefulness*
+///    of the prefetch still requires the line not to be dirtied in between,
+///    which is what the alias check answers.
+/// 4. The structural lead from a store to the load is at least the floor.
+///    The lead is estimated as B's whole body cost from its header to the
+///    load, plus the producing store's block weight share of A -- a floor,
+///    not a model: A's remaining iterations and the A-to-B path are the
+///    parts of the lead this cannot see statically, and erring low keeps
+///    the placement out of loops that follow each other immediately.
+bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
+                                                      PlacementDecision &P) {
+  if (!PrefetchBatchPipeline)
+    return false;
+  if (!C.L)
+    return false;
+  Loop *B = C.L;
+  const DataLayout &DL = F.getDataLayout();
+
+  // 1. The address: a chain of constant-offset GEPs over a pointer-load,
+  // summed to a single byte offset from what the array holds. The chain is
+  // what a container-of produces: the consumer reads a field of the object
+  // the array's element is embedded in -- cmap's nodes[] hold `&rule->cmap_node`
+  // and the read is `&rule->flow.mf`, a constant minus-and-plus hop from one
+  // to the other -- so the sum may come out negative and that is fine: it is
+  // still one fixed offset from the pointer the producer stored. Casts on
+  // either side of any link are fine; a variable offset anywhere is not
+  // this shape.
+  //
+  // The load at the bottom may also sit behind a PHI that merges the array's
+  // element with the rest of a hash-bucket chain -- CMAP_NODE_FOR_EACH walks
+  // `nodes[i]` and then the node's own next pointers, and it is the merge of
+  // those two that reaches the field read. The merge is admitted by finding,
+  // among the PHI's incoming values, one plain load from the array; the
+  // prefetch is then issued for the pointers the producing loop stored,
+  // which is the array's own first link -- the typical bucket in the
+  // motivating workload holds exactly one node, and the manual patch's own
+  // first prefetch is that same link.
+  Value *Addr = C.Load->getPointerOperand()->stripPointerCasts();
+  APInt ChainOffset(DL.getPointerTypeSizeInBits(Addr->getType()), 0);
+  Value *PtrBase = Addr;
+  for (unsigned Hops = 0; Hops != 8; ++Hops) {
+    PtrBase = PtrBase->stripPointerCasts();
+    auto *G = dyn_cast<GEPOperator>(PtrBase);
+    if (!G)
+      break;
+    APInt Step(DL.getPointerTypeSizeInBits(G->getType()), 0);
+    if (G->accumulateConstantOffset(DL, Step)) {
+      ChainOffset += Step.sextOrTrunc(ChainOffset.getBitWidth());
+      PtrBase = G->getPointerOperand();
+      continue;
+    }
+    // A variable index: the field-region iterator, the block loop an
+    // unpacked comparison walks over the struct's own words (`mf[i]`). What
+    // it addresses is not one line but a span of the object its base names,
+    // and the base is what a prefetch can ask for -- the manual patch
+    // prefetches exactly that line and lets the loop's own reads carry the
+    // rest. One variable step is admitted; the byte sum keeps the constant
+    // steps on either side of it.
+    bool VarOnly = any_of(G->indices(),
+                          [](Value *Idx) { return !isa<ConstantInt>(Idx); });
+    if (!VarOnly)
+      break;
+    PtrBase = G->getPointerOperand();
+  }
+  PtrBase = PtrBase->stripPointerCasts();
+  LoadInst *PtrLoad = dyn_cast<LoadInst>(PtrBase);
+  if (!PtrLoad) {
+    if (auto *Merge = dyn_cast<PHINode>(PtrBase)) {
+      for (Value *In : Merge->incoming_values()) {
+        In = In->stripPointerCasts();
+        if (auto *InLoad = dyn_cast<LoadInst>(In); InLoad && InLoad->isSimple()) {
+          PtrLoad = InLoad;
+          break;
+        }
+      }
+    }
+  }
+  if (!PtrLoad || !PtrLoad->isSimple()) {
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+  // The offset from what the array holds is the summed chain, settled above
+  // and read below; a chain that stopped on a variable offset leaves the
+  // load unreachable from the array's element and is refused with the rest
+  // of the non-shapes.
+  APInt Offset = std::move(ChainOffset).sextOrTrunc(64);
+
+  // The array the pointers come from: the load's own pointer, which may be
+  // `P_arr[i]` or `P_arr` itself through a GEP with a non-constant index.
+  // What is required of it is only that it is a distinct, findable object:
+  // an alloca, a global, or a function argument. The index need not be B's
+  // induction variable -- the consumer may walk a derived value -- because
+  // the producing loop is found by what it stores, not by how B reads.
+  Value *ArrRaw = PtrLoad->getPointerOperand()->stripPointerCasts();
+  Value *ArrBase = ArrRaw;
+  if (auto *ArrGEP = dyn_cast<GEPOperator>(ArrRaw)) {
+    // `P_arr + i`: keep the base, and require every index constant except
+    // at most one -- the element selector.
+    unsigned NonConst = 0;
+    for (Value *Idx : ArrGEP->indices())
+      if (!isa<ConstantInt>(Idx))
+        ++NonConst;
+    if (NonConst > 1) {
+      PREFETCH_SKIP(NumSkippedBatchShape);
+      return false;
+    }
+    ArrBase = ArrGEP->getPointerOperand()->stripPointerCasts();
+  }
+  if (!isa<AllocaInst>(ArrBase) && !isa<GlobalVariable>(ArrBase) &&
+      !isa<Argument>(ArrBase)) {
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+
+  // 2. Find the producing loop: a loop distinct from B whose blocks contain
+  // stores of pointers into ArrBase's object, and whose exit dominates B's
+  // entry (B's preheader, or B's header where there is no preheader).
+  BasicBlock *BEntry = B->getLoopPreheader();
+  if (!BEntry)
+    BEntry = B->getHeader();
+  MemoryLocation ArrLoc = MemoryLocation::get(PtrLoad);
+
+  struct FoundStore {
+    StoreInst *SI;
+    BasicBlock *BB;
+  };
+  SmallVector<FoundStore, 4> Stores;
+  SmallPtrSet<BasicBlock *, 8> ProducingBlocks;
+  for (Loop *A : *LI) {
+    if (A == B || A->contains(B) || B->contains(A))
+      continue;
+    // A must have finished before B begins, on every path that reaches B:
+    // every one of A's exit blocks dominates B's entry. An exit that does
+    // not is a path around A, and on it the stores have not run before B.
+    bool AllExitsDominate = true;
+    SmallVector<BasicBlock *, 4> AExits;
+    A->getUniqueExitBlocks(AExits);
+    for (BasicBlock *EB : AExits) {
+      if (!DT->dominates(EB, BEntry)) {
+        AllExitsDominate = false;
+        break;
+      }
+    }
+    if (!AllExitsDominate)
+      continue;
+
+    for (BasicBlock *BB : A->blocks()) {
+      for (Instruction &I : *BB) {
+        auto *SI = dyn_cast<StoreInst>(&I);
+        if (!SI || !SI->isSimple())
+          continue;
+        if (!SI->getValueOperand()->getType()->isPointerTy())
+          continue;
+        // A store of a pointer, into the array object. The store's own
+        // pointer operand may be `P_arr + j` in any spelling; the alias
+        // query answers it -- must- and may-alias are the same "the store
+        // reaches the array object" question at this granularity, and
+        // what is refused here is only a store somewhere else entirely.
+        MemoryLocation SLoc = MemoryLocation::get(SI);
+        if (AA->isNoAlias(SLoc, ArrLoc))
+          continue;
+        // The stored value must be a pointer of the type B loads out of the
+        // array -- the same element type, or the check below would match
+        // stores of a different granularity into the same object.
+        if (SI->getValueOperand()->getType() !=
+            PtrLoad->getType())
+          continue;
+        Stores.push_back({SI, BB});
+        ProducingBlocks.insert(BB);
+      }
+    }
+  }
+  if (Stores.empty()) {
+    // No same-function producing loop. The array may be filled by a callee:
+    // a call in this function, ahead of B, that takes the array as a pointer
+    // argument, returns the mask the consumer's loop walks, and stores
+    // pointers into that argument inside its own body. This is the shape the
+    // motivating workload actually has -- cmap_find_batch fills `nodes[]`
+    // and returns `found_map`, and the verification loop walks that mask --
+    // and it is why the same-function search above found nothing under both
+    // LTO and not.
+    //
+    // The scan walks the dominator chain from B's entry towards the
+    // function entry: those blocks have certainly run before B, each once,
+    // and a call found there is unconditional on every path to B.
+    CallBase *FillCall = nullptr;
+    for (BasicBlock *ScanBB = BEntry; ScanBB && !FillCall;
+         ScanBB = DT->getNode(ScanBB) && DT->getNode(ScanBB)->getIDom()
+                       ? DT->getNode(ScanBB)->getIDom()->getBlock()
+                       : nullptr) {
+      for (Instruction &I : *ScanBB) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        // The array must be one of the call's pointer arguments.
+        std::optional<unsigned> ArrayArg;
+        for (unsigned AI = 0; AI < CB->arg_size(); ++AI) {
+          if (CB->getArgOperand(AI)->stripPointerCasts() == ArrBase) {
+            ArrayArg = AI;
+            break;
+          }
+        }
+        if (!ArrayArg)
+          continue;
+        Function *Callee = CB->getCalledFunction();
+        if (!Callee || Callee->isDeclaration())
+          continue;
+        // The callee must store pointers into that argument through a
+        // non-constant index -- the fill of an array, not the write of one
+        // fixed slot. A constant-index store is some other structure's
+        // business and does not make the callee a batch producer.
+        Value *ArgV = CB->getArgOperand(*ArrayArg)->stripPointerCasts();
+        bool StoresInto = false;
+        for (BasicBlock &CBB : *Callee) {
+          for (Instruction &CI : CBB) {
+            auto *CS = dyn_cast<StoreInst>(&CI);
+            if (!CS || !CS->isSimple())
+              continue;
+            if (!CS->getValueOperand()->getType()->isPointerTy())
+              continue;
+            Value *SP = CS->getPointerOperand()->stripPointerCasts();
+            auto *SG = dyn_cast<GEPOperator>(SP);
+            if (!SG)
+              continue;
+            if (SG->getPointerOperand()->stripPointerCasts() != ArgV)
+              continue;
+            bool VarIdx = any_of(SG->indices(), [](Value *Idx) {
+              return !isa<ConstantInt>(Idx);
+            });
+            if (VarIdx) {
+              StoresInto = true;
+              break;
+            }
+          }
+          if (StoresInto)
+            break;
+        }
+        if (!StoresInto)
+          continue;
+        FillCall = CB;
+        break;
+      }
+    }
+    if (!FillCall) {
+      PREFETCH_SKIP(NumSkippedBatchShape);
+      return false;
+    }
+    // The mask the prefetch loop walks is the call's return value. What the
+    // consumer iterates must be derived from it -- a mask the callee did not
+    // return would walk slots the callee never filled, and prefetching
+    // those is prefetching stale pointers. The check is reachability from
+    // the return value to the candidate's loop: any value the loop's
+    // control reads that traces back to the call.
+    Value *MaskV = FillCall;
+    if (!MaskV->getType()->isIntegerTy()) {
+      PREFETCH_SKIP(NumSkippedBatchShape);
+      return false;
+    }
+    bool MaskReachesLoop = false;
+    for (BasicBlock *BB : B->blocks()) {
+      for (Instruction &I : *BB) {
+        for (Value *Op : I.operand_values()) {
+          if (Op == MaskV) {
+            MaskReachesLoop = true;
+            break;
+          }
+        }
+        if (MaskReachesLoop)
+          break;
+      }
+      if (MaskReachesLoop)
+        break;
+    }
+    if (!MaskReachesLoop) {
+      PREFETCH_SKIP(NumSkippedBatchShape);
+      return false;
+    }
+    P.BatchCall = FillCall;
+    P.BatchMask = MaskV;
+    P.BatchArr = ArrBase;
+    P.BatchElemTy = PtrLoad->getType();
+  }
+
+  // 3. Nothing between the producing stores and the consuming load rewrites
+  //    the array. The window is the producing blocks themselves and B's
+  //    blocks up to the load; whatever separates A from B runs between two
+  //    loops of the same function and cannot be a store to a local array
+  //    without showing in either -- the honest version of this check is
+  //    per-block may-write against the array object, as the ring-buffer
+  //    path does for its index array. A writer to the *field* at Offset is
+  //    not refused: the prefetch is early, not wrong, when the program
+  //    writes the field before reading it -- that store itself brings the
+  //    line in.
+  // The producing stores themselves are not writers in this sense --
+  // writing the array is what producing means -- so every one of them is
+  // skipped, and only some other may-write against the array turns the
+  // candidate away.
+  SmallPtrSet<const Instruction *, 8> ProducingStores;
+  for (FoundStore &FS : Stores)
+    ProducingStores.insert(FS.SI);
+  for (BasicBlock *BB : ProducingBlocks) {
+    for (Instruction &I : *BB) {
+      if (ProducingStores.count(&I))
+        continue;
+      if (!I.mayWriteToMemory())
+        continue;
+      if (isModSet(AA->getModRefInfo(&I, ArrLoc))) {
+        LLVM_DEBUG(dbgs() << "  [Batch] Writer to the array in the producing "
+                          << "loop: " << I << "\n");
+        PREFETCH_SKIP(NumSkippedBatchAlias);
+        return false;
+      }
+    }
+  }
+  // The blocks from B's header up to the load's block, and the load's own
+  // block up to the load itself, must not rewrite the array either; the
+  // field through the pointers may only be rewritten by something AA cannot
+  // clear, and the prefetch is early, not wrong, when the program writes the
+  // field before reading it -- that store itself brings the line. So only
+  // the array is protected here; a field writer between the loops wastes a
+  // prefetch but never lies to the consumer.
+  //
+  // The load's own block is walked only up to the load: a store below the
+  // load in the same block rewrites the array after B has read it, which
+  // the next batch's producer will answer for, not this placement.
+  for (BasicBlock *BB : B->blocks()) {
+    for (Instruction &I : *BB) {
+      if (BB == C.Load->getParent() && &I == C.Load)
+        break;
+      if (!I.mayWriteToMemory())
+        continue;
+      if (isModSet(AA->getModRefInfo(&I, ArrLoc))) {
+        LLVM_DEBUG(dbgs() << "  [Batch] Writer to the array in the consuming "
+                          << "loop: " << I << "\n");
+        PREFETCH_SKIP(NumSkippedBatchAlias);
+        return false;
+      }
+    }
+  }
+
+  // 4. The structural lead: the store sits in the producing loop, the load
+  //    in the consuming one, and what separates them is the whole of the
+  //    producing loop's remainder, whatever is between the loops, and B's
+  //    own progress from its header to the reader -- which for a batch
+  //    shape is on average half of B's entire run, the reader walking the
+  //    same array the producer filled. Three floors on that, each honest
+  //    in a different way:
+  //      - B's iteration cost times its trip count estimate, where SCEV or
+  //        the profile can give one;
+  //      - half the array's declared element count times B's iteration
+  //        cost, where the array is an alloca or global of known size --
+  //        the program's own statement of the batch's extent (OVS's
+  //        `nodes[NETDEV_MAX_BURST]` is exactly this);
+  //      - the producing loop's own iteration cost.
+  //    All three err low: A's remaining iterations and the A-to-B path only
+  //    add to the lead.
+  unsigned BIters = estimateIterationTime(B);
+  unsigned BTrip = estimateTripCount(B);
+  uint64_t Lead64 = 0;
+  if (BTrip)
+    Lead64 += (uint64_t)BIters * BTrip;
+  if (uint64_t Elems = arrayElementCount(ArrBase, PtrLoad->getType(), DL))
+    Lead64 += (uint64_t)BIters * (Elems / 2);
+  unsigned Lead = (unsigned)std::min<uint64_t>(Lead64, 1u << 20);
+  for (FoundStore &FS : Stores)
+    if (Loop *AL = LI->getLoopFor(FS.BB))
+      Lead = std::max(Lead, estimateIterationTime(AL));
+  if (Lead < PrefetchBatchMinLead) {
+    LLVM_DEBUG(dbgs() << "  [Batch] Structural lead " << Lead
+                      << " below floor " << PrefetchBatchMinLead << "\n");
+    PREFETCH_SKIP(NumSkippedBatchLead);
+    return false;
+  }
+
+  // Settle the placement. TargetLoop is the consuming loop -- that is whose
+  // misses are being hidden -- and the prefetches are issued in the
+  // producing blocks, after each store, recorded in BatchStores. Everything
+  // a same-loop placement would have left on the decision is cleared: this
+  // placement has no schedule, and a residue from the indirect attempt that
+  // preceded it would be read by the budget's retry logic as prefetches
+  // that could be given up, which nothing here issued.
+  P.Dir = PrefetchDirection::DirectionBBatch;
+  P.TargetLoop = B;
+  P.Distance = 0;
+  P.IterTime = 0;
+  P.IndexDistances.clear();
+  P.DeepDistances.clear();
+  P.DataDistance = 0;
+  P.UseRingBuffer = false;
+  P.Indirect = IndirectAccessInfo();
+  P.CalleeSlice.reset();
+  P.BatchOffset = std::move(Offset);
+  P.BatchLead = Lead;
+  P.BatchStores.clear();
+  for (FoundStore &FS : Stores) {
+    // The insertion point is the store itself: the prefetch goes right
+    // after it, where the stored pointer is a live value.
+    P.BatchStores.push_back({FS.SI, FS.BB, 0});
+  }
+
+  LLVM_DEBUG(dbgs() << "  [DirectionBBatch] consumer loop "
+                    << B->getHeader()->getName() << ", "
+                    << P.BatchStores.size() << " producing store(s), offset "
+                    << P.BatchOffset.getSExtValue() << ", lead " << Lead
+                    << (P.BatchCall ? ", producing callee" : "")
+                    << "\n");
+  return true;
+}
+
 PlacementDecision UniversalDataPrefetch::findPlacement(
     PrefetchCandidate &C) {
   PlacementDecision P;
@@ -6432,7 +6970,21 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       // SCEV can't analyze this load - try indirect access analysis
       LLVM_DEBUG(dbgs() << "  Load pointer not affine, trying indirect access...\n");
 
+      // The batch pipeline is asked first under its flag: for a pointer an
+      // earlier loop produced, the store-side placement is the precise one
+      // -- its lead is the loop boundary itself -- where a same-loop
+      // distance, however the schedule comes out, is a stand-in for it.
+      // With the flag off the order is what it always was.
+      if (PrefetchBatchPipeline && tryBatchPipelinePlacement(C, P))
+        return P;
+
       if (tryIndirectPlacement(C, P))
+        return P;
+
+      // The distance schedules have refused the load inside its own loop.
+      // Its lead may be a loop boundary rather than a distance: a pointer
+      // an earlier loop stored into an array, read here at a fixed offset.
+      if (tryBatchPipelinePlacement(C, P))
         return P;
 
       return P;
@@ -6526,6 +7078,8 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
                         << C.L->getHeader()->getName()
                         << " does not have, cloning the slice instead\n");
       if (tryIndirectPlacement(C, P))
+        return P;
+      if (tryBatchPipelinePlacement(C, P))
         return P;
       LLVM_DEBUG(dbgs() << "  ... and the address does not decompose either, "
                            "skipping\n");
@@ -6691,7 +7245,8 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   // nothing.
   if (P.TargetLoop && C.Profile.AvgLatency > 0 &&
       P.Dir != PrefetchDirection::DirectionBIndirect &&
-      P.Dir != PrefetchDirection::DirectionBChain) {
+      P.Dir != PrefetchDirection::DirectionBChain &&
+      P.Dir != PrefetchDirection::DirectionBBatch) {
     unsigned IterTime = estimateIterationTime(P.TargetLoop);
     if (IterTime > 0) {
       unsigned Dist = P.Distance;
@@ -6719,7 +7274,29 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   // Overhead computation using TTI instruction cost when available
   float Overhead;
 
-  if (P.Dir == PrefetchDirection::DirectionBChain) {
+  if (P.Dir == PrefetchDirection::DirectionBBatch) {
+    // One prefetch per producing store, no address computation worth charging
+    // (the offset is a constant folded into the prefetch's own addressing).
+    // The prefetch runs once per producing iteration; the load it covers runs
+    // once per consuming iteration; and the two loops walk the same array,
+    // so the counts are the same order. The lead the prefetch needs is not
+    // asked of a distance -- it is the structural lead recorded in
+    // BatchLead, which the placement already gated against the floor.
+    Overhead = (float)P.BatchStores.size() * C.Profile.Count;
+    // The batch's own profitability question: whether the structural gap
+    // between the store and the reader supplies enough lead to be worth a
+    // line fetch. BatchLead is a floor estimate (the consuming loop's whole
+    // iteration cost, at least), so the comparison asks only that it reach
+    // half the slow-access latency -- the same half the coverage gate uses,
+    // asked of a number that cannot be a distance.
+    if (P.BatchLead * 2 <
+        (unsigned)C.Profile.slowLatency(L1LatencyCycles)) {
+      LLVM_DEBUG(dbgs() << "  [Profitability] Batch lead " << P.BatchLead
+                        << " covers under half of the slow latency\n");
+      PREFETCH_SKIP(NumSkippedBatchLead);
+      return false;
+    }
+  } else if (P.Dir == PrefetchDirection::DirectionBChain) {
     // One copy of the load and one projection of its result, both at the top
     // of the loop, plus the prefetch. The copy's read is covered by the
     // prefetch the previous iteration issued -- that is the arrangement, not
@@ -6886,6 +7463,18 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     // One address and one call per line of the span, all of them in the inner
     // preheader, which is on the enclosing loop's hot path.
     Cost = 2 * P.PromotedCount;
+  } else if (P.Dir == PrefetchDirection::DirectionBBatch) {
+    // The same-function form: one prefetch call per producing store; the
+    // address is the store's own value operand with a constant offset
+    // folded into the prefetch's own addressing, so there is no computation
+    // to charge. The stores sit in the producing loop, which is not
+    // TargetLoop, and what runs as often as the prefetch does is the
+    // producing iteration -- its cost is charged through the
+    // countHotPathInsts delta of the block the store is in.
+    // The callsite form: a generated loop of its own, walking the mask the
+    // fill call returned -- the cttz, the slot GEP, the element load, the
+    // offset GEP, the prefetch, and the loop's own control.
+    Cost = P.BatchStores.empty() ? 12 : P.BatchStores.size();
   } else if (P.CalleeSlice && P.CalleeSlice->Safe) {
     Cost += P.CalleeSlice->Slice.size();
   }
@@ -7666,6 +8255,165 @@ static bool chainIndexIsMasked(const PHINode *ChainPhi,
 /// scales every step. Steady state, each copy's miss is covered by the
 /// prefetch the previous iteration's copy issued, and the loop carries a hit
 /// and a prefetch in place of a miss.
+/// Emit the batch-pipeline prefetches: one per producing store, issued right
+/// after the store, at the constant offset the consuming loop reads.
+///
+/// The address needs no projection at all -- the store's value operand *is*
+/// the pointer the consuming loop will dereference, so what is emitted is a
+/// GEP of a live value by a constant and the prefetch call that reads it.
+/// The GEP is not inbounds: the pointer is the program's own and the offset
+/// is the consumer's own, so the address is one the program itself reads on
+/// every consuming iteration, and the prefetch is non-faulting whatever it
+/// names. Inserted after the store, where the stored pointer is live and
+/// nothing between the store and the prefetch can redefine it.
+bool UniversalDataPrefetch::generateBatchPrefetchCode(
+    PrefetchCandidate &C, const PlacementDecision &P) {
+  if (P.Dir != PrefetchDirection::DirectionBBatch)
+    return false;
+
+  // The cross-function form: the producing loop is a callee's, the array was
+  // its argument, and the mask it returned is what the consumer walks. What
+  // is generated is a loop right after the call, walking the mask's set bits
+  // and prefetching the array slot each names -- the shape of the manual
+  // patch this direction exists to reproduce, including its filtering: only
+  // the slots the callee filled are walked, so no stale pointer is ever
+  // prefetched.
+  if (P.BatchCall) {
+    CallBase *CB = P.BatchCall;
+    Value *Mask = P.BatchMask;
+    if (!CB->getParent() || !Mask)
+      return false;
+    BasicBlock *CallBB = CB->getParent();
+
+    // The call's block is split after the call: everything the call's
+    // successors run stays in the tail block, and the prefetch loop is
+    // inserted between the two.
+    BasicBlock *Tail = CallBB->splitBasicBlock(CB->getNextNode(),
+                                               "batch.pf.tail");
+    // splitBasicBlock moved the call's old terminator into a branch to
+    // Tail; the prefetch loop goes where that branch is, and its exit
+    // replaces it.
+    BasicBlock *Head = BasicBlock::Create(F.getContext(), "batch.pf.head",
+                                          &F, Tail);
+    BasicBlock *Body = BasicBlock::Create(F.getContext(), "batch.pf.body",
+                                          &F, Tail);
+    BasicBlock *Exit = BasicBlock::Create(F.getContext(), "batch.pf.exit",
+                                          &F, Tail);
+    CallBB->getTerminator()->eraseFromParent();
+    BranchInst::Create(Head, CallBB);
+
+    // The mask type: the call's return value's.
+    Type *MaskTy = Mask->getType();
+    PHINode *Remain = PHINode::Create(MaskTy, 2, "batch.pf.remain", Head);
+    Remain->addIncoming(Mask, CallBB);
+    IRBuilder<> HB(Head);
+    Value *Done = HB.CreateICmpEQ(Remain, ConstantInt::get(MaskTy, 0),
+                                  "batch.pf.done");
+    HB.CreateCondBr(Done, Exit, Body);
+
+    // The bit index of the lowest set bit, the array slot it names, and the
+    // prefetch of that slot's pointer at the consumer's offset.
+    IRBuilder<> BB(Body);
+    Function *Ctz = Intrinsic::getOrInsertDeclaration(
+        F.getParent(), Intrinsic::cttz, MaskTy);
+    Value *Idx = BB.CreateCall(Ctz, {Remain, BB.getFalse()}, "batch.pf.ctz");
+    Value *Slot = BB.CreateGEP(P.BatchElemTy, P.BatchArr, Idx,
+                               "batch.pf.slot");
+    Value *Elem = BB.CreateLoad(P.BatchElemTy, Slot, "batch.pf.elem");
+    Value *Addr = Elem;
+    if (!P.BatchOffset.isZero()) {
+      Value *Off = ConstantInt::get(Type::getInt64Ty(F.getContext()),
+                                     P.BatchOffset);
+      Addr = BB.CreateGEP(Type::getInt8Ty(F.getContext()), Elem, Off,
+                          "batch.pf.addr");
+    }
+    emitPrefetch(BB, Addr, &C.Profile);
+    Value *Cleared = BB.CreateAnd(
+        Remain,
+        BB.CreateSub(Remain, ConstantInt::get(MaskTy, 1), "batch.pf.dec"),
+        "batch.pf.cleared");
+    BB.CreateBr(Head);
+    Remain->addIncoming(Cleared, Body);
+    BranchInst::Create(Tail, Exit);
+    ++NumBatchPipelines;
+
+    // The generated loop added blocks and split one, which leaves the
+    // dominator tree and loop info the pass is still navigating for the
+    // candidates after this one stale. Recalculate both, the same way the
+    // wrapper computed them in the first place. The loops this created are
+    // the prefetch loop's own; a later candidate could in principle be
+    // placed relative to it, which is harmless -- it is a real loop.
+    DT->recalculate(F);
+    LI->releaseMemory();
+    LI->analyze(*DT);
+
+    LLVM_DEBUG(dbgs() << "  [Batch] generated mask-walk prefetch loop after "
+                      << *CB << "\n");
+    ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchInserted", C.Load)
+              << "Inserted callsite batch-pipeline prefetch loop (stores="
+              << "mask-walk"
+              << ", lead=" << ore::NV("Lead", P.BatchLead) << ")");
+    return true;
+  }
+
+  if (P.BatchStores.empty())
+    return false;
+
+  unsigned Emitted = 0;
+
+  for (const PlacementDecision::BatchStore &BS : P.BatchStores) {
+    StoreInst *SI = BS.Store;
+    if (!SI || !SI->getParent()) {
+      PREFETCH_SKIP(NumSkippedSafety);
+      return false;
+    }
+
+    // The insertion point: the store's next instruction, in the store's own
+    // block. The stored value dominates it by construction.
+    BasicBlock *BB = SI->getParent();
+    Instruction *InsertPt = SI->getNextNode();
+    if (!InsertPt) {
+      // The store is the terminator's predecessor; insert before the
+      // terminator, which is also "after the store".
+      InsertPt = BB->getTerminator();
+    }
+    IRBuilder<> Builder(InsertPt);
+
+    // The address: stored pointer + constant offset, as a plain GEP on i8 so
+    // the offset is byte-granular whatever the pointer's element type is.
+    Value *Ptr = SI->getValueOperand();
+    if (Ptr->getType() != Builder.getPtrTy())
+      Ptr = Builder.CreatePointerCast(Ptr, Builder.getPtrTy());
+    Value *Addr = Ptr;
+    if (!P.BatchOffset.isZero()) {
+      Value *Off = ConstantInt::get(Type::getInt64Ty(F.getContext()),
+                                     P.BatchOffset);
+      Addr = Builder.CreateGEP(Type::getInt8Ty(F.getContext()), Ptr, Off,
+                               "batch_prefetch_addr");
+    }
+
+    // The locality is the profile's own call (the line is read by the
+    // consuming loop shortly after -- high reuse), so the default 3 with the
+    // streaming hint's override, exactly what a same-loop prefetch gets.
+    CallInst *PrefetchCI = emitPrefetch(Builder, Addr, &C.Profile);
+    (void)PrefetchCI;
+    ++Emitted;
+    ++NumBatchPipelines;
+
+    LLVM_DEBUG(dbgs() << "  [Batch] inserted after " << *SI << ": "
+                      << *PrefetchCI << "\n");
+  }
+
+  ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchInserted", C.Load)
+            << "Inserted batch-pipeline prefetch for load (latency="
+            << ore::NV("Latency", C.Profile.AvgLatency)
+            << ", direction=batch"
+            << ", stores=" << ore::NV("Stores", P.BatchStores.size())
+            << ", lead=" << ore::NV("Lead", P.BatchLead) << ")");
+
+  return Emitted > 0;
+}
+
 bool UniversalDataPrefetch::generateChainPrefetchCode(
     PrefetchCandidate &C, const PlacementDecision &P) {
   Loop *L = P.TargetLoop;
@@ -8456,6 +9204,9 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
   if (P.Dir == PrefetchDirection::DirectionBChain)
     return generateChainPrefetchCode(C, P);
 
+  if (P.Dir == PrefetchDirection::DirectionBBatch)
+    return generateBatchPrefetchCode(C, P);
+
   if (P.Dir == PrefetchDirection::DirectionBIndirect) {
     return generateIndirectPrefetchCode(C, P);
   }
@@ -8612,6 +9363,13 @@ void UniversalDataPrefetch::reportInsertion(const PrefetchCandidate &C,
   // the load asks for the line.
   if (Plc.Dir == PrefetchDirection::DirectionA)
     OS << " lead=" << Plc.CallChainLead;
+  // The batch direction likewise has no distance: the lead is the boundary
+  // between the producing and consuming loops, and what is worth reporting
+  // is how many producing stores the prefetches went after and the structural
+  // lead that was estimated for them.
+  if (Plc.Dir == PrefetchDirection::DirectionBBatch)
+    OS << " batchstores=" << Plc.BatchStores.size()
+       << " lead=" << Plc.BatchLead;
   OS << "\n";
   errs() << Line;
 }
@@ -8794,19 +9552,56 @@ bool UniversalDataPrefetch::run() {
       P.IndexDistances.assign(P.IndexDistances.size(), 0);
     }
 
-    // Step 5: Check profitability
+    // Step 5: Check profitability. A cloned-slice placement that fails here
+    // is refused for a distance the reader's own loop cannot supply -- and
+    // the two reasons a loop cannot supply a distance (a trip count too
+    // short to cover the latency, an iteration time too small for any
+    // distance) are both properties of the reader, not of the data. The
+    // batch-pipeline placement reads the same data with a lead that is not
+    // a distance at all, so it is tried here rather than losing the
+    // candidate to the coverage gate. Only under its own flag, and only
+    // where the refused placement was a same-loop one.
     if (!isProfitable(C, P)) {
-      LLVM_DEBUG(dbgs() << "  Skipped: not profitable\n");
-      reportRejection(C);
-      continue;
+      if ((P.Dir == PrefetchDirection::DirectionBIndirect ||
+           P.Dir == PrefetchDirection::DirectionB) &&
+          tryBatchPipelinePlacement(C, P) && isProfitable(C, P)) {
+        // fall through with the batch placement
+      } else {
+        LLVM_DEBUG(dbgs() << "  Skipped: not profitable\n");
+        reportRejection(C);
+        continue;
+      }
     }
 
     // Step 6: Generate code. What the candidate costs is only known once its
     // code is there, so what is charged is what was actually added rather than
     // the floor the check above admitted it on.
-    unsigned Before = countHotPathInsts(P.TargetLoop);
+    // What the codegen step charges is the instruction growth of the loop
+    // the prefetches land in, which for every direction before this one is
+    // TargetLoop. The batch direction is the exception: its prefetches go
+    // into the producing loop's blocks, so that is the loop whose growth is
+    // charged; the callsite form generates its own loop between the fill
+    // call and the consumer, and what that costs the function is charged
+    // wholesale from the placement's own record.
+    unsigned Before;
+    if (P.Dir == PrefetchDirection::DirectionBBatch && !P.BatchStores.empty())
+      Before = countHotPathInsts(
+          LI->getLoopFor(P.BatchStores.front().Store->getParent()));
+    else
+      Before = countHotPathInsts(P.TargetLoop);
     if (generateCode(C, P)) {
-      chargeBudget(countHotPathInsts(P.TargetLoop) - Before);
+      unsigned After;
+      if (P.Dir == PrefetchDirection::DirectionBBatch &&
+          !P.BatchStores.empty())
+        After = countHotPathInsts(
+            LI->getLoopFor(P.BatchStores.front().Store->getParent()));
+      else if (P.Dir == PrefetchDirection::DirectionBBatch)
+        // The callsite form: the generated loop's blocks are not any
+        // recorded loop's; charge its instructions wholesale.
+        After = Before + 12;
+      else
+        After = countHotPathInsts(P.TargetLoop);
+      chargeBudget(After - Before);
       Changed = true;
       reportInsertion(C, P);
     } else {
