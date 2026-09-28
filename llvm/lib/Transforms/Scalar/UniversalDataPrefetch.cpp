@@ -30,6 +30,8 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/CodeMetrics.h"
 #include "llvm/Analysis/LazyBlockFrequencyInfo.h"
@@ -42,6 +44,7 @@
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
@@ -1504,8 +1507,10 @@ public:
                         BlockFrequencyInfo *BFI,
                         DominatorTree *DT, LoopInfo *LI,
                         ScalarEvolution *SE, const TargetTransformInfo *TTI,
-                        OptimizationRemarkEmitter *ORE)
-      : F(F), AA(AA), BFI(BFI), DT(DT), LI(LI), SE(SE), TTI(TTI), ORE(ORE) {}
+                        OptimizationRemarkEmitter *ORE,
+                        std::function<TargetLibraryInfo &(Function &)> GetTLI)
+      : F(F), AA(AA), BFI(BFI), DT(DT), LI(LI), SE(SE), TTI(TTI), ORE(ORE),
+        GetTLI(GetTLI) {}
 
   bool run();
 
@@ -1552,6 +1557,7 @@ private:
   ScalarEvolution *SE;
   const TargetTransformInfo *TTI;
   OptimizationRemarkEmitter *ORE;
+  std::function<TargetLibraryInfo &(Function &)> GetTLI;
 
   // DT and LI above describe the function being transformed. Deciding whether a
   // PHI in a callee's address slice is one a loop carries needs the callee's
@@ -1562,11 +1568,15 @@ private:
     LoopInfo LI;
     PostDominatorTree PDT;
     bool PDTComputed = false;
+    std::unique_ptr<AssumptionCache> AC;
+    std::unique_ptr<BasicAAResult> BAA;
+    std::unique_ptr<AAResults> AA;
   };
   DenseMap<Function *, std::unique_ptr<CalleeAnalyses>> CalleeAnalysisCache;
   LoopInfo &getCalleeLoopInfo(Function *Callee);
   PostDominatorTree &getCalleePDT(Function *Callee);
   DominatorTree &getCalleeDT(Function *Callee);
+  AAResults &getCalleeAA(Function *Callee);
 
   // Module-level cached info. An LTO link runs one backend per thread, each
   // over a module of its own, so the scan is per thread as well.
@@ -1898,12 +1908,102 @@ static const SCEV *findIVLastValueSCEV(Loop *L, PHINode *IV,
   return Last;
 }
 
+/// The last value \p IV takes, read off the tests that guard the latch.
+///
+/// The two routes above each need the exit condition to sit somewhere
+/// specific: on the latch's own branch, or in a shape SCEV can turn into a
+/// backedge-taken count. A search loop whose level tests were tail merged
+/// into the blocks that feed the latch has neither -- the latch branch is
+/// unconditional, and the exits taken when the search finds what it wanted
+/// are decided by loaded data -- yet the tests still say where the level
+/// stops. Every predecessor of the latch branches on a comparison of the
+/// induction variable with a constant and leaves the loop on the arm that
+/// answers it, so the backedge runs only while the variable is still clear
+/// of that constant, and the iteration that leaves is the one that reached
+/// it: the constant is the last value the variable takes.
+///
+/// The comparison must name the PHI itself and not the value it hands to the
+/// next iteration, and the constant must be an integer, so what comes back
+/// needs no hoisting and no expansion. Exits the body takes on its own, away
+/// from the latch, do not disturb the claim: they leave with the variable
+/// wherever it stood, still on the near side of the constant.
+static const SCEV *findIVLastValueFromExitTests(Loop *L, PHINode *IV,
+                                                ScalarEvolution &SE) {
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!Latch)
+    return nullptr;
+
+  const SCEV *Last = nullptr;
+  for (BasicBlock *Pred : predecessors(Latch)) {
+    // A predecessor outside the loop has not run the body's tests, and what
+    // its branch reads says nothing about where the induction variable stops.
+    if (!L->contains(Pred))
+      return nullptr;
+    auto *BI = dyn_cast<BranchInst>(Pred->getTerminator());
+    if (!BI || BI->isUnconditional())
+      return nullptr;
+
+    // The arm that stays with the latch, and the one that leaves. A branch
+    // whose other arm also stays inside says nothing about the stop.
+    unsigned LatchArm = BI->getSuccessor(0) == Latch ? 0 : 1;
+    if (L->contains(BI->getSuccessor(1 - LatchArm)))
+      return nullptr;
+
+    // `eq` with the latch on the false arm, or `ne` with it on the true arm:
+    // either way the backedge is taken only while the variable is still
+    // clear of the constant. Any other predicate, or the arms the other way
+    // round, continues on an answer this cannot read a stop out of.
+    auto *Cmp = dyn_cast<ICmpInst>(BI->getCondition());
+    if (!Cmp)
+      return nullptr;
+    bool LatchOnTrue = LatchArm == 0;
+    if (Cmp->getPredicate() == ICmpInst::ICMP_EQ) {
+      if (LatchOnTrue)
+        return nullptr;
+    } else if (Cmp->getPredicate() == ICmpInst::ICMP_NE) {
+      if (!LatchOnTrue)
+        return nullptr;
+    } else {
+      return nullptr;
+    }
+
+    // The comparison must be of the induction variable itself. A test of the
+    // stepped value answers for a value the header never ran with, and a
+    // bound for anything but the variable the slice is built on is not this
+    // variable's bound at all.
+    Value *Other = nullptr;
+    if (Cmp->getOperand(0) == IV)
+      Other = Cmp->getOperand(1);
+    else if (Cmp->getOperand(1) == IV)
+      Other = Cmp->getOperand(0);
+    if (!Other)
+      return nullptr;
+
+    auto *K = dyn_cast<ConstantInt>(Other);
+    if (!K)
+      return nullptr;
+    // Every path into the latch must clear the same constant, or there is no
+    // single place the variable stops.
+    const SCEV *KS = SE.getSCEV(K);
+    if (Last && Last != KS)
+      return nullptr;
+    Last = KS;
+  }
+  if (!Last)
+    return nullptr;
+  LLVM_DEBUG(dbgs() << "  [IVBOUND] Last value from latch-guard tests: "
+                    << *Last << "\n");
+  return Last;
+}
+
 /// Which route, if any, yields a bound for \p IV -- the value its advanced copy
 /// is clamped against before the cloned slice dereferences it.
 enum class IVBoundRoute {
   Latch, ///< The loop's own end value, in \p EndVal. Where \p IV stops.
-  BTC,   ///< \p IV's recurrence at the backedge-taken count, in \p LastVal.
-         ///< The last value \p IV takes, which is one step nearer.
+  BTC,   ///< \p IV's recurrence at the backedge-taken count, in \p LastVal,
+         ///< or where no count can be computed, the constant the latch's
+         ///< guard tests keep \p IV clear of. Either way the last value \p IV
+         ///< takes, which is one step nearer than where it stops.
   None,  ///< Neither. A cloned index load cannot be bounded and must not run.
 };
 
@@ -1936,6 +2036,11 @@ static IVBoundRoute classifyIVBound(Loop *L, PHINode *IV, ScalarEvolution &SE,
     return IVBoundRoute::Latch;
 
   if ((LastVal = findIVLastValueSCEV(L, IV, SE, Exp)))
+    return IVBoundRoute::BTC;
+  // Last, the tests that guard the latch. Only after both routes above have
+  // failed, so nothing changes for the loops they answer for; it is the
+  // last-resort witness for a loop whose exit condition they cannot reach.
+  if (LastVal = findIVLastValueFromExitTests(L, IV,SE))
     return IVBoundRoute::BTC;
 
   return IVBoundRoute::None;
@@ -2108,6 +2213,34 @@ static unsigned calleeBodyCost(const CallBase *CB) {
   return Insts > 2 ? Insts - 2 : 0;
 }
 
+/// Whether a type can be named to the cost question. The target answers in
+/// machine value types, legalizing every type the question touches into one,
+/// and a type no register can hold -- an aggregate, which IR still lets a
+/// select or a load produce as a first-class value, or one of the
+/// bookkeeping types -- aborts the legalization rather than fails the
+/// question, taking the compiler down with it. Pointers, and vectors of
+/// them, the target lowers itself; void is an answer the machine gives.
+static bool isCostableType(Type *Ty) {
+  return !(Ty->isAggregateType() || Ty->isTokenTy() || Ty->isLabelTy() ||
+           Ty->isMetadataTy() || Ty->isFunctionTy() || Ty->isTargetExtTy());
+}
+
+/// Whether the target can be asked what the instruction costs: its own type
+/// and the type of everything it touches have to be nameable. A call's
+/// callee operand is the function it names, which the costing never asks
+/// about, so it alone is let through.
+static bool isCostableInstruction(const Instruction &I) {
+  const Value *Callee = nullptr;
+  if (auto *CB = dyn_cast<CallBase>(&I))
+    Callee = CB->getCalledOperand();
+  if (!isCostableType(I.getType()))
+    return false;
+  for (const Value *Op : I.operands())
+    if (Op != Callee && !isCostableType(Op->getType()))
+      return false;
+  return true;
+}
+
 unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
   // What one iteration of L costs to issue, which the distance formula divides
   // the latency by: distance = K * latency / iteration_time, with K
@@ -2136,6 +2269,12 @@ unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
     InstructionCost BlockCost = 0;
     for (Instruction &I : *BB) {
       if (I.isDebugOrPseudoInst())
+        continue;
+      // An Instruction whose types the target cannot be asked about is left
+      // out of the estimate: it costs something, but the something cannot be
+      // had without asking, and one instruction more or less does not move
+      // the distance the estimate is feeding.
+      if (!isCostableInstruction(I))
         continue;
       BlockCost += TTI->getInstructionCost(&I, TTI::TCK_RecipThroughput);
       if (auto *CB = dyn_cast<CallBase>(&I))
@@ -6150,6 +6289,8 @@ unsigned UniversalDataPrefetch::computeSliceCostTTI(
   // Compute total throughput cost (cycles) of cloned instructions using TTI
   unsigned TotalCost = 1; // +1 for prefetch instruction itself
   for (Instruction *I : Slice) {
+    if (!isCostableInstruction(*I))
+      continue;
     auto Cost = TTI->getInstructionCost(I, TTI::TCK_RecipThroughput);
     if (Cost.isValid()) {
       auto V = Cost.getValue();
@@ -8285,6 +8426,7 @@ public:
     AU.addRequiredID(LoopSimplifyID);
     AU.addRequired<OptimizationRemarkEmitterWrapperPass>();
     AU.addRequired<ScalarEvolutionWrapperPass>();
+    AU.addRequired<TargetLibraryInfoWrapperPass>();
     AU.addRequired<TargetTransformInfoWrapperPass>();
   }
 
@@ -8305,7 +8447,14 @@ public:
     auto *TTI = &getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
     auto *ORE = &getAnalysis<OptimizationRemarkEmitterWrapperPass>().getORE();
 
-    UniversalDataPrefetch Impl(F, AA, BFI, DT, LI, SE, TTI, ORE);
+    // AA answers for any function this pass is not running on are built from
+    // the analyses of that function, and the library info is one of them: an
+    // immutable pass hads it out for whicheve function is asked after.
+    auto GetTLI = [this](Function &G) -> TargetLibraryInfo &{
+      return getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(G);
+    };
+
+    UniversalDataPrefetch Impl(F, AA, BFI, DT, LI, SE, TTI, ORE, GetTLI);
     return Impl.run();
   }
 };
@@ -8355,6 +8504,7 @@ INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(LoopSimplify)
 INITIALIZE_PASS_DEPENDENCY(OptimizationRemarkEmitterWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(TargetLibraryInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
 INITIALIZE_PASS_END(UniversalDataPrefetchLegacyPass,
                     "universal-data-prefetch",
@@ -8378,7 +8528,13 @@ UniversalDataPrefetchPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto &TTI = AM.getResult<TargetIRAnalysis>(F);
   auto &ORE = AM.getResult<OptimizationRemarkEmitterAnalysis>(F);
 
-  UniversalDataPrefetch Impl(F, &AA, &BFI, &DT, &LI, &SE, &TTI, &ORE);
+  // Library info on demand for whichever function a callee query names -- the
+  // analysis is a pure function of the function and its module's triple.
+  auto GetTLI = [&AM](Function &G) -> TargetLibraryInfo & {
+    return AM.getResult<TargetLibraryAnalysis>(G);
+  };
+
+  UniversalDataPrefetch Impl(F, &AA, &BFI, &DT, &LI, &SE, &TTI, &ORE, GetTLI);
   bool Changed = Impl.run();
 
   if (!Changed)
