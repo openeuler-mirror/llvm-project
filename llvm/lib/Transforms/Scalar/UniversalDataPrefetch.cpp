@@ -1919,14 +1919,20 @@ static const SCEV *findIVLastValueSCEV(Loop *L, PHINode *IV,
 /// stops. Every predecessor of the latch branches on a comparison of the
 /// induction variable with a constant and leaves the loop on the arm that
 /// answers it, so the backedge runs only while the variable is still clear
-/// of that constant, and the iteration that leaves is the one that reached
-/// it: the constant is the last value the variable takes.
+/// of that constant. Provided the variable arrives at the constant -- it
+/// starts on the near side and its step lands on it, as a counter stepping
+/// by one from below does -- the iteration that leaves is the one that
+/// reached it, and the constant is the last value the variable takes.
+///
+/// That proviso is not checked here. A variable that starts past the
+/// constant, or steps over it, never meets the test, and the clamp built from
+/// what this returns holds it to a value it never takes.
 ///
 /// The comparison must name the PHI itself and not the value it hands to the
 /// next iteration, and the constant must be an integer, so what comes back
 /// needs no hoisting and no expansion. Exits the body takes on its own, away
-/// from the latch, do not disturb the claim: they leave with the variable
-/// wherever it stood, still on the near side of the constant.
+/// from the latch, do not disturb the claim, under the same proviso: they
+/// leave with the variable wherever it stood, short of the constant.
 static const SCEV *findIVLastValueFromExitTests(Loop *L, PHINode *IV,
                                                 ScalarEvolution &SE) {
   BasicBlock *Latch = L->getLoopLatch();
@@ -3507,7 +3513,10 @@ PostDominatorTree &UniversalDataPrefetch::getCalleePDT(Function *Callee) {
 // received was built for the function being transformed, and asking it about
 // the callee's instructions asserts inside BasicAA, which answers with the
 // dominator tree of the function it was built for and has no node for another
-// function's block. An AA built for the callee answers the same question
+// function's block. Without assertions it does not stop there: the tree looks
+// the block up by its number, and a callee block's number names some caller
+// block's node, or none, so dominance -- and with it the alias answer -- is
+// silently wrong. An AA built for the callee answers the same question
 // soundly: every analysis it rests on -- dominator tree, assumption cache,
 // target library info -- describes the callee.
 AAResults &UniversalDataPrefetch::getCalleeAA(Function *Callee) {
@@ -4535,11 +4544,14 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     // if the call is made on every iteration that goes around: a call behind
     // a test in the loop -- `if (p) get(p)` -- is made only where the test
     // says the argument is good, and the clone runs where it says nothing.
-    // Dominating the latch is the question, and not must-execute: that one
-    // also asks every instruction before the call to be sure to return, and
-    // the call is one of them, so a callee with no `willreturn` -- almost all
-    // of them before function-attrs has run over the module -- was refused on
-    // a loop where nothing is conditional at all.
+    // Dominating the latch is the question, and not must-execute. That one
+    // asks SimpleLoopSafetyInfo, which for a call in the header requires the
+    // whole header -- the call included, and whatever follows it -- to be
+    // sure to return unless the call is the first instruction after the
+    // PHIs, and for a call anywhere else requires it of every block in the
+    // loop. A callee function-attrs could not prove `willreturn` for -- one
+    // with a loop it cannot bound, or any callee in the lit suite -- was
+    // refused on a loop where nothing is conditional at all.
     BasicBlock *Latch = L->getLoopLatch();
     if (!Latch || !DT->dominates(C.CallSite->getParent(), Latch)) {
       LLVM_DEBUG(dbgs() << "  [PartialInline] Call site not made on every "
