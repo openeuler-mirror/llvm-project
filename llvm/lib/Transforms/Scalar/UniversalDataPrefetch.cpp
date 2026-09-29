@@ -2213,32 +2213,30 @@ static unsigned calleeBodyCost(const CallBase *CB) {
   return Insts > 2 ? Insts - 2 : 0;
 }
 
-/// Whether a type can be named to the cost question. The target answers in
-/// machine value types, legalizing every type the question touches into one,
-/// and a type no register can hold -- an aggregate, which IR still lets a
-/// select or a load produce as a first-class value, or one of the
-/// bookkeeping types -- aborts the legalization rather than fails the
-/// question, taking the compiler down with it. Pointers, and vectors of
-/// them, the target lowers itself; void is an answer the machine gives.
-static bool isCostableType(Type *Ty) {
-  return !(Ty->isAggregateType() || Ty->isTokenTy() || Ty->isLabelTy() ||
-           Ty->isMetadataTy() || Ty->isFunctionTy() || Ty->isTargetExtTy());
-}
-
-/// Whether the target can be asked what the instruction costs: its own type
-/// and the type of everything it touches have to be nameable. A call's
-/// callee operand is the function it names, which the costing never asks
-/// about, so it alone is let through.
+/// Whether the target can be asked what the instruction costs.
+///
+/// Some cost questions legalize the types they touch into machine value types,
+/// and an aggregate has none: MVT::getVT ends in llvm_unreachable for a struct
+/// or an array rather than failing the question. Of the instructions whose cost
+/// legalizes a type, IR lets only a load, a store, a select and an intrinsic
+/// call touch a first-class aggregate -- arithmetic, comparisons, casts and
+/// vector operations are not defined on one -- so those four are the ones
+/// asked about.
+///
+/// Everything else is costed as it stands. An ordinary call is priced from its
+/// argument count and a branch by getCFInstrCost, neither legalizing a type, so
+/// a call returning a struct keeps both its own cost and its callee's body, and
+/// a branch -- whose successors are operands of label type -- keeps its one.
+/// Each intrinsic touching an aggregate is refused rather than proved safe: a
+/// single instruction with no body behind it, which one more or less does not
+/// move the distance.
 static bool isCostableInstruction(const Instruction &I) {
-  const Value *Callee = nullptr;
-  if (auto *CB = dyn_cast<CallBase>(&I))
-    Callee = CB->getCalledOperand();
-  if (!isCostableType(I.getType()))
-    return false;
-  for (const Value *Op : I.operands())
-    if (Op != Callee && !isCostableType(Op->getType()))
-      return false;
-  return true;
+  if (!isa<LoadInst, StoreInst, SelectInst, IntrinsicInst>(I))
+    return true;
+  auto IsAggregate = [](const Value *V) {
+    return V->getType()->isAggregateType();
+  };
+  return !IsAggregate(&I) && none_of(I.operands(), IsAggregate);
 }
 
 unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
@@ -2270,10 +2268,10 @@ unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
     for (Instruction &I : *BB) {
       if (I.isDebugOrPseudoInst())
         continue;
-      // An instruction whose types the target cannot be asked about is left
-      // out of the estimate: it costs something, but the something cannot be
-      // had without asking, and one instruction more or less does not move
-      // the distance the estimate is feeding.
+      // An aggregate the target cannot be asked about is left out of the
+      // estimate: it costs something, but the something cannot be had without
+      // asking. Only a load, store, select or intrinsic is ever left out, and
+      // one instruction more or less does not move the distance.
       if (!isCostableInstruction(I))
         continue;
       BlockCost += TTI->getInstructionCost(&I, TTI::TCK_RecipThroughput);
