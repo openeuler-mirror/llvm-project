@@ -65,6 +65,7 @@
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -149,6 +150,29 @@ static cl::opt<bool> PrefetchCallChainHonestLead(
              "with lead time that did not exist and were not earning it back. "
              "omnetpp remains unmeasured; its group was too noisy to say "
              "anything."));
+
+// How to run a slice load that no object bounds. The default keeps every SVE
+// target byte-identical: the branch is tried only where the target carries no
+// non-faulting instruction at all, never as a per-load substitute on one that
+// does. -prefetch-use-non-faulting-loads=false on an SVE target therefore
+// leaves such a load with neither mechanism under `auto`; `branch` is the way
+// to get the branch there.
+enum class UnsafeLoadMechanism { Auto, NonFaulting, Branch };
+static cl::opt<UnsafeLoadMechanism> PrefetchUnsafeLoadMechanism(
+    "prefetch-unsafe-load-mechanism", cl::Hidden,
+    cl::init(UnsafeLoadMechanism::Auto),
+    cl::desc("How the cloned slice reads a load whose address no object "
+             "bounds"),
+    cl::values(
+        clEnumValN(UnsafeLoadMechanism::Auto, "auto",
+                   "The bypass branch on targets with no non-faulting load; "
+                   "the non-faulting load where the target has one."),
+        clEnumValN(UnsafeLoadMechanism::NonFaulting, "nonfaulting",
+                   "The non-faulting load only."),
+        clEnumValN(UnsafeLoadMechanism::Branch, "branch",
+                   "The bypass branch wherever the source's own null test "
+                   "makes it sound, the non-faulting load elsewhere; for A/B "
+                   "against the non-faulting load.")));
 
 static cl::opt<bool> PrefetchUseNonFaultingLoads(
     "prefetch-use-non-faulting-loads", cl::init(true), cl::Hidden,
@@ -1132,6 +1156,8 @@ STATISTIC(NumPrefetchesDirA, "Prefetches inserted (Direction A, call-chain)");
 STATISTIC(NumPartialInlined, "Partial inlining performed");
 STATISTIC(NumRingBuffersUsed, "Ring buffers used for two-level indirect");
 STATISTIC(NumChainPipelines, "Chain-slot prefetches inserted (one-step copy)");
+STATISTIC(NumGuardedLoadBranches,
+          "Slice load read inside a copy of the source's own null test");
 STATISTIC(NumSkippedChainCover,
           "Chain candidates whose step a single iteration cannot cover");
 STATISTIC(NumSkippedChainRead,
@@ -1365,6 +1391,14 @@ struct IndirectAccessInfo {
   /// object to point at; this needs neither.
   SmallPtrSet<const Instruction *, 2> NonFaultingLoads;
 
+  /// Slice loads the source itself null-tests before reading, mapped to the
+  /// value the test compares against null. The clone re-runs a copy of that
+  /// test on its own iteration of the tested value and reads the load as an
+  /// ordinary load inside the region the copy admits, which needs no object
+  /// and no non-faulting instruction. One guard per slice: a second would
+  /// need a nested region or a conjunction.
+  DenseMap<const Instruction *, Value *> GuardedLoads;
+
   /// Whether the analysis succeeded.
   bool Valid = false;
 };
@@ -1514,6 +1548,9 @@ public:
 
   bool run();
 
+  /// Whether run() changed the CFG, rather than only adding instructions.
+  bool changedCFG() const { return ChangedCFG; }
+
   /// Name, under -prefetch-verbose-dump, the load a prefetch was just placed
   /// for and the profile figures it was admitted on.
   ///
@@ -1591,6 +1628,10 @@ private:
   // per-function state and needs no resetting.
   SmallPtrSet<const Instruction *, 8> EmittedFFR;
 
+  // Whether a guarded slice load split a block, which the new pass manager
+  // must not be told preserved the CFG.
+  bool ChangedCFG = false;
+
   // --- Phase 0: Precompute ---
   void precomputeDelinquentInfo();
 
@@ -1625,6 +1666,8 @@ private:
                         DenseMap<Value *, Value *> &VMap, IRBuilder<> &Builder,
                         StringRef Suffix);
   bool canUseNonFaultingLoad(const LoadInst *LI) const;
+  bool targetHasNonFaultingLoads() const;
+  bool preferBypassBranch() const;
 
   // --- Step 5: Profitability ---
   bool isProfitable(const PrefetchCandidate &C, const PlacementDecision &P);
@@ -1853,26 +1896,104 @@ static std::optional<Loop::LoopBounds> findLoopBounds(Loop *L,
 // prefetch: it addresses a load the clone really performs. Two i64 induction
 // variables of one loop can run over entirely different ranges, so agreeing in
 // type settles nothing; the question is which PHI the bound was derived for.
-static Value *findIVEndValue(Loop *L, PHINode *IV, ScalarEvolution &SE) {
+//
+// Where the returned value stands relative to the last value the body runs at
+// depends on what the exit comparison tests, and a caller that walks it back a
+// step needs to know which case it has:
+//
+// - A comparison on the stepped value -- the latch condition of a rotated
+//   loop, `icmp slt i.next, n` -- stops one past the last body value: the
+//   iteration whose step produced it exits without the body using it.
+//
+// - A comparison on the induction variable itself -- an unrotated latch, or an
+//   exit branch in a block that dominates the latch, `icmp eq %level, 0` --
+//   runs on a value the body is using. The loop leaves on the first value that
+//   fails the test, which is the returned value or, for a step that does not
+//   land on it, a value further on; either way nothing between the start and
+//   the returned value is skipped. Loads that run before that branch therefore
+//   run at the returned value, and walking it back a step only loses reach.
+//
+// \p TestsSteppedValue and \p Cmp report the case and the comparison. A caller
+// that leaves them null gets the end value alone.
+static Value *findIVEndValue(Loop *L, PHINode *IV, ScalarEvolution &SE,
+                             const DominatorTree &DT,
+                             bool *TestsSteppedValue = nullptr,
+                             ICmpInst **Cmp = nullptr) {
+  auto Report = [&](bool Stepped, ICmpInst *C) {
+    if (TestsSteppedValue)
+      *TestsSteppedValue = Stepped;
+    if (Cmp)
+      *Cmp = C;
+  };
+
   // Asking Loop::LoopBounds::getBounds here rather than findLoopBounds: the
   // latch's induction variable has just been found, and findLoopBounds would
   // only find it a second time to ask getBounds the very same question.
   if (findInductionVariable(L, SE) == IV)
-    if (auto LB = Loop::LoopBounds::getBounds(*L, *IV, SE))
+    if (auto LB = Loop::LoopBounds::getBounds(*L, *IV, SE)) {
+      // getBounds reads its final value off the latch comparison, from either
+      // operand that is the induction variable or its step.
+      if (ICmpInst *LCmp = L->getLatchCmpInst())
+        Report(LCmp->getOperand(0) != IV && LCmp->getOperand(1) != IV, LCmp);
       return &LB->getFinalIVValue();
+    }
 
   BasicBlock *Latch = L->getLoopLatch();
-  ICmpInst *Cmp = L->getLatchCmpInst();
-  if (!Latch || !Cmp || IV->getBasicBlockIndex(Latch) < 0)
+  ICmpInst *LatchCmp = L->getLatchCmpInst();
+  if (Latch && LatchCmp && IV->getBasicBlockIndex(Latch) >= 0) {
+    Value *Next = IV->getIncomingValueForBlock(Latch);
+    Value *Op0 = LatchCmp->getOperand(0), *Op1 = LatchCmp->getOperand(1);
+    if (Op0 == IV || Op0 == Next) {
+      Report(Op0 == Next, LatchCmp);
+      return Op1;
+    }
+    if (Op1 == IV || Op1 == Next) {
+      Report(Op1 == Next, LatchCmp);
+      return Op0;
+    }
+    return nullptr;
+  }
+  if (!Latch)
     return nullptr;
 
-  Value *Next = IV->getIncomingValueForBlock(Latch);
-  Value *Op0 = Cmp->getOperand(0), *Op1 = Cmp->getOperand(1);
-  if (Op0 == IV || Op0 == Next)
-    return Op1;
-  if (Op1 == IV || Op1 == Next)
-    return Op0;
-  return nullptr;
+  // The latch has no comparison to read -- its branch is unconditional, the
+  // test having been left in the body. A test the latch cannot be reached
+  // without passing still bounds every iteration that goes around: an exiting
+  // block that dominates the latch, branching out on `IV == End` or staying on
+  // `IV != End`, with End the same at every iteration. Every such test must
+  // agree on End, or there is no one place the variable stops. Tests that do
+  // not dominate the latch are tail-merged arms, which
+  // findIVLastValueFromExitTests reads with its own checks.
+  SmallVector<BasicBlock *, 4> Exiting;
+  L->getExitingBlocks(Exiting);
+  Value *End = nullptr;
+  ICmpInst *EndCmp = nullptr;
+  for (BasicBlock *BB : Exiting) {
+    auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!BI || !BI->isConditional())
+      continue;
+    auto *ExitCmp = dyn_cast<ICmpInst>(BI->getCondition());
+    if (!ExitCmp)
+      continue;
+    Value *Op0 = ExitCmp->getOperand(0), *Op1 = ExitCmp->getOperand(1);
+    if (Op0 != IV && Op1 != IV)
+      continue;
+    Value *Other = Op0 == IV ? Op1 : Op0;
+    bool ExitOnTrue = !L->contains(BI->getSuccessor(0));
+    bool Stops =
+        (ExitCmp->getPredicate() == ICmpInst::ICMP_EQ && ExitOnTrue) ||
+        (ExitCmp->getPredicate() == ICmpInst::ICMP_NE && !ExitOnTrue);
+    if (!Stops || !L->isLoopInvariant(Other) ||
+        !DT.dominates(BB, Latch))
+      continue;
+    if (End && End != Other)
+      return nullptr;
+    End = Other;
+    EndCmp = ExitCmp;
+  }
+  if (End)
+    Report(false, EndCmp);
+  return End;
 }
 
 /// The last value \p IV takes: its own recurrence evaluated at the
@@ -2033,12 +2154,14 @@ enum class IVBoundRoute {
 /// by one step is wrong data rather than a missed prefetch. Such a caller must
 /// ask findIVLastValueSCEV directly and must not be routed through here.
 static IVBoundRoute classifyIVBound(Loop *L, PHINode *IV, ScalarEvolution &SE,
-                                    SCEVExpander &Exp, Value *&EndVal,
-                                    const SCEV *&LastVal) {
+                                    const DominatorTree &DT, SCEVExpander &Exp,
+                                    Value *&EndVal, const SCEV *&LastVal,
+                                    bool *TestsSteppedValue = nullptr,
+                                    ICmpInst **Cmp = nullptr) {
   EndVal = nullptr;
   LastVal = nullptr;
 
-  if ((EndVal = findIVEndValue(L, IV, SE)))
+  if ((EndVal = findIVEndValue(L, IV, SE, DT, TestsSteppedValue, Cmp)))
     return IVBoundRoute::Latch;
 
   if ((LastVal = findIVLastValueSCEV(L, IV, SE, Exp)))
@@ -5179,6 +5302,73 @@ static bool functionUsesFFR(const Function &F,
   return false;
 }
 
+/// The constant a source's null test compares against: the null pointer, or
+/// the integer zero where the pointer is inttoptr'd from an integer and the
+/// test runs on the integer.
+static bool isNullTestConstant(const Value *V) {
+  if (isa<ConstantPointerNull>(V))
+    return true;
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return CI->isZero();
+  return false;
+}
+
+/// The source's own null test that \p LI runs under: a conditional branch in
+/// \p L, dominating the load, that compares against null a value \p LI's
+/// address is built from by GEPs and casts alone, and whose non-null arm
+/// dominates the load. \p Tested is set to that value. Null where there is no
+/// such test.
+static BranchInst *findNullGuard(const LoadInst &LI, const DominatorTree &DT,
+                                 const Loop &L, Value *&Tested) {
+  // Everything the load's address is built from without reading memory.
+  SmallPtrSet<const Value *, 8> Chain;
+  const Value *P = LI.getPointerOperand()->stripPointerCasts();
+  for (;;) {
+    Chain.insert(P);
+    if (auto *I2P = dyn_cast<IntToPtrInst>(P)) {
+      P = I2P->getOperand(0)->stripPointerCasts();
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(P)) {
+      P = GEP->getPointerOperand()->stripPointerCasts();
+      continue;
+    }
+    break;
+  }
+
+  const BasicBlock *LoadBB = LI.getParent();
+  for (DomTreeNode *N = DT.getNode(LoadBB)->getIDom(); N; N = N->getIDom()) {
+    BasicBlock *BB = N->getBlock();
+    if (!L.contains(BB))
+      break;
+    auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!Br || !Br->isConditional())
+      continue;
+    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!Cmp)
+      continue;
+    bool IsEq = Cmp->getPredicate() == ICmpInst::ICMP_EQ;
+    bool IsNe = Cmp->getPredicate() == ICmpInst::ICMP_NE;
+    if (!IsEq && !IsNe)
+      continue;
+    Value *Other = nullptr;
+    if (isNullTestConstant(Cmp->getOperand(0)))
+      Other = Cmp->getOperand(1);
+    else if (isNullTestConstant(Cmp->getOperand(1)))
+      Other = Cmp->getOperand(0);
+    if (!Other || !Chain.count(Other))
+      continue;
+    BasicBlock *NonNullArm = IsNe ? Br->getSuccessor(0) : Br->getSuccessor(1);
+    // The edge, not the block: a non-null arm that the null arm also reaches
+    // does not keep the load from running on null.
+    if (!DT.dominates(BasicBlockEdge(BB, NonNullArm), LoadBB))
+      continue;
+    Tested = Other;
+    return Br;
+  }
+  return nullptr;
+}
+
 /// Whether \p LI can be read with SVE's non-faulting load. The instruction
 /// exists in one scalar width per element size, so what it can stand in for is
 /// an ordinary integer load of one of those widths.
@@ -5212,6 +5402,29 @@ bool UniversalDataPrefetch::canUseNonFaultingLoad(const LoadInst *LI) const {
           .getKnownMinValue() == 0)
     return false;
   return !functionUsesFFR(F, EmittedFFR);
+}
+
+/// Whether F is compiled for a target that carries SVE's non-faulting load at
+/// all, whatever canUseNonFaultingLoad then says about one particular load.
+bool UniversalDataPrefetch::targetHasNonFaultingLoads() const {
+  if (!Triple(F.getParent()->getTargetTriple()).isAArch64())
+    return false;
+  return TTI->getRegisterBitWidth(TargetTransformInfo::RGK_ScalableVector)
+             .getKnownMinValue() != 0;
+}
+
+/// Whether a load no object bounds is first offered to the bypass branch
+/// before the non-faulting load. See -prefetch-unsafe-load-mechanism.
+bool UniversalDataPrefetch::preferBypassBranch() const {
+  switch (PrefetchUnsafeLoadMechanism) {
+  case UnsafeLoadMechanism::NonFaulting:
+    return false;
+  case UnsafeLoadMechanism::Branch:
+    return true;
+  case UnsafeLoadMechanism::Auto:
+    return !targetHasNonFaultingLoads();
+  }
+  llvm_unreachable("covered switch");
 }
 
 /// Read \p Ptr without faulting: set every first-fault bit, then load one
@@ -5726,6 +5939,62 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
                             << B.Base->getName() << " for: " << *LI << "\n");
           continue;
         }
+        // The source's own null test, re-run by the clone on its own
+        // iteration's value. The copy decides from what it computes, so what
+        // it computes must be what the source would see at that iteration:
+        // every load the tested value is built from must read memory no
+        // iteration writes. One that a store in the loop may change answers
+        // for the wrong iteration, and a test on a wrong value admits a load
+        // the source would never run.
+        Value *Tested = nullptr;
+        bool GuardSound =
+            preferBypassBranch() && findNullGuard(*LI, *DT, *L, Tested);
+        if (GuardSound) {
+          SmallVector<Value *, 8> Stack = {Tested};
+          SmallPtrSet<Value *, 16> Seen;
+          while (GuardSound && !Stack.empty()) {
+            Value *V = Stack.pop_back_val();
+            if (!Seen.insert(V).second)
+              continue;
+            // Arguments, constants and instructions outside the loop are the
+            // same at every iteration.
+            auto *VI = dyn_cast<Instruction>(V);
+            if (!VI || !L->contains(VI))
+              continue;
+            if (auto *PL = dyn_cast<LoadInst>(VI)) {
+              bool Stable = PL != TargetLoad && Unvarying.count(PL);
+              if (!Stable && PL != TargetLoad &&
+                  is_contained(Info.IndexLoads, PL)) {
+                MemoryLocation Loc = MemoryLocation::get(PL);
+                Stable = none_of(LoopWriters, [&](Instruction *W) {
+                  return isModSet(AA->getModRefInfo(W, Loc));
+                });
+              }
+              GuardSound = Stable;
+              continue;
+            }
+            for (Value *Op : VI->operands())
+              Stack.push_back(Op);
+          }
+          if (!GuardSound)
+            LLVM_DEBUG(dbgs() << "  [IndirectAccess] Null test reads memory "
+                                 "the loop may write, not copying it for: "
+                              << *LI << "\n");
+        }
+        if (GuardSound) {
+          if (!Info.GuardedLoads.empty()) {
+            LLVM_DEBUG(dbgs() << "  [IndirectAccess] Second guarded load "
+                                 "in one slice: "
+                              << *LI << "\n");
+            PREFETCH_SKIP(NumSkippedIndirect);
+            return false;
+          }
+          Info.GuardedLoads[LI] = Tested;
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will read inside a copy "
+                               "of the source's null test (tested "
+                            << *Tested << "): " << *LI << "\n");
+          continue;
+        }
         if (canUseNonFaultingLoad(LI)) {
           Info.NonFaultingLoads.insert(LI);
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will read without faulting: "
@@ -6003,9 +6272,16 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   if (!distanceWithinReach(C.L, n))
     return false;
   if (n > MaxAhead) {
-    LLVM_DEBUG(dbgs() << "  Data distance " << n << " capped at " << MaxAhead
-                      << "\n");
-    n = MaxAhead;
+    if (!estimateTripCount(C.L)) {
+      LLVM_DEBUG(dbgs() << "  Data distance " << n
+                        << " past the cap with no trip count to reach it, "
+                           "running the copy one iteration ahead\n");
+      n = 1;
+    } else {
+      LLVM_DEBUG(dbgs() << "  Data distance " << n << " capped at " << MaxAhead
+                        << "\n");
+      n = MaxAhead;
+    }
   }
 
   // Fit the distance to the trip count before the ring is sized, so that
@@ -6091,8 +6367,8 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   SCEVExpander BoundProbe(*SE, C.L->getHeader()->getDataLayout(), "prefetch");
   Value *EndVal = nullptr;
   const SCEV *LastVal = nullptr;
-  IVBoundRoute Route =
-      classifyIVBound(C.L, P.Indirect.IV, *SE, BoundProbe, EndVal, LastVal);
+  IVBoundRoute Route = classifyIVBound(C.L, P.Indirect.IV, *SE, *DT,
+                                       BoundProbe, EndVal, LastVal);
   if (Route == IVBoundRoute::None) {
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
@@ -6380,6 +6656,7 @@ static unsigned phiSelectCost(const IndirectAccessInfo &Info) {
 /// predicate is CSE-able across a function's loads and not charged.
 static unsigned sanitizeCost(const IndirectAccessInfo &Info) {
   unsigned Cost = 3 * Info.SanitizePointer.size();
+  Cost += 2 * Info.GuardedLoads.size();
   for (const Instruction *I : Info.NonFaultingLoads)
     Cost += 2 + (I->getType()->isPointerTy() ? 1 : 0);
   for (const Instruction *I : Info.SanitizeDivisor)
@@ -6404,6 +6681,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   // single iteration of lead time already clears, and clearing it hides
   // nothing.
   if (P.TargetLoop && C.Profile.AvgLatency > 0 &&
+      P.Dir != PrefetchDirection::DirectionBIndirect &&
       P.Dir != PrefetchDirection::DirectionBChain) {
     unsigned IterTime = estimateIterationTime(P.TargetLoop);
     if (IterTime > 0) {
@@ -6646,6 +6924,12 @@ bool UniversalDataPrefetch::canUseRingBuffer(const PlacementDecision &P) {
   if (Info.IndexLoads.size() != 1 || !Info.Valid)
     return false;
   LoadInst *IndexLoad = Info.IndexLoads.front();
+
+  // The ring emits its slice straight-line; a load that may only run inside a
+  // copy of the source's null test has nowhere to go but the cloned path,
+  // which builds that region.
+  if (!Info.GuardedLoads.empty())
+    return false;
 
   if (P.DataDistance < 1)
     return false;
@@ -7640,6 +7924,29 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
 
   Module *M = F.getParent();
 
+  // A load the slice may only read inside a copy of the source's null test is
+  // cloned straight-line like the rest, and the region around it is built
+  // once everything is emitted. Until then it is an ordinary load sitting
+  // unguarded in the header, so a candidate abandoned in between must take
+  // what it emitted with it: the rest of the slice is free of side effects and
+  // left for DCE, as it always was, but this load is not.
+  Instruction *EmitBoundary = InsertPt->getPrevNode();
+  SmallVector<std::pair<LoadInst *, Value *>, 1> GuardRegions;
+  bool EmittedGuardedLoad = false;
+
+  auto bailAfterEmission = [&]() {
+    if (!EmittedGuardedLoad)
+      return false;
+    Instruction *First =
+        EmitBoundary ? EmitBoundary->getNextNode() : &*Header->begin();
+    SmallVector<Instruction *, 32> Run;
+    for (Instruction *I = First; I && I != InsertPt; I = I->getNextNode())
+      Run.push_back(I);
+    for (Instruction *I : reverse(Run))
+      I->eraseFromParent();
+    return false;
+  };
+
   // ========================================================================
   // Part 1: Data prefetch (distance n, needs boundary check)
   // ========================================================================
@@ -7718,13 +8025,25 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   SCEVExpander BoundExp(*SE, M->getDataLayout(), "prefetch_bound");
   Value *EndVal = nullptr;
   const SCEV *LastVal = nullptr;
-  IVBoundRoute Route = classifyIVBound(L, IV, *SE, BoundExp, EndVal, LastVal);
+  bool EndValIsOnePast = true;
+  ICmpInst *EndCmp = nullptr;
+  IVBoundRoute Route = classifyIVBound(L, IV, *SE, *DT, BoundExp, EndVal,
+                                       LastVal, &EndValIsOnePast, &EndCmp);
   if (Route == IVBoundRoute::None) {
     LLVM_DEBUG(dbgs() << "  Cannot get loop bounds for boundary check\n");
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
 
+  // An end value tested on the induction variable itself, rather than on its
+  // step, is one the loop's own index loads have already read at by the time
+  // the test runs, provided they run before it. Walking it back a step then
+  // clamps one element short of what the loop reads, so it is the bound as it
+  // stands. See findIVEndValue.
+  bool EndValIsLastTaken =
+      !EndValIsOnePast && EndCmp &&
+      all_of(Info.IndexLoads,
+             [&](const LoadInst *IL) { return DT->dominates(IL, EndCmp); });
   // Boundary check: clamp to bound. What the bound is depends on which route
   // answered. The recurrence gives the last value the induction variable takes,
   // which is already the bound; a latch-derived end value is where it stops, so
@@ -7764,9 +8083,9 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
             BoundExp.expandCodeFor(LastVal, IVTy, Preheader->getTerminator());
     } else if (canUseLoopEndValue(L, EndVal)) {
       IRBuilder<> PreBuilder(L->getLoopPreheader()->getTerminator());
-      Bound = stepBack(EndVal, PreBuilder);
+      Bound = EndValIsLastTaken ? EndVal : stepBack(EndVal, PreBuilder);
     } else if (Value *HdrEnd = rebuildAtHeader(L, EndVal, &Builder, InsertPt)) {
-      Bound = stepBack(HdrEnd, Builder);
+      Bound = EndValIsLastTaken ? HdrEnd : stepBack(HdrEnd, Builder);
     }
   }
   if (!Bound && !Info.IndexLoads.empty()) {
@@ -7823,6 +8142,24 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
       Value *Clone = cloneSliceInst(I, Info, VMap, Builder, Suffix);
       if (!Clone)
         return nullptr;
+      // The guarded load is recorded before anything below can give up, so
+      // that giving up erases it. One region per candidate: the same load
+      // reached again at another distance would need a second.
+      if (auto It = Info.GuardedLoads.find(I); It != Info.GuardedLoads.end()) {
+        EmittedGuardedLoad = true;
+        if (!GuardRegions.empty())
+          return nullptr;
+        Value *Tested = VMap.lookup(It->second);
+        if (!Tested) {
+          // Not rebuilt for this iteration: usable only if it is the same at
+          // every iteration.
+          auto *TI = dyn_cast<Instruction>(It->second);
+          if (TI && L->contains(TI))
+            return nullptr;
+          Tested = It->second;
+        }
+        GuardRegions.push_back({cast<LoadInst>(Clone), Tested});
+      }
       // A load whose address did not move is one the advanced induction
       // variable failed to reach, and its clone reads what the loop is reading
       // now rather than what the address wanted. Unless it never had an address
@@ -7851,7 +8188,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   if (!DataPrefetchAddr) {
     LLVM_DEBUG(dbgs() << "  Cannot determine data prefetch address\n");
     PREFETCH_SKIP(NumSkippedSafety);
-    return false;
+    return bailAfterEmission();
   }
   // Must be a real address. Casting an integer here would silently turn an
   // index into a pointer and prefetch a garbage location.
@@ -7859,7 +8196,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     LLVM_DEBUG(dbgs() << "  Data prefetch address is not a pointer: "
                       << *DataPrefetchAddr << "\n");
     PREFETCH_SKIP(NumSkippedSafety);
-    return false;
+    return bailAfterEmission();
   }
 
   Value *DataPrefetchPtr = Builder.CreatePointerBitCastOrAddrSpaceCast(
@@ -7883,6 +8220,14 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
     Value *Addr = cloneUpto(DeepLoad->getPointerOperand()->stripPointerCasts(),
                             D, ".deep");
     if (!Addr || !Addr->getType()->isPointerTy()) {
+      // A deep stage that stopped after cloning the guarded load a second
+      // time has left that clone unguarded, and abandoning the candidate is
+      // the only way to remove it.
+      if (EmittedGuardedLoad && !Addr) {
+        LLVM_DEBUG(dbgs() << "  Deep stage stopped inside a guarded slice\n");
+        PREFETCH_SKIP(NumSkippedSafety);
+        return bailAfterEmission();
+      }
       LLVM_DEBUG(dbgs() << "  Cannot reach the address of " << *DeepLoad
                         << " at distance " << D << "\n");
       --Needed;
@@ -7944,6 +8289,29 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
 
     LLVM_DEBUG(dbgs() << "  Inserted index prefetch (k=" << k
                       << "): " << *IndexPrefetch << "\n");
+  }
+  // The guarded load and everything emitted after it -- the prefetches it
+  // feeds, and with them any later prefetch of this candidate -- go into a
+  // block entered only when the copy of the source's test says non-null. The
+  // loop's own body resumes in the block after it, which both arms reach.
+  for (auto [GuardedClone, Tested] : GuardRegions) {
+    BasicBlock *Pre = GuardedClone->getParent();
+    BasicBlock *GuardedBB =
+        SplitBlock(Pre, GuardedClone, DT, LI, nullptr, "pref.guarded");
+    BasicBlock *Tail =
+        SplitBlock(GuardedBB, InsertPt, DT, LI, nullptr, "pref.tail");
+    Instruction *OldBr = Pre->getTerminator();
+    IRBuilder<> PreBuilder(OldBr);
+    Value *NonNull = PreBuilder.CreateICmpNE(
+        Tested, Constant::getNullValue(Tested->getType()), "pref.nonnull");
+    PreBuilder.CreateCondBr(NonNull, GuardedBB, Tail);
+    OldBr->eraseFromParent();
+    DT->insertEdge(Pre, Tail);
+    // The blocks SCEV recorded the loop's exits against may have moved into
+    // the tail.
+    SE->forgetLoop(L);
+    ChangedCFG = true;
+    ++NumGuardedLoadBranches;
   }
 
   NumPrefetchesDirBIndirect += Needed;
@@ -8593,6 +8961,7 @@ UniversalDataPrefetchPass::run(Function &F, FunctionAnalysisManager &AM) {
   if (!Changed)
     return PreservedAnalyses::all();
   PreservedAnalyses PA;
-  PA.preserveSet<CFGAnalyses>();
+  if (!Impl.changedCFG())
+    PA.preserveSet<CFGAnalyses>();
   return PA;
 }
