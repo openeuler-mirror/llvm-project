@@ -174,6 +174,14 @@ static cl::opt<UnsafeLoadMechanism> PrefetchUnsafeLoadMechanism(
                    "makes it sound, the non-faulting load elsewhere; for A/B "
                    "against the non-faulting load.")));
 
+static cl::opt<bool> PrefetchGuardStableIndexLoads(
+    "prefetch-guard-stable-index-loads", cl::init(true), cl::Hidden,
+    cl::desc("Copy the source's null test into the clone only if no store in "
+             "the loop may write an index load the tested value is built "
+             "from. Off skips that alias query, which is unsafe: a test run "
+             "on a value the loop has since rewritten may admit a load the "
+             "source would not run."));
+
 static cl::opt<bool> PrefetchUseNonFaultingLoads(
     "prefetch-use-non-faulting-loads", cl::init(true), cl::Hidden,
     cl::desc("Read a slice load whose address cannot be bounded inside a known "
@@ -5966,9 +5974,10 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
               if (!Stable && PL != TargetLoad &&
                   is_contained(Info.IndexLoads, PL)) {
                 MemoryLocation Loc = MemoryLocation::get(PL);
-                Stable = none_of(LoopWriters, [&](Instruction *W) {
-                  return isModSet(AA->getModRefInfo(W, Loc));
-                });
+                Stable = !PrefetchGuardStableIndexLoads ||
+                         none_of(LoopWriters, [&](Instruction *W) {
+                           return isModSet(AA->getModRefInfo(W, Loc));
+                         });
               }
               GuardSound = Stable;
               continue;

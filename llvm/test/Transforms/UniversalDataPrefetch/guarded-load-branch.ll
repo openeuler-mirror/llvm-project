@@ -47,6 +47,13 @@
 ; RUN:     -prefetch-distance-factor=1.0 \
 ; RUN:     -prefetch-unsafe-load-mechanism=branch \
 ; RUN:     -S < %s | FileCheck %s --check-prefix=BR
+; RUN: opt -mtriple=x86_64-unknown-linux-gnu \
+; RUN:     -passes='universal-prefetch-annotate,loop-simplify,universal-data-prefetch' \
+; RUN:     -prefetch-profile-file=%t.afdo -prefetch-top-n=1 \
+; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 \
+; RUN:     -prefetch-distance-factor=1.0 \
+; RUN:     -prefetch-guard-stable-index-loads=false \
+; RUN:     -S < %s | FileCheck %s --check-prefix=UNSTABLE
 
 target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
 
@@ -154,6 +161,15 @@ exit:
 ; CHECK-LABEL: define i32 @guard_unstable(
 ; CHECK-NOT:   pref.guarded
 ; CHECK-NOT:   call void @llvm.prefetch.p0(
+
+; With -prefetch-guard-stable-index-loads=false the store is not asked about,
+; and the copy is made anyway.
+; UNSTABLE-LABEL: define i32 @guard_unstable(
+; UNSTABLE:       %pref.nonnull = icmp ne ptr %p.pref, null
+; UNSTABLE:       pref.guarded
+; UNSTABLE:       call void @llvm.prefetch.p0(
+; UNSTABLE-LABEL: define i32 @guard_rejoined(
+; UNSTABLE-NOT:   pref.guarded
 
 ; The null arm joins the block that reads p->f, so the source reads it on null
 ; too and its test guards nothing.
