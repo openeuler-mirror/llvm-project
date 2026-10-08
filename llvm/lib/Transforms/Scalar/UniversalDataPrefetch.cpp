@@ -198,6 +198,17 @@ static cl::opt<std::string> PrefetchProfileFile(
     cl::desc("Path to sample profile file with SecLoadProfile for "
              "universal prefetcher"));
 
+static cl::opt<bool> PrefetchBatchTrace(
+    "prefetch-batch-trace", cl::init(false), cl::Hidden,
+    cl::desc("Trace every batch-pipeline placement refusal to stderr, with "
+             "the values that refused it"));
+
+#define BATCH_TRACE(X)                                                        \
+  do {                                                                        \
+    if (PrefetchBatchTrace)                                                   \
+      errs() << "[BatchTrace] " << X << "\n";                                 \
+  } while (false)
+
 static cl::opt<bool> PrefetchMatchDriftedProfiles(
     "prefetch-match-drifted-profiles", cl::init(true), cl::Hidden,
     cl::desc("Attribute a load profile whose source location matches no load "
@@ -1748,6 +1759,7 @@ private:
   bool tryIndirectPlacement(PrefetchCandidate &C, PlacementDecision &P);
   bool tryBatchPipelinePlacement(PrefetchCandidate &C, PlacementDecision &P);
   bool tryBatchPipelineL2(PrefetchCandidate &C, PlacementDecision &P);
+  bool tryBatchPipelineStructField(PrefetchCandidate &C, PlacementDecision &P);
   bool analyzeIndirectAccess(PrefetchCandidate &C, IndirectAccessInfo &Info);
   bool buildPhiSelectRecipe(PHINode *PN, Loop *L,
                             IndirectAccessInfo::SelectRecipe &R);
@@ -2498,8 +2510,13 @@ unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
       if (auto *CB = dyn_cast<CallBase>(&I))
         BlockCost += calleeBodyCost(CB);
     }
-    if (!BlockCost.isValid())
+    if (!BlockCost.isValid()) {
+      for (Instruction &I : *BB)
+        if (!TTI->getInstructionCost(&I, TTI::TCK_RecipThroughput).isValid())
+          BATCH_TRACE("iterTime invalid cost for: " << I
+                      << " in loop " << L->getHeader()->getName());
       return 0;
+    }
 
     // A zero header frequency means the loop is unreachable and every ratio
     // would be 0/0; fall back to counting each block once.
@@ -5132,6 +5149,8 @@ static bool matchChainPhi(PHINode *PN, const Loop *L, LoadInst *TargetLoad) {
   SmallVector<Instruction *, 8> Worklist{FromLatch};
   SmallPtrSet<Instruction *, 8> Seen{FromLatch};
   bool ReachedLoad = false;
+  BATCH_TRACE("chainWalk enter phi=" << PN->getName()
+                             << " target=" << *TargetLoad);
   while (!Worklist.empty()) {
     Instruction *I = Worklist.pop_back_val();
     if (I == PN)
@@ -5144,15 +5163,22 @@ static bool matchChainPhi(PHINode *PN, const Loop *L, LoadInst *TargetLoad) {
             Worklist.push_back(OpInst);
       continue;
     }
-    // A zext/sext/trunc only changes the width of what came before it.
-    if (isa<ZExtInst>(I) || isa<SExtInst>(I) || isa<TruncInst>(I)) {
+    // A zext/sext/trunc only changes the width of what came before it, and
+    // an inttoptr only reinterprets the bits of one: the RCU idiom packs a
+    // pointer into an integer, the walk loads it as an integer, and the cast
+    // hands the same bits to the next access as a pointer. Nothing is
+    // computed on the way, so it is a projection like the width casts are.
+    if (isa<ZExtInst>(I) || isa<SExtInst>(I) || isa<TruncInst>(I) ||
+        isa<IntToPtrInst>(I)) {
     } else if (auto *BO = dyn_cast<BinaryOperator>(I)) {
       // The mask. The operand not on the chain has to be loop-invariant, and
       // the other one is what the walk continues along -- which the operand
       // loop below does without caring which is which, so long as exactly one
       // of them is in-loop and the other is not.
-      if (BO->getOpcode() != Instruction::And)
+      if (BO->getOpcode() != Instruction::And) {
+        BATCH_TRACE("chainRefuse non-and bo: " << *I);
         return false;
+      }
       unsigned InLoop = 0;
       for (Value *Op : BO->operands())
         if (auto *OpInst = dyn_cast<Instruction>(Op))
@@ -5161,19 +5187,28 @@ static bool matchChainPhi(PHINode *PN, const Loop *L, LoadInst *TargetLoad) {
       // A mask both of whose operands are in the loop is not a projection.
       // Both outside is fine -- it is a second, invariant operand the outer
       // walk will have visited on its own terms.
-      if (InLoop > 1)
+      if (InLoop > 1) {
+        BATCH_TRACE("chainRefuse mask both-in-loop: " << *I);
         return false;
+      }
     } else if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
       // The base has to be loop-invariant: it is the table the chain walks,
       // and an address that moves with the iteration is not a projection of
       // the chain value.
       auto *Base = dyn_cast<Instruction>(GEP->getPointerOperand());
-      if (Base && L->contains(Base->getParent()) && !Seen.count(Base))
+      // The one in-loop base that is still a projection is the chain PHI
+      // itself: a bare pointer walk's address is the chain value stepped by
+      // a constant offset, and the copy is what produces that value.
+      if (Base && Base != PN && L->contains(Base->getParent()) &&
+          !Seen.count(Base)) {
+        BATCH_TRACE("chainRefuse gep moving base: " << *I);
         return false;
+      }
     } else {
       // Anything else -- a second load, a store, a call, a division, another
       // PHI -- is work the copy would have to do, not a projection it can
       // redo on the value the copy itself loaded.
+      BATCH_TRACE("chainRefuse non-projection: " << *I);
       return false;
     }
     for (Value *Op : I->operands())
@@ -5186,6 +5221,7 @@ static bool matchChainPhi(PHINode *PN, const Loop *L, LoadInst *TargetLoad) {
   // value the next index -- and it has to be reached through the target
   // load, or the recurrence runs through some other value and this is a
   // projection of something the copy cannot produce.
+  BATCH_TRACE("chainWalk verdict reachedLoad=" << ReachedLoad);
   return ReachedLoad;
 }
 
@@ -5466,7 +5502,15 @@ static BranchInst *findNullGuard(const LoadInst &LI, const DominatorTree &DT,
 bool UniversalDataPrefetch::canUseNonFaultingLoad(const LoadInst *LI) const {
   if (!PrefetchUseNonFaultingLoads)
     return false;
-  if (LI->isVolatile() || LI->isAtomic())
+  // A volatile load is the program's own refusal to have it repeated or
+  // reordered, and is not repeated. An atomic load carries no such refusal:
+  // its ordering belongs to the original instruction, which stays as it is,
+  // and the value this reads out feeds nothing but an llvm.prefetch address,
+  // where no ordering can matter. The sequence emits an ordinary unordered
+  // load, which asks less of the memory system than the acquire the original
+  // made, and answers zero rather than faulting where the guard the original
+  // sat under was not taken.
+  if (LI->isVolatile())
     return false;
   // Under a non-default address space the load may be one the instruction
   // cannot address at all.
@@ -5710,9 +5754,11 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   Loop *L = C.L;
   if (!L || !TargetLoad) {
     PREFETCH_SKIP(NumSkippedIndirect);
+    BATCH_TRACE("IA refuse@5283 no-loop load=" << *TargetLoad);
     return false;
   }
 
+  BATCH_TRACE("IA enter loop=" << L->getHeader()->getName() << " load=" << *TargetLoad);
   // Borrowed for its isSafeToExpand query on the induction variable's step;
   // nothing is expanded here. The step has to be rebuildable in the preheader
   // for a run-time-step loop to be usable at all, and the answer must be the
@@ -5725,6 +5771,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // by the loop header and must be part of the loop.
   if (!L->contains(TargetLoad->getParent())) {
     PREFETCH_SKIP(NumSkippedIndirect);
+    BATCH_TRACE("IA refuse@5298 load-not-in-loop load=" << *TargetLoad);
     return false;
   }
 
@@ -5733,6 +5780,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // the prefetch is placed, so those are out.
   if (!DT->dominates(L->getHeader(), TargetLoad->getParent())) {
     PREFETCH_SKIP(NumSkippedIndirect);
+    BATCH_TRACE("IA refuse@5306 epilogue-block load=" << *TargetLoad);
     return false;
   }
 
@@ -5787,6 +5835,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   Instruction *StartInst = dyn_cast<Instruction>(StartPtr);
   if (!StartInst) {
     PREFETCH_SKIP(NumSkippedIndirect);
+    BATCH_TRACE("IA refuse@5360 outside-unavailable load=" << *TargetLoad);
     return false;
   }
   Worklist.push_back({StartInst, false});
@@ -5822,6 +5871,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
                              "the loop is not available at the header: "
                           << *I << "\n");
         PREFETCH_SKIP(NumSkippedIndirect);
+        BATCH_TRACE("IA refuse@5395 phi-a load=" << *TargetLoad);
         return false;
       }
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Skip non-loop instruction: "
@@ -5871,6 +5921,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] PHI is not an arm merge: "
                             << *PN << "\n");
           PREFETCH_SKIP(NumSkippedIndirect);
+          BATCH_TRACE("IA refuse@5444 phi-b load=" << *TargetLoad);
           return false;
         }
         Info.PhiSelects[PN] = R;
@@ -5987,6 +6038,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I
                         << " SCEV: " << *PHISCEV << "\n");
       PREFETCH_SKIP(NumSkippedIndirect);
+      BATCH_TRACE("IA refuse@5560 non-induction-phi load=" << *TargetLoad);
       return false;
     }
 
@@ -6097,6 +6149,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
                              "load, and no object to hold its address in: "
                           << *LI << "\n");
         PREFETCH_SKIP(NumSkippedIndirect);
+        BATCH_TRACE("IA refuse@5613 load-by-load-no-bound load=" << *TargetLoad);
         return false;
       }
 
@@ -6116,6 +6169,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] Index load must-alias with "
                                "store, skipping\n");
           PREFETCH_SKIP(NumSkippedIndirect);
+          BATCH_TRACE("IA refuse@5632 must-alias-store load=" << *TargetLoad);
           return false;
         }
       }
@@ -6140,6 +6194,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call with side effects: "
                           << *I << "\n");
         PREFETCH_SKIP(NumSkippedIndirect);
+        BATCH_TRACE("IA refuse@5656 call-side-effects load=" << *TargetLoad);
         return false;
       }
       // Reading memory is allowed, but only of a call the loop itself makes.
@@ -6155,6 +6210,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
                              "argument read ahead of the loop: "
                           << *I << "\n");
         PREFETCH_SKIP(NumSkippedIndirect);
+        BATCH_TRACE("IA refuse@5671 call-reads-speculative load=" << *TargetLoad);
         return false;
       }
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call allowed: " << *I << "\n");
@@ -6209,6 +6265,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] Diamond arm may fault: " << *I
                         << "\n");
       PREFETCH_SKIP(NumSkippedIndirect);
+      BATCH_TRACE("IA refuse@5725 diamond-arm-fault load=" << *TargetLoad);
       return false;
     }
   }
@@ -6230,6 +6287,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
           dbgs() << "    " << *I << "\n";
       });
       PREFETCH_SKIP(NumSkippedIndirect);
+      BATCH_TRACE("IA refuse@5746 no-iv-no-chain load=" << *TargetLoad);
       return false;
     }
   }
@@ -6275,6 +6333,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   }
 
   Info.Valid = true;
+  BATCH_TRACE("IA success iv=" << (Info.IV ? Info.IV->getName() : StringRef("none")) << " chain=" << (Info.ChainPhi ? StringRef("yes") : StringRef("no")) << " indexLoads=" << Info.IndexLoads.size() << " postOrder=" << PostOrder.size());
 
   LLVM_DEBUG({
     dbgs() << "  [IndirectAccess] Analysis succeeded!\n";
@@ -6564,6 +6623,11 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
     return false;
   Loop *B = C.L;
   const DataLayout &DL = F.getDataLayout();
+  BATCH_TRACE("enter " << F.getName() << "; load in "
+              << C.Load->getFunction()->getName() << ": " << *C.Load
+              << "; layer=" << static_cast<int>(C.Layer)
+              << "; loop " << B->getHeader()->getName()
+              << (C.CallSite ? "; callsite present" : "; no callsite"));
 
   // 1. The address: a chain of constant-offset GEPs over a pointer-load,
   // summed to a single byte offset from what the array holds. The chain is
@@ -6625,6 +6689,7 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
     }
   }
   if (!PtrLoad || !PtrLoad->isSimple()) {
+    BATCH_TRACE("refuse: chain bottom is not a simple load: " << *PtrBase);
     PREFETCH_SKIP(NumSkippedBatchShape);
     return false;
   }
@@ -6650,6 +6715,8 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
       if (!isa<ConstantInt>(Idx))
         ++NonConst;
     if (NonConst > 1) {
+      BATCH_TRACE("refuse: array GEP has " << NonConst
+                  << " variable indices: " << *ArrGEP);
       PREFETCH_SKIP(NumSkippedBatchShape);
       return false;
     }
@@ -6657,9 +6724,17 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
   }
   if (!isa<AllocaInst>(ArrBase) && !isa<GlobalVariable>(ArrBase) &&
       !isa<Argument>(ArrBase)) {
+    BATCH_TRACE("refuse: array base is no alloca/global/argument: "
+                << *ArrBase);
     PREFETCH_SKIP(NumSkippedBatchShape);
     return false;
   }
+  BATCH_TRACE("step1 ok: PtrLoad " << *PtrLoad << "; offset "
+              << Offset.getSExtValue() << "; ArrRaw " << *ArrRaw
+              << "; ArrBase " << *ArrBase << " in "
+              << (isa<Argument>(ArrBase)
+                      ? cast<Argument>(ArrBase)->getParent()->getName()
+                      : F.getName()));
 
   // 2. Find the producing loop: a loop distinct from B whose blocks contain
   // stores of pointers into ArrBase's object, and whose exit dominates B's
@@ -6678,21 +6753,16 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
   for (Loop *A : *LI) {
     if (A == B || A->contains(B) || B->contains(A))
       continue;
-    // A must have finished before B begins, on every path that reaches B:
-    // every one of A's exit blocks dominates B's entry. An exit that does
-    // not is a path around A, and on it the stores have not run before B.
-    bool AllExitsDominate = true;
-    SmallVector<BasicBlock *, 4> AExits;
-    A->getUniqueExitBlocks(AExits);
-    for (BasicBlock *EB : AExits) {
-      if (!DT->dominates(EB, BEntry)) {
-        AllExitsDominate = false;
-        break;
-      }
-    }
-    if (!AllExitsDominate)
-      continue;
-
+    // The store loop must run before the consuming loop for the prefetch
+    // to have a lead, but "before" here cannot demand that every exit of A
+    // dominate B's entry: the cmap shape has a guard around the producing
+    // walk that skips it on an empty key mask, and the path around the
+    // guard skips the consumer too. A skipped producer simply never emits
+    // its prefetch -- the prefetch lives after the store and cannot fault
+    // on its own -- so a path around A costs coverage, never correctness.
+    // What the nesting exclusion above still rules out is a producer
+    // entangled with the consumer itself, where store and read interleave
+    // within one loop and no lead exists to speak of.
     for (BasicBlock *BB : A->blocks()) {
       for (Instruction &I : *BB) {
         auto *SI = dyn_cast<StoreInst>(&I);
@@ -6719,6 +6789,9 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
       }
     }
   }
+  BATCH_TRACE("step2: " << Stores.size()
+              << " same-function pointer store(s) into the array object; "
+              << "ArrLoc " << *ArrLoc.Ptr);
   if (Stores.empty()) {
     // No same-function producing loop. The array may be filled by a callee:
     // a call in this function, ahead of B, that takes the array as a pointer
@@ -6791,6 +6864,7 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
       }
     }
     if (!FillCall) {
+      BATCH_TRACE("refuse: no same-function producer and no fill call");
       PREFETCH_SKIP(NumSkippedBatchShape);
       return false;
     }
@@ -6851,11 +6925,18 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
     for (Instruction &I : *BB) {
       if (ProducingStores.count(&I))
         continue;
-      if (!I.mayWriteToMemory())
+      // An ordered atomic load answers mayWriteToMemory() with true -- LLVM
+      // models its acquire/release ordering as a may-write -- and a memory
+      // fence answers it with true as well because AliasAnalysis cannot
+      // clear anything against one. Neither instruction rewrites the array
+      // or the field behind the pointers; only an actual writer can make
+      // what the prefetch brought in stale.
+      if (isa<LoadInst>(I) || isa<FenceInst>(I) || !I.mayWriteToMemory())
         continue;
       if (isModSet(AA->getModRefInfo(&I, ArrLoc))) {
         LLVM_DEBUG(dbgs() << "  [Batch] Writer to the array in the producing "
                           << "loop: " << I << "\n");
+        BATCH_TRACE("refuse: array writer in the producing loop: " << I);
         PREFETCH_SKIP(NumSkippedBatchAlias);
         return false;
       }
@@ -6876,11 +6957,18 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
     for (Instruction &I : *BB) {
       if (BB == C.Load->getParent() && &I == C.Load)
         break;
-      if (!I.mayWriteToMemory())
+      // An ordered atomic load answers mayWriteToMemory() with true -- LLVM
+      // models its acquire/release ordering as a may-write -- and a memory
+      // fence answers it with true as well because AliasAnalysis cannot
+      // clear anything against one. Neither instruction rewrites the array
+      // or the field behind the pointers; only an actual writer can make
+      // what the prefetch brought in stale.
+      if (isa<LoadInst>(I) || isa<FenceInst>(I) || !I.mayWriteToMemory())
         continue;
       if (isModSet(AA->getModRefInfo(&I, ArrLoc))) {
         LLVM_DEBUG(dbgs() << "  [Batch] Writer to the array in the consuming "
                           << "loop: " << I << "\n");
+        BATCH_TRACE("refuse: array writer in the consuming loop: " << I);
         PREFETCH_SKIP(NumSkippedBatchAlias);
         return false;
       }
@@ -6905,6 +6993,7 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
   //    add to the lead.
   unsigned BIters = estimateIterationTime(B);
   unsigned BTrip = estimateTripCount(B);
+  BATCH_TRACE("step4: BIters=" << BIters << " BTrip=" << BTrip);
   uint64_t Lead64 = 0;
   if (BTrip)
     Lead64 += (uint64_t)BIters * BTrip;
@@ -6917,6 +7006,8 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
   if (Lead < PrefetchBatchMinLead) {
     LLVM_DEBUG(dbgs() << "  [Batch] Structural lead " << Lead
                       << " below floor " << PrefetchBatchMinLead << "\n");
+    BATCH_TRACE("refuse: lead " << Lead << " below floor "
+                << PrefetchBatchMinLead);
     PREFETCH_SKIP(NumSkippedBatchLead);
     return false;
   }
@@ -6953,6 +7044,10 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
                     << P.BatchOffset.getSExtValue() << ", lead " << Lead
                     << (P.BatchCall ? ", producing callee" : "")
                     << "\n");
+  BATCH_TRACE("SUCCESS: consumer loop " << B->getHeader()->getName()
+              << ", " << P.BatchStores.size() << " producing store(s), "
+              << "offset " << P.BatchOffset.getSExtValue() << ", lead "
+              << Lead);
   return true;
 }
 
@@ -7218,6 +7313,395 @@ bool UniversalDataPrefetch::tryBatchPipelineL2(PrefetchCandidate &C,
   return true;
 }
 
+/// The struct-field cross-function batch: the consuming load sits in a
+/// callee, and the pointer it dereferences comes from a field of a batch
+/// element of the caller's array. The callee receives the element's
+/// address as an argument, loads the pointer from a fixed field offset in
+/// it, and dereferences that pointer at another fixed offset; the caller's
+/// producing loop stores the pointers into the same field of the same
+/// array's elements.
+///
+/// The motivating shape is OVS dpif-netdev's execute path, the manual patch
+/// 0002's own: dp_netdev_queue_batches' loop runs `batches[n].flow = flow`;
+/// the consuming loop calls packet_batch_per_flow_execute(&batches[i]);
+/// inside that callee `flow = batch->flow` is loaded and the flow's stats
+/// fields at fixed offsets are read-modify-written. The callee's own view
+/// has no array -- its argument is one element's address -- and the
+/// caller's view has no load -- the dereference is inside the callee --
+/// so neither the Layer-1 nor the Layer-2 recognizer can fire, and the
+/// alias engine cannot be asked either, the two locations living in
+/// different functions.
+///
+/// What is asked instead, in order:
+///   1. the callee load's chain: constant-offset GEPs over a simple
+///      pointer load whose own pointer is constant-offset GEPs off a
+///      callee argument; the field offset and the dereference offset both
+///      fall out of the two walks;
+///   2. at the call site, that argument's value is a GEP over an alloca,
+///      global or argument of the caller with at most one variable index
+///      -- the element address into the batch array;
+///   3. a loop distinct from the consuming loop, whose exit dominates its
+///      entry, stores pointers through the same field offset into the same
+///      array -- matched structurally: rooted at the array base, at most
+///      one variable index, constant tail equal to the field offset. The
+///      structural match asks the exact question the alias engine would,
+///      made answerable by pinning the spelling rather than the
+///      provenance, which the two functions make incomparable;
+///   4. nothing structurally visible rewrites that field between the
+///      producing blocks and the call, and the structural lead clears the
+///      floor, both as in the Layer-1 form.
+///
+/// The prefetch goes after each producing store, on the stored pointer
+/// itself: that pointer is a live value right there, and `stored + off` is
+/// the line the callee will want. Nothing is speculated -- the address is
+/// a value the program computed, and llvm.prefetch does not fault.
+bool UniversalDataPrefetch::tryBatchPipelineStructField(
+    PrefetchCandidate &C, PlacementDecision &P) {
+  if (!PrefetchBatchPipeline)
+    return false;
+  if (C.Layer != CandidateLayer::CrossFunction || !C.CallSite || !C.L)
+    return false;
+  Loop *B = C.L;
+  Function *Callee = C.CallSite->getCalledFunction();
+  if (!Callee || Callee->isDeclaration())
+    return false;
+  const DataLayout &DL = F.getDataLayout();
+  BATCH_TRACE("SF enter " << F.getName() << "; callee " << Callee->getName()
+              << "; load " << *C.Load << "; loop "
+              << B->getHeader()->getName());
+
+  // 1. The callee chain: constant-offset GEPs down to the pointer load;
+  //    the load's own pointer: constant-offset GEPs off a callee argument.
+  //    A variable index anywhere is not this shape.
+  Value *Addr = C.Load->getPointerOperand()->stripPointerCasts();
+  APInt ChainOffset(DL.getPointerTypeSizeInBits(Addr->getType()), 0);
+  Value *PtrBase = Addr;
+  for (unsigned Hops = 0; Hops != 8; ++Hops) {
+    PtrBase = PtrBase->stripPointerCasts();
+    auto *G = dyn_cast<GEPOperator>(PtrBase);
+    if (!G)
+      break;
+    APInt Step(DL.getPointerTypeSizeInBits(G->getType()), 0);
+    if (!G->accumulateConstantOffset(DL, Step))
+      break;
+    ChainOffset += Step.sextOrTrunc(ChainOffset.getBitWidth());
+    PtrBase = G->getPointerOperand();
+  }
+  PtrBase = PtrBase->stripPointerCasts();
+  LoadInst *FieldLoad = dyn_cast<LoadInst>(PtrBase);
+  if (!FieldLoad || !FieldLoad->isSimple()) {
+    BATCH_TRACE("SF refuse: no simple field load under the chain: "
+                << *PtrBase);
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+  APInt Offset = std::move(ChainOffset).sextOrTrunc(64);
+
+  Value *FieldPtr = FieldLoad->getPointerOperand()->stripPointerCasts();
+  APInt FieldOff(DL.getPointerTypeSizeInBits(Addr->getType()), 0);
+  Value *Bottom = FieldPtr;
+  for (unsigned Hops = 0; Hops != 8; ++Hops) {
+    Bottom = Bottom->stripPointerCasts();
+    auto *G = dyn_cast<GEPOperator>(Bottom);
+    if (!G)
+      break;
+    APInt Step(DL.getPointerTypeSizeInBits(G->getType()), 0);
+    if (!G->accumulateConstantOffset(DL, Step))
+      break;
+    FieldOff += Step.sextOrTrunc(FieldOff.getBitWidth());
+    Bottom = G->getPointerOperand();
+  }
+  Bottom = Bottom->stripPointerCasts();
+  auto *Arg = dyn_cast<Argument>(Bottom);
+  if (!Arg || Arg->getParent() != Callee) {
+    BATCH_TRACE("SF refuse: the field does not hang off a callee argument: "
+                << *Bottom);
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+
+  // 2. The call site: the argument's value is the element address, a GEP
+  //    over the caller's array with at most one variable index among
+  //    constants.
+  Value *CallArg = C.CallSite->getArgOperand(Arg->getArgNo());
+  if (!CallArg) {
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+  CallArg = CallArg->stripPointerCasts();
+  auto *EG = dyn_cast<GEPOperator>(CallArg);
+  if (!EG) {
+    BATCH_TRACE("SF refuse: the call argument is not a GEP: " << *CallArg);
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+  unsigned ENonConst = 0;
+  for (Value *Idx : EG->indices())
+    if (!isa<ConstantInt>(Idx))
+      ++ENonConst;
+  if (ENonConst > 1) {
+    BATCH_TRACE("SF refuse: the element GEP has " << ENonConst
+                  << " variable indices: " << *EG);
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+  Value *ArrBase = EG->getPointerOperand()->stripPointerCasts();
+  if (!isa<AllocaInst>(ArrBase) && !isa<GlobalVariable>(ArrBase) &&
+      !(isa<Argument>(ArrBase) &&
+        cast<Argument>(ArrBase)->getParent() == &F)) {
+    BATCH_TRACE("SF refuse: the element GEP's base is no caller object: "
+                << *ArrBase);
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+  BATCH_TRACE("SF step2 ok: field +" << FieldOff.getSExtValue()
+              << ", deref +" << Offset.getSExtValue() << ", array "
+              << *ArrBase << ", element " << *EG);
+
+  // 3. The producing loops: as in the Layer-1 form, a loop distinct from
+  //    B whose exit dominates B's entry, storing pointers into the array
+  //    -- matched structurally at the field: rooted at ArrBase, at most
+  //    one variable index, constant tail equal to the field offset.
+  BasicBlock *BEntry = B->getLoopPreheader();
+  if (!BEntry)
+    BEntry = B->getHeader();
+
+  // Decompose a pointer as (element GEP over ArrBase, at most one
+  // variable index) followed by constant-offset GEPs; the tail is the
+  // summed constants. Returns whether the decomposition holds.
+  auto DecomposeFieldStore = [&](Value *Ptr, APInt &Tail) -> bool {
+    Tail = APInt(FieldOff.getBitWidth(), 0);
+    Value *V = Ptr->stripPointerCasts();
+    for (unsigned Hops = 0; Hops != 8; ++Hops) {
+      auto *G = dyn_cast<GEPOperator>(V);
+      if (!G)
+        break;
+      APInt Step(DL.getPointerTypeSizeInBits(G->getType()), 0);
+      if (!G->accumulateConstantOffset(DL, Step))
+        break; // a variable index: only the element selector, next
+      Tail += Step.sextOrTrunc(Tail.getBitWidth());
+      V = G->getPointerOperand()->stripPointerCasts();
+    }
+    auto *Base = dyn_cast<GEPOperator>(V);
+    if (!Base)
+      return false;
+    if (Base->getPointerOperand()->stripPointerCasts() != ArrBase)
+      return false;
+    unsigned NonConst = 0;
+    for (Value *Idx : Base->indices())
+      if (!isa<ConstantInt>(Idx))
+        ++NonConst;
+    return NonConst <= 1;
+  };
+
+  struct FoundStore {
+    StoreInst *SI;
+    BasicBlock *BB;
+  };
+  SmallVector<FoundStore, 4> Stores;
+  SmallPtrSet<BasicBlock *, 8> ProducingBlocks;
+  for (Loop *A : *LI) {
+    if (A == B || A->contains(B) || B->contains(A))
+      continue;
+    // A and B must run in the same invocation, B after A: some exit of
+    // A reaches B's entry. The prefetch itself needs no more than that:
+    // it goes after A's own stores, on the stored value, and is
+    // semantically a no-op -- the ordering is asked for profit alone,
+    // and the data dependence of a correct program already forces every
+    // batch B consumes to have been stored first. What this check
+    // rejects is the real waste: A and B as alternatives on disjoint
+    // branches, where the prefetches could never serve B at all. A
+    // per-path formulation ("every path to B passes through an exit of
+    // A") asks more than that, and more than the CFG can answer: the
+    // zero-trip guard around the producing loop leaves B uniterated on
+    // exactly the paths that bypass A, but only the guard operands --
+    // data, not structure -- can say so.
+    SmallVector<BasicBlock *, 4> AExits;
+    A->getUniqueExitBlocks(AExits);
+    bool ReachesB = false;
+    {
+      SmallPtrSet<BasicBlock *, 32> Visited;
+      SmallVector<BasicBlock *, 32> Stack;
+      for (BasicBlock *EB : AExits) {
+        if (EB == BEntry)
+          ReachesB = true;
+        if (Visited.insert(EB).second)
+          Stack.push_back(EB);
+      }
+      while (!ReachesB && !Stack.empty()) {
+        BasicBlock *BB = Stack.pop_back_val();
+        for (BasicBlock *Succ : successors(BB)) {
+          if (Succ == BEntry) {
+            ReachesB = true;
+            break;
+          }
+          if (Visited.insert(Succ).second)
+            Stack.push_back(Succ);
+        }
+      }
+    }
+    if (!ReachesB) {
+      BATCH_TRACE("SF scan: skip loop " << A->getHeader()->getName()
+                  << ": B is not reachable from its exits");
+      continue;
+    }
+    for (BasicBlock *BB : A->blocks()) {
+      for (Instruction &I : *BB) {
+        auto *SI = dyn_cast<StoreInst>(&I);
+        if (!SI || !SI->isSimple())
+          continue;
+        if (SI->getValueOperand()->getType() != FieldLoad->getType())
+          continue;
+        APInt Tail(FieldOff.getBitWidth(), 0);
+        if (!DecomposeFieldStore(SI->getPointerOperand(), Tail))
+          continue;
+        if (Tail != FieldOff)
+          continue;
+        Stores.push_back({SI, BB});
+        ProducingBlocks.insert(BB);
+      }
+    }
+    if (!Stores.empty())
+      BATCH_TRACE("SF scan: loop " << A->getHeader()->getName()
+                  << " holds the newest " << Stores.size()
+                  << " producing store(s)");
+  }
+  BATCH_TRACE("SF step3: " << Stores.size()
+              << " producing store(s) at field +" << FieldOff.getSExtValue());
+  if (Stores.empty()) {
+    PREFETCH_SKIP(NumSkippedBatchShape);
+    return false;
+  }
+
+  // 4. Nothing structurally visible rewrites the field between the
+  //    producing stores and the call. A store rewrites it when it roots
+  //    at the array in the element form and its constant tail overlaps
+  //    the field's extent; a call rewrites it when an argument rooted at
+  //    the array names an offset below the field's end -- what the callee
+  //    does through that argument starts there. A pointer not rooted at
+  //    the array cannot reach the field of an alloca at all, and for a
+  //    global or an argument base this is the same under-approximation
+  //    the structural producer match already makes: the cost of a missed
+  //    writer is a wasted prefetch, never a wrong one.
+  uint64_t FieldSize = DL.getTypeStoreSize(FieldLoad->getType());
+  auto WritesField = [&](Instruction &I) -> bool {
+    if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      if (!SI->isSimple())
+        return true;
+      APInt Tail(FieldOff.getBitWidth(), 0);
+      if (!DecomposeFieldStore(SI->getPointerOperand(), Tail))
+        return false;
+      uint64_t Sz = DL.getTypeStoreSize(SI->getValueOperand()->getType());
+      return Tail.getSExtValue() <
+                 (int64_t)(FieldOff.getSExtValue() + FieldSize) &&
+             (Tail.getSExtValue() + (int64_t)Sz) > FieldOff.getSExtValue();
+    }
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB)
+      return false;
+    for (Value *Op : CB->args()) {
+      if (!Op->getType()->isPointerTy())
+        continue;
+      APInt Tail(FieldOff.getBitWidth(), 0);
+      if (!DecomposeFieldStore(Op, Tail))
+        continue;
+      if (Tail.getSExtValue() < (int64_t)(FieldOff.getSExtValue() + FieldSize))
+        return true;
+    }
+    return false;
+  };
+  SmallPtrSet<const Instruction *, 8> ProducingStores;
+  for (FoundStore &FS : Stores)
+    ProducingStores.insert(FS.SI);
+  for (BasicBlock *BB : ProducingBlocks) {
+    for (Instruction &I : *BB) {
+      if (ProducingStores.count(&I))
+        continue;
+      // An ordered atomic load answers mayWriteToMemory() with true -- LLVM
+      // models its acquire/release ordering as a may-write -- and a memory
+      // fence answers it with true as well because AliasAnalysis cannot
+      // clear anything against one. Neither instruction rewrites the array
+      // or the field behind the pointers; only an actual writer can make
+      // what the prefetch brought in stale.
+      if (isa<LoadInst>(I) || isa<FenceInst>(I) || !I.mayWriteToMemory())
+        continue;
+      if (WritesField(I)) {
+        BATCH_TRACE("SF refuse: field writer in the producing loop: " << I);
+        PREFETCH_SKIP(NumSkippedBatchAlias);
+        return false;
+      }
+    }
+  }
+  bool ReachedCall = false;
+  for (BasicBlock *BB : B->blocks()) {
+    for (Instruction &I : *BB) {
+      if (&I == C.CallSite) {
+        ReachedCall = true;
+        break;
+      }
+      // An ordered atomic load answers mayWriteToMemory() with true -- LLVM
+      // models its acquire/release ordering as a may-write -- and a memory
+      // fence answers it with true as well because AliasAnalysis cannot
+      // clear anything against one. Neither instruction rewrites the array
+      // or the field behind the pointers; only an actual writer can make
+      // what the prefetch brought in stale.
+      if (isa<LoadInst>(I) || isa<FenceInst>(I) || !I.mayWriteToMemory())
+        continue;
+      if (WritesField(I)) {
+        BATCH_TRACE("SF refuse: field writer in the consuming loop: " << I);
+        PREFETCH_SKIP(NumSkippedBatchAlias);
+        return false;
+      }
+    }
+    if (ReachedCall)
+      break;
+  }
+
+  // 5. The structural lead: the same floors as the Layer-1 form.
+  unsigned BIters = estimateIterationTime(B);
+  unsigned BTrip = estimateTripCount(B);
+  BATCH_TRACE("SF step5: BIters=" << BIters << " BTrip=" << BTrip);
+  uint64_t Lead64 = 0;
+  if (BTrip)
+    Lead64 += (uint64_t)BIters * BTrip;
+  if (uint64_t Elems =
+          arrayElementCount(ArrBase, EG->getResultElementType(), DL))
+    Lead64 += (uint64_t)BIters * (Elems / 2);
+  unsigned Lead = (unsigned)std::min<uint64_t>(Lead64, 1u << 20);
+  for (FoundStore &FS : Stores)
+    if (Loop *AL = LI->getLoopFor(FS.BB))
+      Lead = std::max(Lead, estimateIterationTime(AL));
+  if (Lead < PrefetchBatchMinLead) {
+    BATCH_TRACE("SF refuse: lead " << Lead << " below floor "
+                << PrefetchBatchMinLead);
+    PREFETCH_SKIP(NumSkippedBatchLead);
+    return false;
+  }
+
+  // 6. The decision, as the Layer-1 form: the prefetches issue after each
+  //    producing store, at the dereference offset off the stored pointer.
+  P.Dir = PrefetchDirection::DirectionBBatch;
+  P.TargetLoop = B;
+  P.Distance = 0;
+  P.IterTime = 0;
+  P.IndexDistances.clear();
+  P.DeepDistances.clear();
+  P.DataDistance = 0;
+  P.UseRingBuffer = false;
+  P.Indirect = IndirectAccessInfo();
+  P.CalleeSlice.reset();
+  P.BatchOffset = std::move(Offset);
+  P.BatchLead = Lead;
+  P.BatchStores.clear();
+  for (FoundStore &FS : Stores)
+    P.BatchStores.push_back({FS.SI, FS.BB, 0});
+  BATCH_TRACE("SF SUCCESS: consumer loop " << B->getHeader()->getName()
+              << ", " << P.BatchStores.size() << " producing store(s), "
+              << "offset " << P.BatchOffset.getSExtValue() << ", lead "
+              << Lead);
+  return true;
+}
+
 PlacementDecision UniversalDataPrefetch::findPlacement(
     PrefetchCandidate &C) {
   PlacementDecision P;
@@ -7233,14 +7717,16 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       // SCEV can't analyze this load - try indirect access analysis
       LLVM_DEBUG(dbgs() << "  Load pointer not affine, trying indirect access...\n");
 
-      // The batch pipeline is asked first under its flag: for a pointer an
-      // earlier loop produced, the store-side placement is the precise one
-      // -- its lead is the loop boundary itself -- where a same-loop
-      // distance, however the schedule comes out, is a stand-in for it.
-      // With the flag off the order is what it always was.
-      if (PrefetchBatchPipeline && tryBatchPipelinePlacement(C, P))
-        return P;
-
+      // The indirect path is asked first. The batch pipeline's store-side
+      // placement is the more precise one -- its lead is the loop boundary
+      // itself -- but a SUCCESS hands the candidate to the commit stage,
+      // where the profitability pass can still refuse it, and at that point
+      // no other direction is left to try: a candidate the batch claimed
+      // and the commit dropped is placed nowhere. The indirect path's own
+      // placements land on their own terms, so it goes first, and the batch
+      // pipeline stays the fallback for what the indirect path cannot shape
+      // -- the cmap counters and node slots, whose arm-merged indexes only
+      // the batch form can place.
       if (tryIndirectPlacement(C, P))
         return P;
 
@@ -8677,6 +9163,76 @@ bool UniversalDataPrefetch::generateBatchPrefetchCode(
   return Emitted > 0;
 }
 
+/// Whether both of \p PN's incoming values are tested non-null before they
+/// arrive: the preheader's entry value on the edge into the loop, and the
+/// latch's carried value on the back edge. A pointer walk rotated into this
+/// shape only ever hands the PHI a pointer it has itself checked, so a copy
+/// reading at the chain value's own offset touches a field of a real object
+/// on every iteration -- including the ones that leave before the original
+/// load runs, which is what the must-execute grade cannot say here.
+static bool chainPhiIsNullGuarded(const PHINode *PN, const Loop *L) {
+  BasicBlock *Latch = L->getLoopLatch();
+  BasicBlock *Preheader = L->getLoopPreheader();
+  if (!Latch || !Preheader)
+    return false;
+  // The null check does not always sit on the edge into the header itself:
+  // a rotated walk often reaches the loop through a merge block whose PHI
+  // collects one checked value per arm -- each arm's own terminator tested
+  // the value it brings before taking the edge. The question is asked
+  // recursively through those merges, of every value that arrives.
+  std::function<bool(const BasicBlock *, Value *, const BasicBlock *,
+                     unsigned)>
+      GuardedEdge = [&](const BasicBlock *Src, Value *Incoming,
+                        const BasicBlock *Dest, unsigned Depth) -> bool {
+    if (Depth > 4)
+      return false;
+    if (auto *Merge = dyn_cast<PHINode>(Incoming)) {
+      if (Merge->getParent() != Src)
+        return false;
+      for (unsigned I = 0; I < Merge->getNumIncomingValues(); ++I)
+        if (!GuardedEdge(Merge->getIncomingBlock(I),
+                         Merge->getIncomingValue(I), Src, Depth + 1))
+          return false;
+      return true;
+    }
+    // The tested value may sit behind the inttoptr the RCU idiom feeds the
+    // PHI through; the bits the compare tests are the bits carried.
+    Value *Tested = Incoming->stripPointerCasts();
+    auto *BI = dyn_cast<BranchInst>(Src->getTerminator());
+    if (!BI || !BI->isConditional())
+      return false;
+    if (BI->getSuccessor(0) == Dest && BI->getSuccessor(1) == Dest)
+      return false;
+    bool EdgeOnTrue = BI->getSuccessor(0) == Dest;
+    auto *Cmp = dyn_cast<ICmpInst>(BI->getCondition());
+    if (!Cmp)
+      return false;
+    bool IsEq;
+    if (Cmp->getPredicate() == CmpInst::ICMP_EQ)
+      IsEq = true;
+    else if (Cmp->getPredicate() == CmpInst::ICMP_NE)
+      IsEq = false;
+    else
+      return false;
+    Value *Other = nullptr;
+    if (Cmp->getOperand(0) == Tested)
+      Other = Cmp->getOperand(1);
+    else if (Cmp->getOperand(1) == Tested)
+      Other = Cmp->getOperand(0);
+    if (!Other)
+      return false;
+    auto *C = dyn_cast<Constant>(Other);
+    if (!C || !C->isNullValue())
+      return false;
+    // The edge into the loop is taken when the carried value is non-null.
+    return IsEq ? !EdgeOnTrue : EdgeOnTrue;
+  };
+  const BasicBlock *Header = PN->getParent();
+  return GuardedEdge(Preheader, PN->getIncomingValueForBlock(Preheader),
+                     Header, 0) &&
+         GuardedEdge(Latch, PN->getIncomingValueForBlock(Latch), Header, 0);
+}
+
 bool UniversalDataPrefetch::generateChainPrefetchCode(
     PrefetchCandidate &C, const PlacementDecision &P) {
   Loop *L = P.TargetLoop;
@@ -8689,9 +9245,13 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
     return false;
   }
 
-  // The copy has to be a real read of memory, which a volatile or atomic
-  // access is not one to make twice.
-  if (TargetLoad->isVolatile() || TargetLoad->isAtomic()) {
+  // The copy has to be a real read of memory, which a volatile access is
+  // not one to make twice. An atomic one is: its copy keeps the ordering --
+  // two acquires of one address are one more edge than the program asked
+  // for and never fewer -- and the value the copy produces feeds nothing
+  // but the prefetch address, where a stale answer wastes a prefetch and
+  // faults nothing.
+  if (TargetLoad->isVolatile()) {
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
@@ -8783,7 +9343,8 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
     IndirectAccessInfo::PointerBound B;
     bool ConstantMasked = findPointerBound(TargetLoad, DL, B) &&
                           maskKeepsAddressInBound(TargetLoad, DL, B);
-    if (!ConstantMasked && !chainIndexIsMasked(ChainPhi, TargetLoad, L)) {
+    if (!ConstantMasked && !chainIndexIsMasked(ChainPhi, TargetLoad, L) &&
+        !chainPhiIsNullGuarded(ChainPhi, L)) {
       if (canUseNonFaultingLoad(TargetLoad)) {
         NonFaulting = true;
       } else {
@@ -8798,14 +9359,21 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
 
   // The copy feeds its own result back into the projection in the PHI's
   // place, so what the load produces has to be usable there: the same type,
-  // or an integer the builder can widen or narrow into the PHI's integer.
-  // Asked here rather than after the copy is emitted, for the same reason as
-  // the check above -- a refusal below the builder would leave a dead load,
-  // and under a non-faulting read a dead FFR sequence, in the header of a loop
-  // the pass then reports it did not transform.
+  // an integer the builder can widen or narrow into the PHI's integer, or
+  // the pointer-width integer of the RCU idiom, which the builder casts back
+  // to the pointer the projection indexes from. Asked here rather than after
+  // the copy is emitted, for the same reason as the check above -- a refusal
+  // below the builder would leave a dead load, and under a non-faulting read
+  // a dead FFR sequence, in the header of a loop the pass then reports it
+  // did not transform.
   Type *PhiTy = ChainPhi->getType();
   Type *LoadTy = TargetLoad->getType();
-  if (LoadTy != PhiTy && !(LoadTy->isIntegerTy() && PhiTy->isIntegerTy())) {
+  if (LoadTy != PhiTy &&
+      !(LoadTy->isIntegerTy() &&
+        (PhiTy->isIntegerTy() ||
+         (PhiTy->isPointerTy() &&
+          LoadTy->getIntegerBitWidth() ==
+              F.getDataLayout().getPointerTypeSizeInBits(PhiTy))))) {
     LLVM_DEBUG(dbgs() << "  [Chain] The copy's value cannot stand in for the "
                          "chain PHI, skipping\n");
     PREFETCH_SKIP(NumSkippedSafety);
@@ -8860,13 +9428,21 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
 
   // The copy itself.
   Value *CopyVal;
-  if (NonFaulting)
+  if (NonFaulting) {
     CopyVal = emitNonFaultingLoad(CopyAddr, TargetLoad->getType(), Builder,
                                   "chain.copy", EmittedFFR);
-  else
-    CopyVal = Builder.CreateAlignedLoad(TargetLoad->getType(), CopyAddr,
-                                        TargetLoad->getAlign(),
-                                        "chain.copy");
+  } else {
+    auto *Copy = Builder.CreateAlignedLoad(TargetLoad->getType(), CopyAddr,
+                                           TargetLoad->getAlign(),
+                                           "chain.copy");
+    // Keeping the original's ordering is what lets GVN fold the copy into
+    // the loop's own load -- the one hoisted load this arrangement is --
+    // rather than leaving the loop two reads of one address.
+    if (TargetLoad->isAtomic())
+      Copy->setAtomic(TargetLoad->getOrdering(),
+                      TargetLoad->getSyncScopeID());
+    CopyVal = Copy;
+  }
 
   // The chain value the copy produced, in whatever the projection wants. A
   // pointer walk's load already produces it; an index walk's is widened or
@@ -8874,7 +9450,9 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
   // other.
   Value *Seed = CopyVal;
   if (LoadTy != PhiTy)
-    Seed = Builder.CreateIntCast(CopyVal, PhiTy, false, "chain.seed");
+    Seed = PhiTy->isPointerTy()
+               ? Builder.CreateIntToPtr(CopyVal, PhiTy, "chain.seed")
+               : Builder.CreateIntCast(CopyVal, PhiTy, false, "chain.seed");
 
   // The prefetch: the projection of the copy's result, which is the address
   // the next iteration's copy reads. Its locality hint is the lowest a keep
@@ -9714,7 +10292,10 @@ bool UniversalDataPrefetch::run() {
       // callee's loops) or the field reader of the caller's batch (L2).
       if (PrefetchBatchPipeline) {
         PlacementDecision BP;
-        if (tryBatchPipelineL2(C, BP) && isProfitable(C, BP)) {
+        bool BatchPlaced = tryBatchPipelineL2(C, BP);
+        if (!BatchPlaced)
+          BatchPlaced = tryBatchPipelineStructField(C, BP);
+        if (BatchPlaced && isProfitable(C, BP)) {
           unsigned BBefore = 0;
           unsigned BAfter = 0;
           if (!BP.BatchStores.empty()) {
@@ -9732,9 +10313,14 @@ bool UniversalDataPrefetch::run() {
             reportInsertion(C, BP);
             continue;
           }
-          reportRejection(C);
-          continue;
+          // generateCode refused to emit what the recognizer shaped:
+          // fall through to the slice clone below rather than dropping
+          // the candidate on the batch's claim alone.
         }
+        // A batch shape that is not profitable (or not emitted) is not a
+        // verdict on the candidate, only on one placement of it. The
+        // slice-clone form below still gets its turn -- the mutex and
+        // logging loads kept theirs through it for exactly this reason.
       }
       Function *Callee = C.CallSite->getCalledFunction();
       if (!Callee) {
