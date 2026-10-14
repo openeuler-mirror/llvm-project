@@ -1773,6 +1773,9 @@ private:
                                  const PlacementDecision &P);
   bool generateBatchPrefetchCode(PrefetchCandidate &C,
                                  const PlacementDecision &P);
+  bool generateMaskWalkCode(
+      ArrayRef<std::pair<PrefetchCandidate *, const PlacementDecision *>>
+          Group);
   bool generateIndirectPrefetchCode(PrefetchCandidate &C,
                                     const PlacementDecision &P);
   bool generateIndirectPrefetchCodeWithRingBuffer(
@@ -2500,11 +2503,8 @@ unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
       if (auto *CB = dyn_cast<CallBase>(&I))
         BlockCost += calleeBodyCost(CB);
     }
-    if (!BlockCost.isValid()) {
-      for (Instruction &I : *BB)
-        if (!TTI->getInstructionCost(&I, TTI::TCK_RecipThroughput).isValid())
+    if (!BlockCost.isValid())
       return 0;
-    }
 
     // A zero header frequency means the loop is unreachable and every ratio
     // would be 0/0; fall back to counting each block once.
@@ -8931,21 +8931,108 @@ static bool chainIndexIsMasked(const PHINode *ChainPhi,
   return false;
 }
 
-/// The chain-slot schedule: copy the load to the top of the loop, and prefetch
-/// the slot the copy names. What the copy reads is the address the loop's own
-/// iteration is about to read -- the projection of the PHI it enters with --
-/// so on an iteration that reaches the load the copy has run the same access
-/// a little early and nothing more. An iteration that leaves the loop before
-/// the load (a `break`) is the one place the copy is ahead of the program
-/// rather than of the schedule, and what keeps that read from faulting is
-/// either the mask, provably holding the address inside the object, or SVE's
-/// non-faulting load standing in for the copy.
+/// The cross-function form of the batch pipeline: the producing loop is a
+/// callee's, the array was its argument, and the mask it returned is what the
+/// consumer walks. What is generated is a loop right after the call, walking
+/// the mask's set bits and prefetching the array slot each names -- the shape
+/// of the manual patch this direction exists to reproduce, including its
+/// filtering: only the slots the callee filled are walked, so no stale pointer
+/// is ever prefetched.
 ///
-/// The prefetch address is the same projection run on the copy's result: the
-/// chain value one step on, masked and scaled the way the loop masks and
-/// scales every step. Steady state, each copy's miss is covered by the
-/// prefetch the previous iteration's copy issued, and the loop carries a hit
-/// and a prefetch in place of a miss.
+/// \p Group is every placement that walks the same mask of the same call. One
+/// loop serves them all: the walk, the slot GEP and the element load are the
+/// same for each, and only the offset the consumer reads at differs, so each
+/// distinct offset adds one GEP and one prefetch to the body. A second
+/// generated loop would walk the mask and reload every slot again for a
+/// prefetch the first loop's body could have carried.
+bool UniversalDataPrefetch::generateMaskWalkCode(
+    ArrayRef<std::pair<PrefetchCandidate *, const PlacementDecision *>>
+        Group) {
+  if (Group.empty())
+    return false;
+  const PlacementDecision &P0 = *Group.front().second;
+  CallBase *CB = P0.BatchCall;
+  Value *Mask = P0.BatchMask;
+  if (!CB || !CB->getParent() || !Mask || !CB->getNextNode())
+    return false;
+  BasicBlock *CallBB = CB->getParent();
+
+  // The call's block is split after the call: everything the call's
+  // successors run stays in the tail block, and the prefetch loop is
+  // inserted between the two.
+  BasicBlock *Tail = CallBB->splitBasicBlock(CB->getNextNode(),
+                                             "batch.pf.tail");
+  // splitBasicBlock moved the call's old terminator into a branch to Tail;
+  // the prefetch loop goes where that branch is, and its exit replaces it.
+  BasicBlock *Head = BasicBlock::Create(F.getContext(), "batch.pf.head", &F,
+                                        Tail);
+  BasicBlock *Body = BasicBlock::Create(F.getContext(), "batch.pf.body", &F,
+                                        Tail);
+  BasicBlock *Exit = BasicBlock::Create(F.getContext(), "batch.pf.exit", &F,
+                                        Tail);
+  CallBB->getTerminator()->eraseFromParent();
+  BranchInst::Create(Head, CallBB);
+
+  // The mask type: the call's return value's.
+  Type *MaskTy = Mask->getType();
+  PHINode *Remain = PHINode::Create(MaskTy, 2, "batch.pf.remain", Head);
+  Remain->addIncoming(Mask, CallBB);
+  IRBuilder<> HB(Head);
+  Value *Done = HB.CreateICmpEQ(Remain, ConstantInt::get(MaskTy, 0),
+                                "batch.pf.done");
+  HB.CreateCondBr(Done, Exit, Body);
+
+  // The bit index of the lowest set bit, the array slot it names, and one
+  // prefetch of that slot's pointer per distinct offset the group reads at.
+  IRBuilder<> BB(Body);
+  Function *Ctz = Intrinsic::getOrInsertDeclaration(F.getParent(),
+                                                    Intrinsic::cttz, MaskTy);
+  Value *Idx = BB.CreateCall(Ctz, {Remain, BB.getFalse()}, "batch.pf.ctz");
+  Value *Slot = BB.CreateGEP(P0.BatchElemTy, P0.BatchArr, Idx,
+                             "batch.pf.slot");
+  Value *Elem = BB.CreateLoad(P0.BatchElemTy, Slot, "batch.pf.elem");
+  SmallSet<int64_t, 4> Offsets;
+  for (const auto &[C, P] : Group) {
+    // Two readers of the same offset share a line, and the first one's
+    // prefetch already brings it in.
+    if (!Offsets.insert(P->BatchOffset.getSExtValue()).second)
+      continue;
+    Value *Addr = Elem;
+    if (!P->BatchOffset.isZero()) {
+      Value *Off = ConstantInt::get(Type::getInt64Ty(F.getContext()),
+                                    P->BatchOffset);
+      Addr = BB.CreateGEP(Type::getInt8Ty(F.getContext()), Elem, Off,
+                          "batch.pf.addr");
+    }
+    emitPrefetch(BB, Addr, &C->Profile);
+  }
+  Value *Cleared = BB.CreateAnd(
+      Remain, BB.CreateSub(Remain, ConstantInt::get(MaskTy, 1), "batch.pf.dec"),
+      "batch.pf.cleared");
+  BB.CreateBr(Head);
+  Remain->addIncoming(Cleared, Body);
+  BranchInst::Create(Tail, Exit);
+  ++NumBatchPipelines;
+
+  // The generated loop split a block, which invalidates every CFG analysis
+  // the pipeline holds -- the post-dominator tree among them, which nothing
+  // here can patch in place. The emission itself is deferred to after the
+  // candidate loop (see run), so nothing that navigates the function's loops
+  // or dominators runs between the split and the pass's return; what is left
+  // is to tell the pipeline.
+  ChangedCFG = true;
+
+  LLVM_DEBUG(dbgs() << "  [Batch] generated mask-walk prefetch loop after "
+                    << *CB << " for " << Group.size() << " load(s), "
+                    << Offsets.size() << " offset(s)\n");
+  for (const auto &[C, P] : Group)
+    ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchInserted", C->Load)
+              << "Inserted callsite batch-pipeline prefetch loop (stores="
+              << "mask-walk"
+              << ", lead=" << ore::NV("Lead", P->BatchLead) << ")");
+  return true;
+}
+
 /// Emit the batch-pipeline prefetches: one per producing store, issued right
 /// after the store, at the constant offset the consuming loop reads.
 ///
@@ -8962,88 +9049,10 @@ bool UniversalDataPrefetch::generateBatchPrefetchCode(
   if (P.Dir != PrefetchDirection::DirectionBBatch)
     return false;
 
-  // The cross-function form: the producing loop is a callee's, the array was
-  // its argument, and the mask it returned is what the consumer walks. What
-  // is generated is a loop right after the call, walking the mask's set bits
-  // and prefetching the array slot each names -- the shape of the manual
-  // patch this direction exists to reproduce, including its filtering: only
-  // the slots the callee filled are walked, so no stale pointer is ever
-  // prefetched.
-  if (P.BatchCall) {
-    CallBase *CB = P.BatchCall;
-    Value *Mask = P.BatchMask;
-    if (!CB->getParent() || !Mask || !CB->getNextNode())
-      return false;
-    BasicBlock *CallBB = CB->getParent();
-
-    // The call's block is split after the call: everything the call's
-    // successors run stays in the tail block, and the prefetch loop is
-    // inserted between the two.
-    BasicBlock *Tail = CallBB->splitBasicBlock(CB->getNextNode(),
-                                               "batch.pf.tail");
-    // splitBasicBlock moved the call's old terminator into a branch to
-    // Tail; the prefetch loop goes where that branch is, and its exit
-    // replaces it.
-    BasicBlock *Head = BasicBlock::Create(F.getContext(), "batch.pf.head",
-                                          &F, Tail);
-    BasicBlock *Body = BasicBlock::Create(F.getContext(), "batch.pf.body",
-                                          &F, Tail);
-    BasicBlock *Exit = BasicBlock::Create(F.getContext(), "batch.pf.exit",
-                                          &F, Tail);
-    CallBB->getTerminator()->eraseFromParent();
-    BranchInst::Create(Head, CallBB);
-
-    // The mask type: the call's return value's.
-    Type *MaskTy = Mask->getType();
-    PHINode *Remain = PHINode::Create(MaskTy, 2, "batch.pf.remain", Head);
-    Remain->addIncoming(Mask, CallBB);
-    IRBuilder<> HB(Head);
-    Value *Done = HB.CreateICmpEQ(Remain, ConstantInt::get(MaskTy, 0),
-                                  "batch.pf.done");
-    HB.CreateCondBr(Done, Exit, Body);
-
-    // The bit index of the lowest set bit, the array slot it names, and the
-    // prefetch of that slot's pointer at the consumer's offset.
-    IRBuilder<> BB(Body);
-    Function *Ctz = Intrinsic::getOrInsertDeclaration(
-        F.getParent(), Intrinsic::cttz, MaskTy);
-    Value *Idx = BB.CreateCall(Ctz, {Remain, BB.getFalse()}, "batch.pf.ctz");
-    Value *Slot = BB.CreateGEP(P.BatchElemTy, P.BatchArr, Idx,
-                               "batch.pf.slot");
-    Value *Elem = BB.CreateLoad(P.BatchElemTy, Slot, "batch.pf.elem");
-    Value *Addr = Elem;
-    if (!P.BatchOffset.isZero()) {
-      Value *Off = ConstantInt::get(Type::getInt64Ty(F.getContext()),
-                                     P.BatchOffset);
-      Addr = BB.CreateGEP(Type::getInt8Ty(F.getContext()), Elem, Off,
-                          "batch.pf.addr");
-    }
-    emitPrefetch(BB, Addr, &C.Profile);
-    Value *Cleared = BB.CreateAnd(
-        Remain,
-        BB.CreateSub(Remain, ConstantInt::get(MaskTy, 1), "batch.pf.dec"),
-        "batch.pf.cleared");
-    BB.CreateBr(Head);
-    Remain->addIncoming(Cleared, Body);
-    BranchInst::Create(Tail, Exit);
-    ++NumBatchPipelines;
-
-    // The generated loop split a block, which invalidates every CFG
-    // analysis the pipeline holds -- the post-dominator tree among them,
-    // which nothing here can patch in place. The emission itself is
-    // deferred to after the candidate loop (see run), so nothing that
-    // navigates the function's loops or dominators runs between the split
-    // and the pass's return; what is left is to tell the pipeline.
-    ChangedCFG = true;
-
-    LLVM_DEBUG(dbgs() << "  [Batch] generated mask-walk prefetch loop after "
-                      << *CB << "\n");
-    ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchInserted", C.Load)
-              << "Inserted callsite batch-pipeline prefetch loop (stores="
-              << "mask-walk"
-              << ", lead=" << ore::NV("Lead", P.BatchLead) << ")");
-    return true;
-  }
+  // The cross-function form is emitted by generateMaskWalkCode, after the
+  // candidate loop and once per fill call (see run); it never comes here.
+  if (P.BatchCall)
+    return false;
 
   if (P.BatchStores.empty())
     return false;
@@ -9139,8 +9148,16 @@ static bool chainPhiIsNullGuarded(const PHINode *PN, const Loop *L) {
     // PHI through; the bits the compare tests are the bits carried.
     Value *Tested = Incoming->stripPointerCasts();
     auto *BI = dyn_cast<BranchInst>(Src->getTerminator());
-    if (!BI || !BI->isConditional())
+    if (!BI)
       return false;
+    // A preheader never carries the test itself: getLoopPreheader requires a
+    // single successor, so the rotated walk's guard is one block further up,
+    // and loop-simplify puts the preheader between them. A block with one
+    // predecessor and one successor passes on exactly what reached it.
+    if (BI->isUnconditional()) {
+      const BasicBlock *Pred = Src->getSinglePredecessor();
+      return Pred && GuardedEdge(Pred, Incoming, Src, Depth + 1);
+    }
     if (BI->getSuccessor(0) == Dest && BI->getSuccessor(1) == Dest)
       return false;
     bool EdgeOnTrue = BI->getSuccessor(0) == Dest;
@@ -9173,6 +9190,21 @@ static bool chainPhiIsNullGuarded(const PHINode *PN, const Loop *L) {
          GuardedEdge(Latch, PN->getIncomingValueForBlock(Latch), Header, 0);
 }
 
+/// The chain-slot schedule: copy the load to the top of the loop, and prefetch
+/// the slot the copy names. What the copy reads is the address the loop's own
+/// iteration is about to read -- the projection of the PHI it enters with --
+/// so on an iteration that reaches the load the copy has run the same access
+/// a little early and nothing more. An iteration that leaves the loop before
+/// the load (a `break`) is the one place the copy is ahead of the program
+/// rather than of the schedule, and what keeps that read from faulting is
+/// either the mask, provably holding the address inside the object, or SVE's
+/// non-faulting load standing in for the copy.
+///
+/// The prefetch address is the same projection run on the copy's result: the
+/// chain value one step on, masked and scaled the way the loop masks and
+/// scales every step. Steady state, each copy's miss is covered by the
+/// prefetch the previous iteration's copy issued, and the loop carries a hit
+/// and a prefetch in place of a miss.
 bool UniversalDataPrefetch::generateChainPrefetchCode(
     PrefetchCandidate &C, const PlacementDecision &P) {
   Loop *L = P.TargetLoop;
@@ -10175,6 +10207,36 @@ bool UniversalDataPrefetch::run() {
   // block iterators are invalidated under it mid-flight.
   std::vector<std::pair<PrefetchCandidate *, PlacementDecision>>
       DeferredMaskWalks;
+  auto SameMaskWalk = [](const PlacementDecision &A,
+                         const PlacementDecision &B) {
+    return A.BatchCall == B.BatchCall && A.BatchMask == B.BatchMask &&
+           A.BatchArr == B.BatchArr && A.BatchElemTy == B.BatchElemTy;
+  };
+  // What a deferred walk costs is charged when it is deferred, not when it
+  // is emitted: every candidate after it is admitted against the budget
+  // that is left, and a charge that waits for the end of the loop leaves
+  // the whole budget in view of all of them. The cost is what the walk
+  // will actually add, given the ones already deferred -- a new loop for
+  // the first reader of a mask (the twelve estimateHotPathCost admitted it
+  // on), one GEP and one prefetch for a further offset into the same walk,
+  // and nothing for an offset the walk already prefetches. A walk that
+  // fails to emit keeps its charge; the budget errs low, as it does
+  // everywhere else.
+  auto DeferMaskWalk = [&](PrefetchCandidate &C, PlacementDecision P) {
+    unsigned Cost = 12;
+    for (const auto &D : DeferredMaskWalks) {
+      if (!SameMaskWalk(D.second, P))
+        continue;
+      if (D.second.BatchOffset.getSExtValue() ==
+          P.BatchOffset.getSExtValue()) {
+        Cost = 0;
+        break;
+      }
+      Cost = 2;
+    }
+    chargeBudget(Cost);
+    DeferredMaskWalks.emplace_back(&C, std::move(P));
+  };
 
   auto AnnotatedLoads = [this] {
     unsigned N = 0;
@@ -10248,7 +10310,7 @@ bool UniversalDataPrefetch::run() {
           // CFG that moved under it. The store-follow form changes no
           // blocks and is emitted inline.
           if (BP.BatchCall) {
-            DeferredMaskWalks.emplace_back(&C, std::move(BP));
+            DeferMaskWalk(C, std::move(BP));
             continue;
           }
           unsigned BBefore = 0;
@@ -10261,8 +10323,6 @@ bool UniversalDataPrefetch::run() {
             if (!BP.BatchStores.empty())
               BAfter = countHotPathInsts(LI->getLoopFor(
                   BP.BatchStores.front().Store->getParent()));
-            else
-              BAfter = BBefore + 12;
             chargeBudget(BAfter - BBefore);
             Changed = true;
             reportInsertion(C, BP);
@@ -10418,11 +10478,11 @@ bool UniversalDataPrefetch::run() {
     // into the producing loop's blocks, so that is the loop whose growth is
     // charged; the callsite form generates its own loop between the fill
     // call and the consumer, and what that costs the function is charged
-    // wholesale from the placement's own record.
+    // wholesale by DeferMaskWalk.
     // As in the cross-function branch above: the callsite form's emission
     // is deferred past the candidate loop, and only it is.
     if (P.Dir == PrefetchDirection::DirectionBBatch && P.BatchCall) {
-      DeferredMaskWalks.emplace_back(&C, std::move(P));
+      DeferMaskWalk(C, std::move(P));
       continue;
     }
     unsigned Before;
@@ -10437,10 +10497,6 @@ bool UniversalDataPrefetch::run() {
           !P.BatchStores.empty())
         After = countHotPathInsts(
             LI->getLoopFor(P.BatchStores.front().Store->getParent()));
-      else if (P.Dir == PrefetchDirection::DirectionBBatch)
-        // The callsite form: the generated loop's blocks are not any
-        // recorded loop's; charge its instructions wholesale.
-        After = Before + 12;
       else
         After = countHotPathInsts(P.TargetLoop);
       chargeBudget(After - Before);
@@ -10451,19 +10507,34 @@ bool UniversalDataPrefetch::run() {
     }
   }
 
-  // The deferred mask-walk emissions, in the order they placed. The
-  // generated loop's blocks belong to no recorded loop, so its growth is
-  // charged wholesale -- the same twelve the inline form charged.
-  for (auto &D : DeferredMaskWalks) {
-    PrefetchCandidate &C = *D.first;
-    PlacementDecision &BP = D.second;
-    if (generateCode(C, BP)) {
-      chargeBudget(12);
-      Changed = true;
-      reportInsertion(C, BP);
-    } else {
-      PREFETCH_SKIP(NumSkippedSafety);
-      reportRejection(C);
+  // The deferred mask-walk emissions, in the order they placed, one loop
+  // per walk: every placement walking the same mask of the same call is
+  // emitted into the loop of the first one. Their budget was charged when
+  // they were deferred.
+  SmallVector<bool, 8> Emitted(DeferredMaskWalks.size(), false);
+  for (size_t I = 0; I < DeferredMaskWalks.size(); ++I) {
+    if (Emitted[I])
+      continue;
+    SmallVector<std::pair<PrefetchCandidate *, const PlacementDecision *>, 4>
+        Group;
+    for (size_t J = I; J < DeferredMaskWalks.size(); ++J) {
+      if (Emitted[J] ||
+          !SameMaskWalk(DeferredMaskWalks[I].second,
+                        DeferredMaskWalks[J].second))
+        continue;
+      Emitted[J] = true;
+      Group.emplace_back(DeferredMaskWalks[J].first,
+                         &DeferredMaskWalks[J].second);
+    }
+    bool Generated = generateMaskWalkCode(Group);
+    for (const auto &[C, P] : Group) {
+      if (Generated) {
+        Changed = true;
+        reportInsertion(*C, *P);
+      } else {
+        PREFETCH_SKIP(NumSkippedSafety);
+        reportRejection(*C);
+      }
     }
   }
 
