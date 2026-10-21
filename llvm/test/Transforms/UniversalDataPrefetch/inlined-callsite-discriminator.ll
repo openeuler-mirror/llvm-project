@@ -1,18 +1,15 @@
 ; A load that was inlined is keyed on its position inside the function it was
-; written in, and the profile is reached by walking the inline stack from the
-; caller down to that function. Every step of that walk is keyed on the call
-; site's line offset and discriminator.
+; written in, and is looked up there, under that function's name; the call
+; sites that inlined it take no part in the key.
 ;
 ; -fdebug-info-for-profiling -- which AutoFDO requires -- runs AddDiscriminators,
 ; and it gives call sites discriminators. A profile that recorded the call site
-; without one then no longer names the same step, the walk stops at the caller,
-; and the load's own key is looked up in the caller's samples, where it means a
-; different line. Every inlined load in the function misses and the pass does
-; nothing at all.
-;
-; The load's key does not depend on the path that reached it, though: it is an
-; offset into the function it is written in, and that function has samples of
-; its own. So when the walk does not arrive, ask that function directly.
+; without one (0 here, base discriminator 1 in the IR) names a different call
+; site. When the lookup walked the inline stack from the caller down, keyed on
+; each call site, that walk stopped at the caller, the load's own key was
+; looked up in the caller's samples, where it means a different line, and the
+; pass did nothing at all. Looked up in the function it is written in, the
+; load is found whatever the call site's discriminator.
 
 ; RUN: llvm-create-load-profile --output=%t.afdo \
 ; RUN:     --function=probe:0:400:10000 --callsite=scan:2:0:probe

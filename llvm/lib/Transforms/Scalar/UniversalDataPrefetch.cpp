@@ -211,6 +211,14 @@ static cl::opt<bool> PrefetchAllowLineZeroProfile(
              "description of any one load. Provided to measure what acting on "
              "it was worth."));
 
+static cl::opt<bool> PrefetchInlinedNeedsCallerSamples(
+    "prefetch-inlined-needs-caller-samples", cl::init(true), cl::Hidden,
+    cl::desc("Annotate an inlined load only where the function it was inlined "
+             "into has samples of its own in the load profile. SPE profiles "
+             "attribute a sample to the innermost inlined frame alone, so a "
+             "caller has samples only when a load written in it was sampled. "
+             "On, as it has always been, until turning it off is measured."));
+
 // ============================================================================
 // !load_prof metadata
 // ============================================================================
@@ -398,7 +406,9 @@ LoadProfileAnnotator::samplesFor(const DISubprogram &SP) const {
 
 /// The profile entry for \p I, found the way the profile was written: by the
 /// load's line offset and discriminator within the function it was written in,
-/// looked up under that function's own name.
+/// looked up under that function's own name. An inlined load is looked at
+/// only where the function it was inlined into has samples too, unless
+/// -prefetch-inlined-needs-caller-samples is off.
 const LoadProfileEntry *
 LoadProfileAnnotator::resolve(const Instruction *I) const {
   const DebugLoc &DL = I->getDebugLoc();
@@ -421,17 +431,22 @@ LoadProfileAnnotator::resolve(const Instruction *I) const {
   if (!Func)
     return nullptr;
 
-  // An inlined load is looked at only where the function it was inlined into
-  // has samples of its own.
+  // The containing function's samples. An inlined load does not need them --
+  // it is looked up below in the function it is written in -- but by default
+  // is looked at only where they exist. That is what is left of the walk down
+  // the inline stack, which started from them; SPE profiles give a caller
+  // samples only when a load written in it was sampled, so it keeps out every
+  // load inlined into a caller whose own loads were not.
   const FunctionSamples *Samples = samplesFor(*Func);
-  if (!Samples)
+  bool Inlined = DL->getInlinedAt();
+  if (!Samples && (!Inlined || PrefetchInlinedNeedsCallerSamples))
     return nullptr;
 
   uint32_t Off = FunctionSamples::getOffset(DL);
   uint32_t Dis = DL->getBaseDiscriminator();
 
   // A load that was not inlined is written in Func, whose samples these are.
-  if (!DL->getInlinedAt())
+  if (!Inlined)
     if (const LoadProfileEntry *LPE = Samples->findLoadProfile(Off, Dis))
       return LPE;
 
