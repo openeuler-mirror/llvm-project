@@ -386,6 +386,29 @@ struct LoadProfileEntry {
     return std::max(Share, tlbWalkShare());
   }
 
+  /// Whether the profile placed enough of this load's samples at a level for
+  /// the share arithmetic below to mean what it says.
+  ///
+  /// The recovery in slowLatency() bills every sample the slow share leaves
+  /// out at the fast baseline, which is a measurement only when those samples
+  /// were placed somewhere. A profile that attributed no level to any sample
+  /// knows how often the load walked and nothing about where the rest of it
+  /// was answered, and dividing the mean by the walk share does not supply
+  /// the missing placement: it multiplies whatever the unplaced samples cost
+  /// by one over the share, and a share of one in twenty turns a wrong guess
+  /// about them into hundreds of cycles the load never waited.
+  ///
+  /// \p MinAttributedShare is the floor on the placed fraction. A zero keeps
+  /// the original reading, which trusted any evidence at all -- one placed
+  /// sample, or a single walk. Below a positive floor a load is read the same
+  /// way as one whose entry holds no evidence at all, and page walks alone
+  /// never clear it, since a walk places no sample at a level.
+  bool attributionTrusted(float MinAttributedShare) const {
+    if (MinAttributedShare <= 0.0f)
+      return attributedCount() > 0 || TlbWalkCount > 0;
+    return Count && (float)attributedCount() / Count >= MinAttributedShare;
+  }
+
   /// What the slow accesses alone cost, recovered from an average taken over
   /// all of them.
   ///
@@ -400,14 +423,24 @@ struct LoadProfileEntry {
   /// came from, which it can only exceed, and above by the longest latency the
   /// profile actually saw, so that a profile whose shares and mean disagree
   /// cannot recover a figure nothing measured.
-  float slowLatency(float FastBaseline) const {
+  ///
+  /// \p MinAttributedShare licenses the recovery through attributionTrusted():
+  /// below it the entry's placed samples cover too little of the mean for the
+  /// fast half of the mixture to be a measurement, and the mean is returned
+  /// whole, as for an entry that holds no evidence at all. The default keeps
+  /// the original reading, which trusted any evidence at all.
+  float slowLatency(float FastBaseline, float MinAttributedShare = 0.0f) const {
     if (!Count)
       return 0.0f;
     float Mean = (float)AvgLatency;
     // A profile that placed none of its samples at any level and saw no page
     // walk describes nothing beyond its mean, and the mean is then the whole of
-    // what is known about the wait.
-    if (!attributedCount() && !TlbWalkCount)
+    // what is known about the wait. One whose attribution is too thin to carry
+    // the recovery describes nothing beyond it either: the formula below bills
+    // the samples the slow share leaves out at the fast baseline, and where
+    // they were never placed that bill is a guess the division amplifies by
+    // one over the share. attributionTrusted() refuses both.
+    if (!attributionTrusted(MinAttributedShare))
       return Mean;
     float Share = slowShare();
     if (Share <= 0.0f)
@@ -428,11 +461,20 @@ struct LoadProfileEntry {
   /// Where the profile's mean and its distribution agree this is exactly
   /// \p AvgLatency less \p FastBaseline. Where they do not, the distribution is
   /// followed, since it is the measurement the mean was summarized from.
-  float exposedStall(float FastBaseline) const {
-    float Slow = slowLatency(FastBaseline);
+  ///
+  /// \p MinAttributedShare is passed through to slowLatency(); where it
+  /// withholds trust the spread-back is skipped as well, the mean having
+  /// already counted every access.
+  float exposedStall(float FastBaseline, float MinAttributedShare = 0.0f) const {
+    float Slow = slowLatency(FastBaseline, MinAttributedShare);
     if (Slow <= FastBaseline)
       return 0.0f;
-    float Share = attributedCount() || TlbWalkCount ? slowShare() : 1.0f;
+    // Where the attribution is not trusted the slow figure is the mean whole,
+    // which already includes every access; weighting it back by the share
+    // would spread the slow accesses over every access a second time. The test
+    // is the one slowLatency() made, so that the two always read the entry the
+    // same way.
+    float Share = attributionTrusted(MinAttributedShare) ? slowShare() : 1.0f;
     return Share * (Slow - FastBaseline);
   }
 

@@ -693,6 +693,18 @@ static cl::opt<float> PrefetchMinProfileCountShare(
              "behaviour. Has no effect where the annotation pass did not run, "
              "since that is what records the denominator."));
 
+static cl::opt<float> PrefetchMinAttributedShare(
+    "prefetch-min-attributed-share", cl::init(0.5f), cl::Hidden,
+    cl::desc("Require this fraction of a load's samples to have been placed "
+             "at a data level before the slow-latency recovery runs. The "
+             "recovery divides the mean by the slow share, and bills every "
+             "sample the share leaves out at the L1 baseline -- a bill that "
+             "is only a measurement when those samples were placed somewhere. "
+             "Below the floor, and for a profile that counted page walks "
+             "alone or nothing at all, the load is judged on its mean alone. "
+             "Zero keeps the original reading, which trusted any evidence at "
+             "all."));
+
 static cl::opt<bool> PrefetchIncludeL2(
     "prefetch-include-l2", cl::init(false), cl::Hidden,
     cl::desc("Include L2 misses in the slow-share calculation. By default "
@@ -1039,7 +1051,7 @@ static float slowLatencyWithL2(const LoadProfileEntry &P, float FastBaseline) {
   if (!P.Count)
     return 0.0f;
   float Mean = (float)P.AvgLatency;
-  if (!P.attributedCount() && !P.TlbWalkCount)
+  if (!P.attributionTrusted(PrefetchMinAttributedShare))
     return Mean;
   float Share = slowShareWithL2(P);
   if (Share <= 0.0f)
@@ -1053,8 +1065,9 @@ static float exposedStallWithL2(const LoadProfileEntry &P, float FastBaseline) {
   float Slow = slowLatencyWithL2(P, FastBaseline);
   if (Slow <= FastBaseline)
     return 0.0f;
-  float Share = P.attributedCount() || P.TlbWalkCount ? slowShareWithL2(P)
-                                                       : 1.0f;
+  float Share = P.attributionTrusted(PrefetchMinAttributedShare)
+                    ? slowShareWithL2(P)
+                    : 1.0f;
   return Share * (Slow - FastBaseline);
 }
 
@@ -1067,7 +1080,19 @@ static float effectiveSlowShare(const LoadProfileEntry &P) {
 static float effectiveSlowLatency(const LoadProfileEntry &P,
                                  float FastBaseline) {
   return PrefetchIncludeL2 ? slowLatencyWithL2(P, FastBaseline)
-                           : P.slowLatency(FastBaseline);
+                           : P.slowLatency(FastBaseline,
+                                           PrefetchMinAttributedShare);
+}
+
+/// Returns the exposed stall, L2-inclusive when -prefetch-include-l2 is set,
+/// and read under the same -prefetch-min-attributed-share floor as
+/// effectiveSlowLatency(), so that the gate, the verbose dump and the remark
+/// all report the figure the decision was taken on.
+static float effectiveExposedStall(const LoadProfileEntry &P,
+                                   float FastBaseline) {
+  return PrefetchIncludeL2 ? exposedStallWithL2(P, FastBaseline)
+                           : P.exposedStall(FastBaseline,
+                                            PrefetchMinAttributedShare);
 }
 
 /// The share of the accesses that came from memory rather than from any cache.
@@ -1158,8 +1183,7 @@ static bool isDelinquentLoad(const LoadProfileEntry &P) {
   float SL = effectiveSlowLatency(P, L1LatencyCycles);
   if (SL < (float)PrefetchMinLatency)
     return false;
-  float ES = PrefetchIncludeL2 ? exposedStallWithL2(P, L1LatencyCycles)
-                               : P.exposedStall(L1LatencyCycles);
+  float ES = effectiveExposedStall(P, L1LatencyCycles);
   return ES >= PrefetchMinExposedStall;
 }
 
@@ -7946,7 +7970,9 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
       // Allow coverage >= 50% of latency (prefetch still partially useful
       // even if it doesn't fully cover the latency — it reduces miss penalty)
       unsigned NeededLatency =
-          (unsigned)(C.Profile.slowLatency(L1LatencyCycles) * 0.5f);
+          (unsigned)(C.Profile.slowLatency(L1LatencyCycles,
+                                           PrefetchMinAttributedShare) *
+                     0.5f);
       if (Coverage < NeededLatency) {
         LLVM_DEBUG(dbgs() << "  [Profitability] Coverage " << Coverage
                           << " < 50% latency " << NeededLatency
@@ -7980,7 +8006,8 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // half the slow-access latency -- the same half the coverage gate uses,
     // asked of a number that cannot be a distance.
     if (P.BatchLead * 2 <
-        (unsigned)C.Profile.slowLatency(L1LatencyCycles)) {
+        (unsigned)C.Profile.slowLatency(L1LatencyCycles,
+                                        PrefetchMinAttributedShare)) {
       LLVM_DEBUG(dbgs() << "  [Profitability] Batch lead " << P.BatchLead
                         << " covers under half of the slow latency\n");
       PREFETCH_SKIP(NumSkippedBatchLead);
@@ -9448,11 +9475,8 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "ChainPrefetchInserted", TargetLoad)
             << "Inserted chain-slot prefetch (one-step copy, exposed stall="
             << ore::NV("ExposedStall",
-                       (unsigned)(PrefetchIncludeL2
-                                      ? exposedStallWithL2(C.Profile,
-                                                           L1LatencyCycles)
-                                      : C.Profile.exposedStall(
-                                            L1LatencyCycles)))
+                       (unsigned)effectiveExposedStall(C.Profile,
+                                                       L1LatencyCycles))
             << " cycles, iteration=" << ore::NV("IterTime", P.IterTime)
             << " cycles)");
 
@@ -10078,9 +10102,7 @@ void UniversalDataPrefetch::reportCandidateFields(raw_ostream &OS,
      << " cachemiss=" << format("%.3f", cacheSlowShare(P))
      << " slowlat=" << format("%.1f", effectiveSlowLatency(P, L1LatencyCycles))
      << " exposed="
-     << format("%.1f", PrefetchIncludeL2
-                           ? exposedStallWithL2(P, L1LatencyCycles)
-                           : P.exposedStall(L1LatencyCycles));
+     << format("%.1f", effectiveExposedStall(P, L1LatencyCycles));
 }
 
 /// A candidate, as identified, before anything has been decided about it.
