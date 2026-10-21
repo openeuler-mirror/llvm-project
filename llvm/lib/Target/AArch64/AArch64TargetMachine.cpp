@@ -640,13 +640,6 @@ void AArch64PassConfig::addIRPasses() {
   // pointer values N iterations ahead.
   if (TM->getOptLevel() != CodeGenOptLevel::None) {
     if (EnableUniversalPrefetcher) {
-      // Pass the sample profile file from -fprofile-sample-use to the
-      // universal prefetcher if --prefetch-profile-file is not explicitly set.
-      StringRef ProfileFile = "";
-      const auto &PGOOpt = TM->getPGOOption();
-      if (PGOOpt && PGOOpt->Action == PGOOptions::SampleUse &&
-          !PGOOpt->ProfileFile.empty())
-        ProfileFile = PGOOpt->ProfileFile;
       // Composition: keep the constant-distance pass running under the
       // profile-driven one, at its original pipeline position (option and
       // motivation above).
@@ -654,8 +647,10 @@ void AArch64PassConfig::addIRPasses() {
         addPass(createLoopDataPrefetchPass());
       // What the profile says about each load is written onto the load first,
       // once for the whole module; the prefetcher then reads it off the IR.
-      addPass(createUniversalPrefetchAnnotationPass(ProfileFile));
-      addPass(createUniversalDataPrefetchPass(ProfileFile));
+      // The profile is -prefetch-profile-file's alone: the file given to
+      // -fprofile-sample-use is the execution profile, and is not read here.
+      addPass(createUniversalPrefetchAnnotationPass());
+      addPass(createUniversalDataPrefetchPass());
     } else if (EnableLoopDataPrefetch)
       addPass(createLoopDataPrefetchPass());
     if (EnableFalkorHWPFFix)

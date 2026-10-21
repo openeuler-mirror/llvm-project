@@ -582,14 +582,11 @@ void LoadProfileAnnotator::annotateModule(Module &M) {
   }
 }
 
-/// Reads the profile named by -prefetch-profile-file, or by \p ProfileFile
-/// where that option is unset. Returns null where there is no profile to read
-/// or it cannot be read, which is not an error: the prefetcher then finds no
-/// annotated load and does nothing.
-static std::unique_ptr<SampleProfileReader>
-readLoadProfile(LLVMContext &Ctx, StringRef ProfileFile) {
-  StringRef Path = PrefetchProfileFile.empty() ? ProfileFile
-                                               : StringRef(PrefetchProfileFile);
+/// Reads the profile named by -prefetch-profile-file. Returns null where there
+/// is no profile to read or it cannot be read, which is not an error: the
+/// prefetcher then finds no annotated load and does nothing.
+static std::unique_ptr<SampleProfileReader> readLoadProfile(LLVMContext &Ctx) {
+  StringRef Path = PrefetchProfileFile;
   if (Path.empty())
     return nullptr;
 
@@ -611,9 +608,9 @@ readLoadProfile(LLVMContext &Ctx, StringRef ProfileFile) {
   return Reader;
 }
 
-static void annotateLoadProfiles(Module &M, StringRef ProfileFile) {
+static void annotateLoadProfiles(Module &M) {
   if (std::unique_ptr<SampleProfileReader> Reader =
-          readLoadProfile(M.getContext(), ProfileFile))
+          readLoadProfile(M.getContext()))
     LoadProfileAnnotator(*Reader).annotateModule(M);
 }
 
@@ -628,7 +625,7 @@ void invalidateDelinquentInfoCache();
 PreservedAnalyses UniversalPrefetchAnnotationPass::run(Module &M,
                                                        ModuleAnalysisManager &) {
   invalidateDelinquentInfoCache();
-  annotateLoadProfiles(M, "");
+  annotateLoadProfiles(M);
   // Metadata only; nothing an analysis is derived from.
   return PreservedAnalyses::all();
 }
@@ -10586,10 +10583,8 @@ bool UniversalDataPrefetch::run() {
 class UniversalDataPrefetchLegacyPass : public FunctionPass {
 public:
   static char ID;
-  std::string ProfileFileFromTM;
 
-  UniversalDataPrefetchLegacyPass(StringRef ProfileFile = "")
-      : FunctionPass(ID), ProfileFileFromTM(ProfileFile) {
+  UniversalDataPrefetchLegacyPass() : FunctionPass(ID) {
     initializeUniversalDataPrefetchLegacyPassPass(
         *PassRegistry::getPassRegistry());
   }
@@ -10638,10 +10633,8 @@ public:
 class UniversalPrefetchAnnotationLegacyPass : public ModulePass {
 public:
   static char ID;
-  std::string ProfileFileFromTM;
 
-  UniversalPrefetchAnnotationLegacyPass(StringRef ProfileFile = "")
-      : ModulePass(ID), ProfileFileFromTM(ProfileFile) {
+  UniversalPrefetchAnnotationLegacyPass() : ModulePass(ID) {
     initializeUniversalPrefetchAnnotationLegacyPassPass(
         *PassRegistry::getPassRegistry());
   }
@@ -10651,9 +10644,27 @@ public:
   }
 
   bool runOnModule(Module &M) override {
+    // This pass is reached only through -enable-universal-prefetcher, so an
+    // unset profile here is a build that asked for prefetching and will get
+    // none. The file given to -fprofile-sample-use used to be read in its
+    // place; a build that relied on that lands here, and this is what tells
+    // it why. Once: it is a build-wide setting, and a ThinLTO link runs the
+    // pass once per module.
+    if (PrefetchProfileFile.empty()) {
+      // Function-local static: initialised once, and thread-safely.
+      static const bool Warned = [] {
+        WithColor::warning()
+            << "-enable-universal-prefetcher is set but -prefetch-profile-file "
+               "is not; no load profile is read and no prefetch is placed (a "
+               "-fprofile-sample-use profile is not read as the load "
+               "profile)\n";
+        return true;
+      }();
+      (void)Warned;
+    }
     // The pass writes metadata and nothing else, so telling the pass manager
     // nothing changed is right even where loads were annotated.
-    annotateLoadProfiles(M, ProfileFileFromTM);
+    annotateLoadProfiles(M);
     return false;
   }
 };
@@ -10665,8 +10676,8 @@ INITIALIZE_PASS(UniversalPrefetchAnnotationLegacyPass,
                 "universal-prefetch-annotate",
                 "Universal Prefetch Load Profile Annotation", false, false)
 
-ModulePass *llvm::createUniversalPrefetchAnnotationPass(StringRef ProfileFile) {
-  return new UniversalPrefetchAnnotationLegacyPass(ProfileFile);
+ModulePass *llvm::createUniversalPrefetchAnnotationPass() {
+  return new UniversalPrefetchAnnotationLegacyPass();
 }
 
 char UniversalDataPrefetchLegacyPass::ID = 0;
@@ -10686,8 +10697,8 @@ INITIALIZE_PASS_END(UniversalDataPrefetchLegacyPass,
                     "universal-data-prefetch",
                     "Universal Data Prefetch", false, false)
 
-FunctionPass *llvm::createUniversalDataPrefetchPass(StringRef ProfileFile) {
-  return new UniversalDataPrefetchLegacyPass(ProfileFile);
+FunctionPass *llvm::createUniversalDataPrefetchPass() {
+  return new UniversalDataPrefetchLegacyPass();
 }
 
 // ============================================================================
