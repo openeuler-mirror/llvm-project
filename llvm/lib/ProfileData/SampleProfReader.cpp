@@ -336,7 +336,8 @@ std::error_code SampleProfileReaderText::readImpl() {
   std::vector<SampleContext *> FlatSamples;
 
   ProfileIsFS = ProfileIsFSDisciminator;
-  FunctionSamples::ProfileIsFS = ProfileIsFS;
+  if (UpdatesGlobalFlags)
+    FunctionSamples::ProfileIsFS = ProfileIsFS;
   for (; !LineIt.is_at_eof(); ++LineIt) {
     size_t pos = LineIt->find_first_not_of(' ');
     if (pos == LineIt->npos || (*LineIt)[pos] == '#')
@@ -464,9 +465,11 @@ std::error_code SampleProfileReaderText::readImpl() {
           TopLevelProbeProfileCount == Profiles.size()) &&
          "Cannot have both probe-based profiles and regular profiles");
   ProfileIsProbeBased = (TopLevelProbeProfileCount > 0);
-  FunctionSamples::ProfileIsProbeBased = ProfileIsProbeBased;
-  FunctionSamples::ProfileIsCS = ProfileIsCS;
-  FunctionSamples::ProfileIsPreInlined = ProfileIsPreInlined;
+  if (UpdatesGlobalFlags) {
+    FunctionSamples::ProfileIsProbeBased = ProfileIsProbeBased;
+    FunctionSamples::ProfileIsCS = ProfileIsCS;
+    FunctionSamples::ProfileIsPreInlined = ProfileIsPreInlined;
+  }
 
   if (Result == sampleprof_error::success)
     computeSummary();
@@ -711,7 +714,8 @@ SampleProfileReaderBinary::readFuncProfile(const uint8_t *Start) {
 
 std::error_code SampleProfileReaderBinary::readImpl() {
   ProfileIsFS = ProfileIsFSDisciminator;
-  FunctionSamples::ProfileIsFS = ProfileIsFS;
+  if (UpdatesGlobalFlags)
+    FunctionSamples::ProfileIsFS = ProfileIsFS;
   while (Data < End) {
     if (std::error_code EC = readFuncProfile(Data))
       return EC;
@@ -730,12 +734,21 @@ std::error_code SampleProfileReaderExtBinaryBase::readOneSection(
       return EC;
     if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagPartial))
       Summary->setPartialProfile(true);
-    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagFullContext))
-      FunctionSamples::ProfileIsCS = ProfileIsCS = true;
-    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagIsPreInlined))
-      FunctionSamples::ProfileIsPreInlined = ProfileIsPreInlined = true;
-    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagFSDiscriminator))
-      FunctionSamples::ProfileIsFS = ProfileIsFS = true;
+    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagFullContext)) {
+      ProfileIsCS = true;
+      if (UpdatesGlobalFlags)
+        FunctionSamples::ProfileIsCS = true;
+    }
+    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagIsPreInlined)) {
+      ProfileIsPreInlined = true;
+      if (UpdatesGlobalFlags)
+        FunctionSamples::ProfileIsPreInlined = true;
+    }
+    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagFSDiscriminator)) {
+      ProfileIsFS = true;
+      if (UpdatesGlobalFlags)
+        FunctionSamples::ProfileIsFS = true;
+    }
     break;
   case SecNameTable: {
     bool FixedLengthMD5 =
@@ -744,8 +757,10 @@ std::error_code SampleProfileReaderExtBinaryBase::readOneSection(
     // UseMD5 means if THIS section uses MD5, ProfileIsMD5 means if the entire
     // profile uses MD5 for function name matching in IPO passes.
     ProfileIsMD5 = ProfileIsMD5 || UseMD5;
-    FunctionSamples::HasUniqSuffix =
+    ProfileHasUniqSuffix =
         hasSecFlag(Entry, SecNameTableFlags::SecFlagUniqSuffix);
+    if (UpdatesGlobalFlags)
+      FunctionSamples::HasUniqSuffix = ProfileHasUniqSuffix;
     if (std::error_code EC = readNameTableSec(UseMD5, FixedLengthMD5))
       return EC;
     break;
@@ -776,7 +791,8 @@ std::error_code SampleProfileReaderExtBinaryBase::readOneSection(
   case SecFuncMetadata: {
     ProfileIsProbeBased =
         hasSecFlag(Entry, SecFuncMetadataFlags::SecFlagIsProbeBased);
-    FunctionSamples::ProfileIsProbeBased = ProfileIsProbeBased;
+    if (UpdatesGlobalFlags)
+      FunctionSamples::ProfileIsProbeBased = ProfileIsProbeBased;
     ProfileHasAttribute =
         hasSecFlag(Entry, SecFuncMetadataFlags::SecFlagHasAttribute);
     if (std::error_code EC = readFuncMetadata(ProfileHasAttribute))

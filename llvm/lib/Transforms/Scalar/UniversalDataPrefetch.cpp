@@ -316,9 +316,40 @@ static uint64_t getProfileTotalCount(const Module &M) {
 // Annotation: profile -> !load_prof
 // ============================================================================
 
+/// The name \p Name is looked up under in the load profile: the rule of
+/// FunctionSamples::getCanonicalFnName, with whether the profile's names keep
+/// their ".__uniq." suffixes taken from the profile itself. getCanonicalFnName
+/// takes it from FunctionSamples::HasUniqSuffix instead, which belongs to
+/// whichever sample profile the process read last -- under ThinLTO, another
+/// backend thread's execution profile.
+static StringRef canonicalProfileName(StringRef Name, StringRef Policy,
+                                      bool ProfileHasUniqSuffix) {
+  if (Policy.empty() || Policy == "all")
+    return Name.split('.').first;
+  if (Policy != "selected")
+    return Name;
+  // A suffix appended after another is stripped first.
+  for (StringRef Suffix : {StringRef(FunctionSamples::LLVMSuffix),
+                           StringRef(FunctionSamples::PartSuffix),
+                           StringRef(FunctionSamples::UniqSuffix)}) {
+    if (Suffix == FunctionSamples::UniqSuffix && ProfileHasUniqSuffix)
+      continue;
+    size_t It = Name.rfind(Suffix);
+    if (It != StringRef::npos && Name.rfind('.') == It + Suffix.size() - 1)
+      Name = Name.substr(0, It);
+  }
+  return Name;
+}
+
 namespace {
 
 /// Walks a module's loads and writes each one's profile onto it.
+///
+/// Nothing here reads the process-wide FunctionSamples flags, directly or
+/// through getCanonicalFnName, findFunctionSamples or
+/// SampleProfileReader::getSamplesFor(const Function &): they describe the
+/// execution profile, and under ThinLTO another backend thread may be reading
+/// one while this runs.
 class LoadProfileAnnotator {
 public:
   LoadProfileAnnotator(SampleProfileReader &Reader) : Reader(Reader) {}
@@ -328,6 +359,8 @@ public:
 private:
   SampleProfileReader &Reader;
 
+  const FunctionSamples *samplesFor(const Function &F) const;
+  const FunctionSamples *samplesFor(const DISubprogram &SP) const;
   const LoadProfileEntry *resolve(const Instruction *I) const;
   void matchDriftedProfiles(Function &F, const FunctionSamples &Samples,
                             LoopInfo &LI,
@@ -339,9 +372,33 @@ private:
 
 } // end anonymous namespace
 
+/// \p F's own samples, under the name F's suffix-elision policy gives it.
+const FunctionSamples *
+LoadProfileAnnotator::samplesFor(const Function &F) const {
+  StringRef Policy =
+      F.getFnAttribute("sample-profile-suffix-elision-policy")
+          .getValueAsString();
+  return Reader.getSamplesFor(
+      canonicalProfileName(F.getName(), Policy, Reader.hasUniqSuffix()));
+}
+
+/// The samples of the function \p SP describes. A subprogram has no
+/// attributes, so its name is canonicalised under "selected", the policy
+/// FunctionSamples::findFunctionSamplesAt uses for an inlined callee.
+const FunctionSamples *
+LoadProfileAnnotator::samplesFor(const DISubprogram &SP) const {
+  StringRef Name = SP.getLinkageName();
+  if (Name.empty())
+    Name = SP.getName();
+  if (Name.empty())
+    return nullptr;
+  return Reader.getSamplesFor(
+      canonicalProfileName(Name, "selected", Reader.hasUniqSuffix()));
+}
+
 /// The profile entry for \p I, found the way the profile was written: by the
 /// load's line offset and discriminator within the function it was written in,
-/// reached by walking the inline stack that got to it.
+/// looked up under that function's own name.
 const LoadProfileEntry *
 LoadProfileAnnotator::resolve(const Instruction *I) const {
   const DebugLoc &DL = I->getDebugLoc();
@@ -364,56 +421,35 @@ LoadProfileAnnotator::resolve(const Instruction *I) const {
   if (!Func)
     return nullptr;
 
-  const FunctionSamples *Samples = Reader.getSamplesFor(*Func);
+  // An inlined load is looked at only where the function it was inlined into
+  // has samples of its own.
+  const FunctionSamples *Samples = samplesFor(*Func);
   if (!Samples)
     return nullptr;
 
   uint32_t Off = FunctionSamples::getOffset(DL);
   uint32_t Dis = DL->getBaseDiscriminator();
 
-  const FunctionSamples *FS = Samples->findFunctionSamples(DL);
-  const LoadProfileEntry *LPE = FS ? FS->findLoadProfile(Off, Dis) : nullptr;
+  // A load that was not inlined is written in Func, whose samples these are.
+  if (!DL->getInlinedAt())
+    if (const LoadProfileEntry *LPE = Samples->findLoadProfile(Off, Dis))
+      return LPE;
 
-  // Fallback: if the inline-tree FunctionSamples doesn't have the LoadProfile
-  // (because the writer only serializes top-level LoadProfiles), try looking
-  // up the top-level FunctionSamples for the same function name.
-  if (!LPE && FS) {
-    FunctionId FId = FS->getFunction();
-    if (!FId.empty()) {
-      auto It = Reader.getProfiles().find(FId);
-      if (It != Reader.getProfiles().end() && &It->second != FS)
-        LPE = It->second.findLoadProfile(Off, Dis);
-    }
-  }
-
-  // Both of those depend on the walk down the inline stack having arrived,
-  // and every step of that walk is keyed on a call site's line offset and
-  // discriminator. -fdebug-info-for-profiling -- which AutoFDO requires --
-  // gives call sites discriminators, so a profile that recorded a call site
-  // without one no longer names the same step and the walk stops short. What
-  // it stops at is some ancestor, in whose samples the load's own key means a
-  // different line entirely, and the lookups above quietly answer for that
-  // line or for nothing.
-  //
-  // Off and Dis do not depend on the path that reached the load, though. They
-  // are its position in the function it is written in, which the profile also
-  // holds samples for in its own right. So ask that function directly, which
-  // costs the inline context: a callee inlined at a hot site and a cold one
-  // gets the sites' loads confused. That is the same trade the fallback above
-  // already makes, and it is made only once the walk has failed.
-  if (!LPE) {
-    if (DISubprogram *SP = DL->getScope()->getSubprogram()) {
-      StringRef Name = SP->getLinkageName();
-      if (Name.empty())
-        Name = SP->getName();
-      if (!Name.empty())
-        if (const FunctionSamples *LeafFS = Reader.getSamplesFor(Name))
-          if (LeafFS != FS)
-            LPE = LeafFS->findLoadProfile(Off, Dis);
-    }
-  }
-
-  return LPE;
+  // Otherwise ask the function the load is written in, by its own name: Off
+  // and Dis are its position there, whatever path inlined it. That costs the
+  // inline context -- a callee inlined at a hot site and at a cold one gets
+  // the sites' loads confused -- but the profile has none to offer: load
+  // entries are written and read on top-level samples only, never on an
+  // inlined callee's. So there is no walk down the inline tree. It used to be
+  // done, with FunctionSamples::findFunctionSamples, and all it ever did was
+  // name this function; it also keyed each step on the process-wide
+  // ProfileIsProbeBased, which a probe-based execution profile sets, and then
+  // looked probe ids up in this line-keyed profile and arrived nowhere.
+  const DISubprogram *SP = DL->getScope()->getSubprogram();
+  if (!SP)
+    return nullptr;
+  const FunctionSamples *LeafFS = samplesFor(*SP);
+  return LeafFS ? LeafFS->findLoadProfile(Off, Dis) : nullptr;
 }
 
 // A load profile is keyed on the source location of the load, but what the
@@ -561,7 +597,7 @@ void LoadProfileAnnotator::annotateModule(Module &M) {
     // Drift matching and the disagreement remark both need the function's own
     // samples; without them there is nothing that could have drifted and
     // nothing to disagree with.
-    const FunctionSamples *Samples = Reader.getSamplesFor(F);
+    const FunctionSamples *Samples = samplesFor(F);
     if (Samples && !Samples->getLoadProfiles().empty()) {
       if (PrefetchMatchDriftedProfiles) {
         DominatorTree DT(F);
@@ -598,6 +634,13 @@ static std::unique_ptr<SampleProfileReader> readLoadProfile(LLVMContext &Ctx) {
     return nullptr;
   }
   std::unique_ptr<SampleProfileReader> Reader = std::move(ReaderOrErr.get());
+  // The process-wide FunctionSamples flags describe the execution profile the
+  // sample loader reads. Under ThinLTO the backends are threads of one
+  // process, so a load profile read here that wrote them -- one with no
+  // ".__uniq." name clears HasUniqSuffix -- changed how some other backend's
+  // sample loader looked its functions up, and which backends that hit
+  // depended on thread timing.
+  Reader->setUpdatesGlobalFlags(false);
   if (std::error_code EC = Reader->read()) {
     LLVM_DEBUG(dbgs() << "[UniversalPrefetch] Failed to read profile: "
                       << EC.message() << "\n");

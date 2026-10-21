@@ -376,7 +376,8 @@ public:
       return EC;
     if (Remapper)
       Remapper->applyRemapping(Ctx);
-    FunctionSamples::UseMD5 = useMD5();
+    if (UpdatesGlobalFlags)
+      FunctionSamples::UseMD5 = useMD5();
     return sampleprof_error::success;
   }
 
@@ -508,8 +509,22 @@ public:
   /// Don't read profile without context if the flag is set.
   void setSkipFlatProf(bool Skip) { SkipFlatProf = Skip; }
 
-  /// Return whether any name in the profile contains ".__uniq." suffix.
-  virtual bool hasUniqSuffix() { return false; }
+  /// Whether the profile's names carry ".__uniq." suffixes, so that IR names
+  /// keep theirs when looked up. The extensible binary format records it in
+  /// its name table; a format that does not is taken to, which is also
+  /// FunctionSamples::HasUniqSuffix's default.
+  bool hasUniqSuffix() const { return ProfileHasUniqSuffix; }
+
+  /// Whether reading writes what it finds into the process-wide
+  /// FunctionSamples flags (ProfileIsProbeBased, ProfileIsCS,
+  /// ProfileIsPreInlined, ProfileIsFS, HasUniqSuffix, UseMD5). On by default:
+  /// the flags are how the sample loader and the tools learn the format of the
+  /// profile they read. Turn it off for a reader of some other profile in the
+  /// same process -- another thread's sample loader may be using the flags --
+  /// and ask this reader's accessors instead. Does not combine with
+  /// setModule(), whose on-demand loading canonicalises names through the
+  /// flags.
+  void setUpdatesGlobalFlags(bool Update) { UpdatesGlobalFlags = Update; }
 
   SampleProfileReaderItaniumRemapper *getRemapper() { return Remapper.get(); }
 
@@ -602,6 +617,14 @@ protected:
   /// Whether the profile uses MD5 for Sample Contexts and function names. This
   /// can be one-way overriden by the user to force use MD5.
   bool ProfileIsMD5 = false;
+
+  /// Whether names in the profile carry ".__uniq." suffixes; see
+  /// hasUniqSuffix().
+  bool ProfileHasUniqSuffix = true;
+
+  /// Whether reading updates the process-wide FunctionSamples flags; see
+  /// setUpdatesGlobalFlags().
+  bool UpdatesGlobalFlags = true;
 
   /// If SkipFlatProf is true, skip functions marked with !Flat in text mode or
   /// sections with SecFlagFlat flag in ExtBinary mode.
