@@ -1805,7 +1805,6 @@ private:
   std::vector<PrefetchCandidate> identifyCandidates();
   void dedupCacheLines(std::vector<PrefetchCandidate> &Candidates);
   bool sharesCacheLine(Value *A, Value *B);
-  bool sharesCalleeCacheLine(const LoadInst *A, const LoadInst *B);
 
   // --- Step 2: Partial inlining for Layer 2 candidates ---
   bool shouldPartialInline(Function *Callee, CallBase *CB);
@@ -3615,45 +3614,69 @@ bool UniversalDataPrefetch::sharesCacheLine(Value *A, Value *B) {
 // issued at the slower access's distance rather than at both. Each iteration's
 // two accesses land on one line, so covering that line once, early enough for
 // the slower of the two, is what the pair asked for between them.
-bool UniversalDataPrefetch::sharesCalleeCacheLine(const LoadInst *A,
-                                                  const LoadInst *B) {
-  const DataLayout &DL = A->getDataLayout();
-  unsigned Width = DL.getIndexTypeSizeInBits(A->getPointerOperandType());
-  if (Width != DL.getIndexTypeSizeInBits(B->getPointerOperandType()))
-    return false;
+//
+// What is returned is the load's address as that base and offset: two callee
+// loads share a line when their bases and index widths are the same and their
+// offsets are less than a line apart.
+static std::pair<const Value *, APInt> calleeLineAnchor(const LoadInst *Load) {
+  const DataLayout &DL = Load->getDataLayout();
+  APInt Off(DL.getIndexTypeSizeInBits(Load->getPointerOperandType()), 0);
+  const Value *Base =
+      Load->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          DL, Off, /*AllowNonInbounds=*/true);
+  return {Base, Off};
+}
 
-  APInt OffA(Width, 0), OffB(Width, 0);
-  const Value *BaseA = A->getPointerOperand()->stripAndAccumulateConstantOffsets(
-      DL, OffA, /*AllowNonInbounds=*/true);
-  const Value *BaseB = B->getPointerOperand()->stripAndAccumulateConstantOffsets(
-      DL, OffB, /*AllowNonInbounds=*/true);
-  if (BaseA != BaseB)
-    return false;
-
+// Only a candidate with the same key as another can share a line with it:
+// - for a loop-local address, the same loop;
+// - for a callee's, the same call site and the same anchor base and index
+//   width.
+// So a candidate is compared only with the kept candidates under its own key.
+// That list is Kept filtered, in Kept's order, so the first of them it shares a
+// line with is the first in all of Kept -- the same survivor the all-pairs scan
+// found -- at a cost that no longer grows with the number of call sites. Layer
+// 3 makes that number large: one candidate per call site per delinquent load in
+// the callee, which under CSSPGO is hundreds of thousands in one function of
+// 502.gcc_r.
+void UniversalDataPrefetch::dedupCacheLines(
+    std::vector<PrefetchCandidate> &Candidates) {
+  using LineKey = std::tuple<unsigned, const Loop *, const CallBase *,
+                             const Value *, unsigned>;
+  struct KeptLine {
+    unsigned Index;
+    APInt Offset;
+  };
+  DenseMap<LineKey, SmallVector<KeptLine, 2>> ByKey;
   unsigned LineSize = TTI->getCacheLineSize();
   if (!LineSize)
     LineSize = SmallestCacheLine;
-  return (OffA - OffB).abs().ult(LineSize);
-}
 
-void UniversalDataPrefetch::dedupCacheLines(
-    std::vector<PrefetchCandidate> &Candidates) {
   std::vector<PrefetchCandidate> Kept;
   Kept.reserve(Candidates.size());
+  uint64_t Compared = 0;
 
   for (PrefetchCandidate &C : Candidates) {
+    bool LoopLocal = C.Layer == CandidateLayer::LoopLocal;
+    LineKey Key;
+    APInt Off;
+    if (LoopLocal) {
+      Key = {unsigned(C.Layer), C.L, nullptr, nullptr, 0};
+    } else {
+      const Value *Base;
+      std::tie(Base, Off) = calleeLineAnchor(C.Load);
+      Key = {unsigned(C.Layer), nullptr, C.CallSite, Base, Off.getBitWidth()};
+    }
+    SmallVector<KeptLine, 2> &Lines = ByKey[Key];
+
     PrefetchCandidate *Covered = nullptr;
-    for (PrefetchCandidate &K : Kept) {
-      if (K.Layer != C.Layer)
-        continue;
+    for (const KeptLine &KL : Lines) {
+      ++Compared;
+      PrefetchCandidate &K = Kept[KL.Index];
       // A loop-local address is phrased against the loop it is read in; a
       // callee's is phrased against the arguments one call site passes.
-      bool Shares = C.Layer == CandidateLayer::LoopLocal
-                        ? K.L == C.L && sharesCacheLine(
-                                            C.Load->getPointerOperand(),
-                                            K.Load->getPointerOperand())
-                        : K.CallSite == C.CallSite &&
-                              sharesCalleeCacheLine(C.Load, K.Load);
+      bool Shares = LoopLocal ? sharesCacheLine(C.Load->getPointerOperand(),
+                                                K.Load->getPointerOperand())
+                              : (Off - KL.Offset).abs().ult(LineSize);
       if (Shares) {
         Covered = &K;
         break;
@@ -3661,6 +3684,7 @@ void UniversalDataPrefetch::dedupCacheLines(
     }
 
     if (!Covered) {
+      Lines.push_back({(unsigned)Kept.size(), Off});
       Kept.push_back(C);
       continue;
     }
@@ -3725,6 +3749,13 @@ void UniversalDataPrefetch::dedupCacheLines(
   if (Kept.size() != Candidates.size())
     LLVM_DEBUG(dbgs() << "  Cache line dedup: " << Candidates.size() << " -> "
                       << Kept.size() << " candidates\n");
+  // How many pairs the scan examined. It is the cost of this function, and the
+  // only place a build without -stats can see it: under CSSPGO one ThinLTO link
+  // of 502.gcc_r spent 39 minutes here before anything said so.
+  if (PrefetchVerboseDump && Candidates.size() >= 2)
+    errs() << "[Prefetch] line-dedup scan in " << F.getName()
+           << ": candidates=" << Candidates.size() << " kept=" << Kept.size()
+           << " compared=" << Compared << "\n";
   Candidates = std::move(Kept);
 }
 
