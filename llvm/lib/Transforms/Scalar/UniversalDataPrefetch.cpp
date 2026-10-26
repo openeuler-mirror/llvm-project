@@ -6098,9 +6098,12 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   for (Instruction *I : PostOrder) {
     if (auto *PN = dyn_cast<PHINode>(I)) {
       // Check if this is a loop induction variable using SCEV
-      // (more robust than InductionDescriptor for unrolled loops)
-      const SCEV *PHISCEV = SE->getSCEV(PN);
-      const auto *AddRec = dyn_cast<SCEVAddRecExpr>(PHISCEV);
+      // (more robust than InductionDescriptor for unrolled loops). A PHI of a
+      // type SCEV does not model -- an iterator carried by value as
+      // [2 x i64] -- is not one, and SCEV may not be asked about it.
+      const SCEV *PHISCEV =
+          SE->isSCEVable(PN->getType()) ? SE->getSCEV(PN) : nullptr;
+      const auto *AddRec = dyn_cast_or_null<SCEVAddRecExpr>(PHISCEV);
       if (AddRec && AddRec->getLoop() == L && AddRec->isAffine()) {
         const SCEV *StepSCEV = AddRec->getStepRecurrence(*SE);
         if (stepUsable(StepSCEV)) {
@@ -6121,8 +6124,12 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       if (Info.PhiSelects.count(PN) || Info.CarriedPhis.count(PN) ||
           PN == Info.ChainPhi)
         continue;
-      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I
-                        << " SCEV: " << *PHISCEV << "\n");
+      LLVM_DEBUG({
+        dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I;
+        if (PHISCEV)
+          dbgs() << " SCEV: " << *PHISCEV;
+        dbgs() << "\n";
+      });
       PREFETCH_SKIP(NumSkippedIndirect);
       return false;
     }
