@@ -979,12 +979,13 @@ static cl::opt<bool> PrefetchChasePipeLine(
              "test and prefetching what it names."));
 
 // The line the loop reads through the node the hop names, at a fixed
-// distance before it.
+// distance from it.
 static cl::opt<unsigned> PrefetchChasePayloadOffset(
     "prefetch-chase-payload-offset", cl::init(0), cl::Hidden,
-    cl::desc("Bytes before the chased node to prefetch alongside it, "
-             "covering a payload the loop reads through the node "
-             "(0 disables)."));
+    cl::desc("Bytes from the chased node for the second prefetch, on the "
+             "side the loop's stride walks: a descending slot walk "
+             "take the line before the node, an ascending one the line "
+             "after it (0 disables)."));
 
 // A pointer produced in one loop and consumed in the next: the batch
 // pipeline. Loop A fills a pointer array (nodes[], rules[]); loop B, which
@@ -1349,7 +1350,8 @@ STATISTIC(NumSkippedBatchLead,
 STATISTIC(NumChasePipelines,
           "Chase-slot prefetches inserted behind the source's null test");
 STATISTIC(NumChasePayloadPrefetches,
-          "Chase payload prefetches at a fixed offset before the node");
+          "Chase payload prefetches at a fixed offset from the node, on the "
+          "side the slot stride walks");
 STATISTIC(NumSkippedChaseCarrier,
           "Candidates whose address is carried by a pointer chase, not an "
           "induction variable");
@@ -10300,18 +10302,32 @@ bool UniversalDataPrefetch::generateChasePipelineCode(
 
   // What the prefetches ask for: the node the hop names -- the line the
   // next advance iteration's key load and tower read sit on -- and, when
-  // the loop reads a payload at a fixed distance before the node, that
+  // the loop reads a payload at a fixed distance from the node, that
   // line. The payload GEP is deliberately not in-bounds: the payload is
   // its own allocation, and llvm.prefetch never faults, but poison is
   // still poison.
+  int64_t PayloadOffsetVal = 0;
+  if (PrefetchChasePayloadOffset) {
+    const auto *SlotAddRec =
+        dyn_cast<SCEVAddRecExpr>(SE->getSCEV(A->getPointerOperand()));
+    const SCEVConstant *StepC =
+        SlotAddRec ? dyn_cast<SCEVConstant>(SlotAddRec->getStepRecurrence(*SE))
+                   : nullptr;
+    int64_t StepBytes = StepC ? StepC->getAPInt().getSExtValue() : 0;
+    if (StepBytes > 0)
+      PayloadOffsetVal = (int64_t)(unsigned)PrefetchChasePayloadOffset;
+    else if (StepBytes < 0)
+      PayloadOffsetVal = -(int64_t)(unsigned)PrefetchChasePayloadOffset;
+    else
+      LLVM_DEBUG(dbgs() << " No constant slot stride to side the payload "
+                        << "line with, prefetching the node alone\n");
+  }
   CallInst *First = emitPrefetch(B, NNPtr, &C.Profile);
   CallInst *Last = First;
-  if (PrefetchChasePayloadOffset) {
+  if (PayloadOffsetVal) {
     Value *Payload = B.CreateGEP(
         B.getInt8Ty(), NNPtr,
-        ConstantInt::get(B.getInt64Ty(),
-                         -(int64_t)(unsigned)PrefetchChasePayloadOffset),
-        "chase.payload");
+        ConstantInt::get(B.getInt64Ty(), PayloadOffsetVal), "chase.payload");
     Last = emitPrefetch(B, Payload, &C.Profile);
     ++NumChasePayloadPrefetches;
   }
@@ -10341,7 +10357,7 @@ bool UniversalDataPrefetch::generateChasePipelineCode(
     LLVM_DEBUG(dbgs() << "  Prefetching: " << *Last << "\n");
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "ChasePrefetchInserted", C.Load)
             << "Inserted chase-pipeline prefetch(hop-1, payload offset="
-            << ore::NV("offset", (unsigned)PrefetchChasePayloadOffset) << ")");
+            << ore::NV("offset", PayloadOffsetVal) << ")");
 
   return true;
 }
