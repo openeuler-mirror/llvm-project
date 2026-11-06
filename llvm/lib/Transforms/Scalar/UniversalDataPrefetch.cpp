@@ -42,6 +42,7 @@
 #include "llvm/Analysis/MustExecute.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/PostDominators.h"
+#include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -775,6 +776,16 @@ static cl::opt<float> PrefetchMinPathFrequency(
              "paying however slow the load is. Only consulted where the "
              "function carries a branch profile."));
 
+static cl::opt<unsigned> PrefetchHotSitePercentile(
+    "prefetch-hot-site-percentile", cl::init(990000), cl::Hidden,
+    cl::desc("Skip a candidate whose block's execution count is below this "
+             "percentile of the program's counts, in parts per million, at "
+             "most 999999. The load profile says a load is slow, not how "
+             "often this path reaches it. For a load in a callee the block "
+             "is the call site's. 0 turns this off. Only consulted where the "
+             "module carries a profile summary; there, a function with no "
+             "count counts as cold."));
+
 static cl::opt<float> PrefetchMaxMissDensity(
     "prefetch-max-miss-density", cl::init(0.09f), cl::Hidden,
     cl::desc("Skip a loop when its delinquent loads per instruction exceed "
@@ -1299,6 +1310,8 @@ STATISTIC(NumSkippedInline,
           "Candidates skipped because the callee could not be partially inlined");
 STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
 STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
+STATISTIC(NumSkippedColdSite,
+          "Candidates skipped as sitting on a site the program rarely runs");
 STATISTIC(NumSkippedColdShare,
           "Candidates skipped as too small a share of the program's samples");
 STATISTIC(NumSkippedTlbWalk,
@@ -1707,10 +1720,10 @@ public:
                         BlockFrequencyInfo *BFI,
                         DominatorTree *DT, LoopInfo *LI,
                         ScalarEvolution *SE, const TargetTransformInfo *TTI,
-                        OptimizationRemarkEmitter *ORE,
+                        OptimizationRemarkEmitter *ORE, ProfileSummaryInfo *PSI,
                         std::function<TargetLibraryInfo &(Function &)> GetTLI)
       : F(F), AA(AA), BFI(BFI), DT(DT), LI(LI), SE(SE), TTI(TTI), ORE(ORE),
-        GetTLI(GetTLI) {}
+        PSI(PSI), GetTLI(GetTLI) {}
 
   bool run();
 
@@ -1760,6 +1773,9 @@ private:
   ScalarEvolution *SE;
   const TargetTransformInfo *TTI;
   OptimizationRemarkEmitter *ORE;
+  ProfileSummaryInfo *PSI;
+  /// Sites of this function isColdSite turned down.
+  unsigned NumColdSites = 0;
   std::function<TargetLibraryInfo &(Function &)> GetTLI;
 
   // DT and LI above describe the function being transformed. Deciding whether a
@@ -1873,6 +1889,7 @@ private:
                           IRBuilder<> &Builder);
   bool isMissThroughputSaturated(Loop *L);
   bool isOnColdPath(const Instruction *I, Loop *L);
+  bool isColdSite(const Instruction *I);
   const LoadProfileEntry *getLoadProfile(const Instruction *I);
   /// Decoded !load_prof metadata, held so the pointers getLoadProfile hands
   /// out stay good for as long as the pass runs.
@@ -2751,6 +2768,25 @@ bool UniversalDataPrefetch::isOnColdPath(const Instruction *I, Loop *L) {
   return true;
 }
 
+bool UniversalDataPrefetch::isColdSite(const Instruction *I) {
+  if (!PrefetchHotSitePercentile || !PSI || !PSI->hasProfileSummary())
+    return false;
+
+  // The sample loader leaves a function it has no samples for without an
+  // entry count, so no count here means the training run never saw it.
+  std::optional<uint64_t> Count = BFI->getBlockProfileCount(I->getParent());
+  if (Count &&
+      PSI->isHotCountNthPercentile(PrefetchHotSitePercentile, *Count))
+    return false;
+
+  LLVM_DEBUG(dbgs() << "  [ColdSite] " << *I << " count="
+                    << (Count ? std::to_string(*Count) : "none")
+                    << ", skipping\n");
+  PREFETCH_SKIP(NumSkippedColdSite);
+  ++NumColdSites;
+  return true;
+}
+
 /// How many times the loop runs per entry, read off the sample counts the
 /// profile already put on the loads.
 ///
@@ -3402,7 +3438,7 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
           if (auto *LI = dyn_cast<LoadInst>(&I)) {
             const LoadProfileEntry *LPE = getLoadProfile(LI);
             if (LPE && isDelinquentLoad(*LPE) &&
-                !isOnColdPath(LI, L)) {
+                !isOnColdPath(LI, L) && !isColdSite(LI)) {
               PrefetchCandidate C;
               C.Layer = CandidateLayer::LoopLocal;
               C.Load = LI;
@@ -3451,6 +3487,8 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
             // against.
             if (isOnColdPath(CB, L))
               continue;
+            if (isColdSite(CB))
+              continue;
 
             LLVM_DEBUG(dbgs() << "  [Layer2] Call to delinquent callee: "
                               << Callee->getName() << " at " << *CB << "\n");
@@ -3493,7 +3531,9 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   // or no delinquent loads in its loops).
   // Skip Layer 3 for always_inline functions — they will be inlined into their
   // callers, where Layer 2 (loop-based) prefetch will handle them properly.
-  if (PrefetchEnableCallChain && Candidates.empty() &&
+  // A function whose candidates the hot-site gate removed still had some, so
+  // that gate does not hand it this layer.
+  if (PrefetchEnableCallChain && Candidates.empty() && !NumColdSites &&
       !F.hasFnAttribute(Attribute::AlwaysInline)) {
     for (BasicBlock &BB : F) {
       // Skip blocks that are in loops
@@ -3505,6 +3545,8 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
           if (!Callee || Callee->isDeclaration() || Callee->empty())
             continue;
           if (!CachedInfo.FuncsWithDelinquentLoads.count(Callee))
+            continue;
+          if (isColdSite(CB))
             continue;
 
           LLVM_DEBUG(dbgs() << "  [Layer3] Call to delinquent callee: "
@@ -3538,6 +3580,14 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   NumCandidatesTotal += Layer3Count;
 
   LLVM_DEBUG(dbgs() << "  Layer 3 candidates: " << Layer3Count << "\n");
+
+  if (PrefetchVerboseDump && NumColdSites) {
+    std::string Line;
+    raw_string_ostream OS(Line);
+    OS << "[Prefetch] cold sites in " << F.getName() << ": " << NumColdSites
+       << " (percentile " << PrefetchHotSitePercentile << ")\n";
+    errs() << Line;
+  }
 
   // A prefetch names a line, not an address, so drop the candidates another
   // candidate's line already covers before spending the budget on them.
@@ -10692,6 +10742,7 @@ public:
     AU.addRequired<LoopInfoWrapperPass>();
     AU.addRequiredID(LoopSimplifyID);
     AU.addRequired<OptimizationRemarkEmitterWrapperPass>();
+    AU.addRequired<ProfileSummaryInfoWrapperPass>();
     AU.addRequired<ScalarEvolutionWrapperPass>();
     AU.addRequired<TargetLibraryInfoWrapperPass>();
     AU.addRequired<TargetTransformInfoWrapperPass>();
@@ -10713,6 +10764,7 @@ public:
     auto *SE = &getAnalysis<ScalarEvolutionWrapperPass>().getSE();
     auto *TTI = &getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
     auto *ORE = &getAnalysis<OptimizationRemarkEmitterWrapperPass>().getORE();
+    auto *PSI = &getAnalysis<ProfileSummaryInfoWrapperPass>().getPSI();
 
     // AA answers for any function this pass is not running on are built from
     // the analyses of that function, and the library info is one of them: an
@@ -10721,7 +10773,7 @@ public:
       return getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(G);
     };
 
-    UniversalDataPrefetch Impl(F, AA, BFI, DT, LI, SE, TTI, ORE, GetTLI);
+    UniversalDataPrefetch Impl(F, AA, BFI, DT, LI, SE, TTI, ORE, PSI, GetTLI);
     return Impl.run();
   }
 };
@@ -10786,6 +10838,7 @@ INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(LoopSimplify)
 INITIALIZE_PASS_DEPENDENCY(OptimizationRemarkEmitterWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(ProfileSummaryInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(TargetLibraryInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
@@ -10810,6 +10863,10 @@ UniversalDataPrefetchPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
   auto &TTI = AM.getResult<TargetIRAnalysis>(F);
   auto &ORE = AM.getResult<OptimizationRemarkEmitterAnalysis>(F);
+  // A module analysis cannot be computed from a function pass, so a pipeline
+  // that wants the gate asks for it with require<profile-summary>.
+  auto *PSI = AM.getResult<ModuleAnalysisManagerFunctionProxy>(F)
+                  .getCachedResult<ProfileSummaryAnalysis>(*F.getParent());
 
   // Library info on demand for whichever function a callee query names -- the
   // analysis is a pure function of the function and its module's triple.
@@ -10817,7 +10874,8 @@ UniversalDataPrefetchPass::run(Function &F, FunctionAnalysisManager &AM) {
     return AM.getResult<TargetLibraryAnalysis>(G);
   };
 
-  UniversalDataPrefetch Impl(F, &AA, &BFI, &DT, &LI, &SE, &TTI, &ORE, GetTLI);
+  UniversalDataPrefetch Impl(F, &AA, &BFI, &DT, &LI, &SE, &TTI, &ORE, PSI,
+                             GetTLI);
   bool Changed = Impl.run();
 
   if (!Changed)
