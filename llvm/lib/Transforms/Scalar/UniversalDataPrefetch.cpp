@@ -29,6 +29,7 @@
 #include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
@@ -985,7 +986,8 @@ static cl::opt<unsigned> PrefetchChasePayloadOffset(
     cl::desc("Bytes from the chased node for the second prefetch, on the "
              "side the loop's stride walks: a descending slot walk "
              "take the line before the node, an ascending one the line "
-             "after it (0 disables)."));
+             "after it. With the flag absent the distance is deriver instead:"
+             " candidate load's profiled average latency (0 disables)."));
 
 // A pointer produced in one loop and consumed in the next: the batch
 // pipeline. Loop A fills a pointer array (nodes[], rules[]); loop B, which
@@ -1350,8 +1352,9 @@ STATISTIC(NumSkippedBatchLead,
 STATISTIC(NumChasePipelines,
           "Chase-slot prefetches inserted behind the source's null test");
 STATISTIC(NumChasePayloadPrefetches,
-          "Chase payload prefetches at a fixed offset from the node, on the "
-          "side the slot stride walks");
+          "Chase payload prefetches the node: the distance spelled "
+          "or deriver from the profiled average latency, the side the slot "
+          "stride walks");
 STATISTIC(NumSkippedChaseCarrier,
           "Candidates whose address is carried by a pointer chase, not an "
           "induction variable");
@@ -1886,7 +1889,8 @@ private:
 
   // --- Step 5: Profitability ---
   bool isProfitable(const PrefetchCandidate &C, const PlacementDecision &P);
-  unsigned estimateHotPathCost(const PlacementDecision &P);
+  unsigned estimateHotPathCost(const PrefetchCandidate &C,
+                               const PlacementDecision &P);
   unsigned countHotPathInsts(Loop *L) const;
   void chargeBudget(unsigned Insts) { Budget -= std::min(Budget, Insts); }
   unsigned computeSliceCostTTI(const SmallVectorImpl<Instruction *> &Slice);
@@ -5663,6 +5667,29 @@ static Value *stripChaseCasts(Value *V) {
   }
 }
 
+/// The byte distance from the chased node to the payload line beside it.
+///
+/// The spelled flag wins when it names one: a layout whose pair the
+/// calibration misses is corrected by a value, not by a code change. A
+/// spelled zero is off, the convention every option in this pass keeps ---
+/// default-off means off until asked for, and a rebuild cannot turn the
+/// payload line on. With the flag absent the distance is derived from the
+/// candidate's own profile:its average latency as a byte count rounded
+/// down to a power of two. The mapping is a calibration, not a derivation
+/// -- nothing about waiting 174 cycles causes the payload to sit 128
+/// bytes from the node -- fixed by the one measured pair, leveldb's 174
+/// cycles and 128 bytes, and never rounding up, which the measurement
+/// independently insists on: the third line, at 192, loses to the two
+/// instructions its costs. A workload whose pair sits eleswhere gets the
+/// power of two below its average, which the spelled override corrects.
+///
+/// Shared by the codegen, the overhead charge and the budget floor, so
+/// the three never disagree about whether a payload line is coming.
+static uint64_t chasePayloadDistance(const PrefetchCandidate &C) {
+  if (PrefetchChasePayloadOffset.getNumOccurrences())
+    return (unsigned)PrefetchChasePayloadOffset;
+  return bit_floor((uint64_t)C.Profile.AvgLatency);
+}
 /// The load a chase hop leaves the loop carrying, if that is what \p V is:
 /// the load itself behind its casts, or the LCSSA phi the loop's exits
 /// funnel it through -- a phi outside the loop whose every incoming edge
@@ -8329,7 +8356,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // test and branch that guard the prefetches, and the calls.
     unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
     ComputeCost += 2; // the hop's null test and the branch
-    unsigned PrefetchCount = 1 + (PrefetchChasePayloadOffset ? 1 : 0);
+    unsigned PrefetchCount = 1 + (chasePayloadDistance(C) ? 1 : 0);
     Overhead = ((float)ComputeCost * PrefetchIpcMultiplier +
                 (float)L1LatencyCycles + PrefetchCount) *
                C.Profile.Count;
@@ -8420,7 +8447,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     return false;
   }
 
-  unsigned Cost = estimateHotPathCost(P);
+  unsigned Cost = estimateHotPathCost(C, P);
   if (Budget < Cost) {
     LLVM_DEBUG(dbgs() << "  [Budget] needs at least " << Cost
                       << " instructions, " << Budget << " left\n");
@@ -8444,7 +8471,9 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
 /// keep the speculative loads in bounds, neither of which is known until the
 /// code is there. It is used only to turn a candidate away that plainly does
 /// not fit; what a candidate is charged is what it actually added.
-unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) {
+unsigned
+  UniversalDataPrefetch::estimateHotPathCost(const PrefetchCandidate &C,
+                                             const PlacementDecision &P) {
   // The address and the call.
   unsigned Cost = 2;
 
@@ -8484,7 +8513,7 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     // hop's read, the null test and branch that guard the prefetches, and
     // the calls, one per line asked for.
     Cost += P.Indirect.PreIndexInsts.size() + 1 + 2 +
-            (1 + (PrefetchChasePayloadOffset ? 1u : 0u));
+            (1 + (chasePayloadDistance(C) ? 1u : 0u));
   } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
     // One address and one call per line of the span, all of them in the inner
     // preheader, which is on the enclosing loop's hot path.
@@ -10307,21 +10336,22 @@ bool UniversalDataPrefetch::generateChasePipelineCode(
   // its own allocation, and llvm.prefetch never faults, but poison is
   // still poison.
   int64_t PayloadOffsetVal = 0;
-  if (PrefetchChasePayloadOffset) {
-    const auto *SlotAddRec =
-        dyn_cast<SCEVAddRecExpr>(SE->getSCEV(A->getPointerOperand()));
-    const SCEVConstant *StepC =
-        SlotAddRec ? dyn_cast<SCEVConstant>(SlotAddRec->getStepRecurrence(*SE))
-                   : nullptr;
-    int64_t StepBytes = StepC ? StepC->getAPInt().getSExtValue() : 0;
-    if (StepBytes > 0)
-      PayloadOffsetVal = (int64_t)(unsigned)PrefetchChasePayloadOffset;
-    else if (StepBytes < 0)
-      PayloadOffsetVal = -(int64_t)(unsigned)PrefetchChasePayloadOffset;
-    else
-      LLVM_DEBUG(dbgs() << " No constant slot stride to side the payload "
-                        << "line with, prefetching the node alone\n");
-  }
+  uint64_t PayloadBytes = chasePayloadDistance(C);
+  const auto *SlotAddRec =
+      dyn_cast<SCEVAddRecExpr>(SE->getSCEV(A->getPointerOperand()));
+  const SCEVConstant *StepC =
+      SlotAddRec ? dyn_cast<SCEVConstant>(SlotAddRec->getStepRecurrence(*SE))
+                 : nullptr;
+  int64_t StepBytes = StepC ? StepC->getAPInt().getSExtValue() : 0;
+  if (StepBytes > 0)
+    PayloadOffsetVal = (int64_t)PayloadBytes;
+  else if (StepBytes < 0)
+    PayloadOffsetVal = -(int64_t)PayloadBytes;
+  if (!PayloadOffsetVal)
+    LLVM_DEBUG(dbgs() << " No constant slot stride to side the payload "
+                      << "line with or distance to size it with, "
+                      << " prefetching the node alone\n");
+
   CallInst *First = emitPrefetch(B, NNPtr, &C.Profile);
   CallInst *Last = First;
   if (PayloadOffsetVal) {
@@ -10894,7 +10924,7 @@ bool UniversalDataPrefetch::run() {
     // again without them before giving up on the candidate. The ones for the
     // loads deeper down go first: each of those is a whole second clone of the
     // slice, where an index prefetch is one address and a call.
-    if (estimateHotPathCost(P) > Budget && P.numDeepPrefetches() > 0) {
+    if (estimateHotPathCost(C, P) > Budget && P.numDeepPrefetches() > 0) {
       LLVM_DEBUG(dbgs() << "  Does not fit in " << Budget
                         << " instructions; retrying without the prefetches for "
                            "the deeper loads\n");
@@ -10910,7 +10940,7 @@ bool UniversalDataPrefetch::run() {
                              /*WithDeepPrefetches=*/false);
     }
 
-    if (estimateHotPathCost(P) > Budget && P.numIndexPrefetches() > 0) {
+    if (estimateHotPathCost(C, P) > Budget && P.numIndexPrefetches() > 0) {
       LLVM_DEBUG(dbgs() << "  Does not fit in " << Budget
                         << " instructions; retrying without the index "
                            "prefetches\n");
