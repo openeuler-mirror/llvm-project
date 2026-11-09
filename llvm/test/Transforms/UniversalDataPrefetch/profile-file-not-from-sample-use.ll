@@ -9,6 +9,9 @@
 ; The sample profile here is the load profile itself, which is what the
 ; fallback made of it. It must reach SampleProfileLoader and nothing else, so no
 ; prefetch is placed, and a warning says where the prefetcher's profile goes.
+;
+; With both options set, the hot-site gate is turned off: this file still gives
+; the module a profile summary, but carries no execution counts to judge by.
 
 ; RUN: llvm-create-load-profile --output=%t.afdo --function=indirect:3:400:10000
 ; RUN: opt --thinlto-bc %s -o %t.bc
@@ -24,7 +27,7 @@
 ; RUN: llvm-lto2 run %t.bc -o %t.both -r %t.bc,indirect,px \
 ; RUN:     --thinlto-threads=1 --filetype=asm \
 ; RUN:     --lto-sample-profile-file=%t.afdo -prefetch-profile-file=%t.afdo \
-; RUN:     -enable-universal-prefetcher \
+; RUN:     -enable-universal-prefetcher -prefetch-hot-site-percentile=0 \
 ; RUN:     -prefetch-use-ring-buffer=false -prefetch-max-miss-density=0 2>&1 \
 ; RUN:   | FileCheck %s --check-prefix=NOWARN --allow-empty
 ; RUN: FileCheck %s --check-prefix=BOTH < %t.both.1
