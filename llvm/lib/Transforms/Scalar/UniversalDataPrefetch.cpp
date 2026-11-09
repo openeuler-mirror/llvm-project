@@ -29,6 +29,7 @@
 #include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
@@ -973,6 +974,32 @@ static cl::opt<unsigned> PrefetchChainLocality(
     cl::desc("Locality hint (0-3) for a chain-slot prefetch, the default 1 "
              "saying the slot is read once and not kept."));
 
+// The chase pipeline: a chase whose slot the chain direction cannot name,
+// because the projection from the carrier to the load runs through a GEP
+// whose index the loop varies -- the level of a skiplist walk -- and whose
+// carrier sits in an enclosing loop, because the compiler restructured the
+// walk into a nest. What the loop guards by testing the chased value for
+// null is the lead: the compare body between this iteration's tower read
+// and the next one's key load. The pipeline reads the NEXT hop's slot
+// inside that guard -- the same read the loop makes an advance-iteration
+// later, moved earlier -- and prefetches what the hop names. Off by
+// default like the chain and batch variant.
+static cl::opt<bool> PrefetchChasePipeLine(
+    "prefetch-chase-pipeline", cl::init(false), cl::Hidden,
+    cl::desc("Prefetch a load read through a pointer the loop is chasing, "
+             "by reading the next hop's slot inside the source's own null "
+             "test and prefetching what it names."));
+
+// The line the loop reads through the node the hop names, at a fixed
+// distance from it.
+static cl::opt<unsigned> PrefetchChasePayloadOffset(
+    "prefetch-chase-payload-offset", cl::init(0), cl::Hidden,
+    cl::desc("Bytes from the chased node for the second prefetch, on the "
+             "side the loop's stride walks: a descending slot walk "
+             "take the line before the node, an ascending one the line "
+             "after it. With the flag absent the distance is deriver instead:"
+             " candidate load's profiled average latency (0 disables)."));
+
 // A pointer produced in one loop and consumed in the next: the batch
 // pipeline. Loop A fills a pointer array (nodes[], rules[]); loop B, which
 // runs after A, dereferences the stored pointers at a fixed offset and is
@@ -1335,6 +1362,15 @@ STATISTIC(NumSkippedBatchAlias,
           "rewritten between the loops");
 STATISTIC(NumSkippedBatchLead,
           "Batch-pipeline candidates whose structural lead is below the floor");
+STATISTIC(NumChasePipelines,
+          "Chase-slot prefetches inserted behind the source's null test");
+STATISTIC(NumChasePayloadPrefetches,
+          "Chase payload prefetches the node: the distance spelled "
+          "or deriver from the profiled average latency, the side the slot "
+          "stride walks");
+STATISTIC(NumSkippedChaseCarrier,
+          "Candidates whose address is carried by a pointer chase, not an "
+          "induction variable");
 
 /// Which gate last refused a candidate, for `-prefetch-verbose-dump` to name.
 ///
@@ -1403,7 +1439,20 @@ enum class PrefetchDirection {
   // lead is the boundary between the loops rather than a distance in
   // either, and the address is the store's own value operand -- the first
   // direction that speculates nothing.
-  DirectionBBatch
+  DirectionBBatch,
+  // A load read through a pointer the loop is chasing -- the next node's
+  // key in a skiplist walk, where the tower read's result is both the
+  // chase's next value and the candidate's base. The distance is the one
+  // hop the chase itself defines, as the chain direction's is its one
+  // step; what the chain direction cannot do here is name the slot, its
+  // projection running through a GEP whose index the loop varies, and
+  // what no distance can do is say where the walk stands n iterations
+  // out -- that is data. The hop is read inside the source's own null
+  // test, where the node the chase just named is already validated, so
+  // the test stands in for the clamp the other clone-load directions
+  // build, and the prefetches are guarded by the hop's own null test in
+  // a diamond the rest of the arm runs around.
+  DirectionBChase
 };
 
 /// A delinquent load identified as a prefetch candidate.
@@ -1856,7 +1905,8 @@ private:
 
   // --- Step 5: Profitability ---
   bool isProfitable(const PrefetchCandidate &C, const PlacementDecision &P);
-  unsigned estimateHotPathCost(const PlacementDecision &P);
+  unsigned estimateHotPathCost(const PrefetchCandidate &C,
+                               const PlacementDecision &P);
   unsigned countHotPathInsts(Loop *L) const;
   void chargeBudget(unsigned Insts) { Budget -= std::min(Budget, Insts); }
   unsigned computeSliceCostTTI(const SmallVectorImpl<Instruction *> &Slice);
@@ -1864,6 +1914,8 @@ private:
   // --- Step 6: Code generation ---
   bool generateCode(PrefetchCandidate &C, const PlacementDecision &P);
   bool generateChainPrefetchCode(PrefetchCandidate &C,
+                                 const PlacementDecision &P);
+  bool generateChasePipelineCode(PrefetchCandidate &C,
                                  const PlacementDecision &P);
   bool generateBatchPrefetchCode(PrefetchCandidate &C,
                                  const PlacementDecision &P);
@@ -5637,6 +5689,107 @@ static BranchInst *findNullGuard(const LoadInst &LI, const DominatorTree &DT,
   return nullptr;
 }
 
+/// The chain of GEPs \p Ptr is built from, collected leaf-first, and the
+/// value at its root: the first thing that is not a GEP or a cast, which is
+/// the base every offset in the chain is taken from.
+static Value *gepChainRoot(Value *Ptr,
+                           SmallVectorImpl<GetElementPtrInst *> &Chain) {
+  Value *P = Ptr->stripPointerCasts();
+  while (auto *GEP = dyn_cast<GetElementPtrInst>(P)) {
+    Chain.push_back(GEP);
+    P = GEP->getPointerOperand()->stripPointerCasts();
+  }
+  return P;
+}
+
+/// A pointer the chase reads as an integer and casts back -- the RCU idiom,
+/// and the atomic tower read of a skiplist -- is the same value either way,
+/// so the cast is stepped through exactly as findNullGuard steps through
+/// it: the bits are the pointer, and the cast computes nothing.
+static Value *stripChaseCasts(Value *V) {
+  for (;;) {
+    V = V->stripPointerCasts();
+    if (auto *I2P = dyn_cast<IntToPtrInst>(V)) {
+      V = I2P->getOperand(0);
+      continue;
+    }
+    return V;
+  }
+}
+
+/// The byte distance from the chased node to the payload line beside it.
+///
+/// The spelled flag wins when it names one: a layout whose pair the
+/// calibration misses is corrected by a value, not by a code change. A
+/// spelled zero is off, the convention every option in this pass keeps ---
+/// default-off means off until asked for, and a rebuild cannot turn the
+/// payload line on. With the flag absent the distance is derived from the
+/// candidate's own profile:its average latency as a byte count rounded
+/// down to a power of two. The mapping is a calibration, not a derivation
+/// -- nothing about waiting 174 cycles causes the payload to sit 128
+/// bytes from the node -- fixed by the one measured pair, leveldb's 174
+/// cycles and 128 bytes, and never rounding up, which the measurement
+/// independently insists on: the third line, at 192, loses to the two
+/// instructions its costs. A workload whose pair sits eleswhere gets the
+/// power of two below its average, which the spelled override corrects.
+///
+/// Shared by the codegen, the overhead charge and the budget floor, so
+/// the three never disagree about whether a payload line is coming.
+static uint64_t chasePayloadDistance(const PrefetchCandidate &C) {
+  if (PrefetchChasePayloadOffset.getNumOccurrences())
+    return (unsigned)PrefetchChasePayloadOffset;
+  return bit_floor((uint64_t)C.Profile.AvgLatency);
+}
+/// The load a chase hop leaves the loop carrying, if that is what \p V is:
+/// the load itself behind its casts, or the LCSSA phi the loop's exits
+/// funnel it through -- a phi outside the loop whose every incoming edge
+/// carries the same value from inside it, so the program chooses nothing
+/// at it and it is the hop wearing a name tag. Anything else -- a value
+/// from before the loop, a choice between different values -- is not a
+/// hop this loop made.
+static LoadInst *chaseHopLoad(Value *V, const Loop &L) {
+  V = stripChaseCasts(V);
+  if (auto *PN = dyn_cast<PHINode>(V)) {
+    if (L.contains(PN->getParent()))
+      return nullptr;
+    Instruction *Hop = nullptr;
+    for (unsigned I = 0; I < PN->getNumIncomingValues(); ++I) {
+      auto *Incoming =
+          dyn_cast<Instruction>(stripChaseCasts(PN->getIncomingValue(I)));
+      if (!Incoming || !L.contains(Incoming->getParent()) ||
+          (Hop && Hop != Incoming))
+        return nullptr;
+      Hop = Incoming;
+    }
+    return dyn_cast<LoadInst>(Hop);
+  }
+  auto *Carry = dyn_cast<LoadInst>(V);
+  if (!Carry || !L.contains(Carry->getParent()))
+    return nullptr;
+  return Carry;
+}
+
+/// Whether \p R is the carried base of a pointer chase through \p L: a PHI
+/// defined outside the loop, with an incoming value that is a load inside
+/// it reading through \p R itself -- x, carried across the loop by
+/// inttoptr(x->next[level]). The loop's own induction variable, if it has
+/// one, indexes a slot of the node the chase stands on; it does not say
+/// where the chase stands, and no distance picked along it says what the
+/// loop will read that far ahead. Only the recurrence says that, and this
+/// is it.
+static bool isChaseCarrier(const Value *R, const Loop &L) {
+  auto *PN = dyn_cast<PHINode>(R);
+  for (unsigned I = 0; I < PN->getNumIncomingValues(); ++I) {
+    auto *Carry = chaseHopLoad(PN->getIncomingValue(I), L);
+    if (!Carry)
+      continue;
+    SmallVector<GetElementPtrInst *, 4> CarryChain;
+    if (gepChainRoot(Carry->getPointerOperand(), CarryChain) == R)
+      return true;
+  }
+  return false;
+}
+
 /// Whether \p LI can be read with SVE's non-faulting load. The instruction
 /// exists in one scalar width per element size, so what it can stand in for is
 /// an ordinary integer load of one of those widths.
@@ -6547,7 +6700,65 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
                       << IterTime << " cycles of body to land behind\n");
     return true;
   }
-
+  if (PrefetchChasePipeLine && P.Indirect.IndexLoads.size() == 1) {
+    LoadInst *A = P.Indirect.IndexLoads.front();
+    SmallVector<GetElementPtrInst *, 4> ChaseChain;
+    Value *Carrier = gepChainRoot(A->getPointerOperand(), ChaseChain);
+    if (isChaseCarrier(Carrier, *C.L)) {
+      if (IterTime < PrefetchChainMinIteration) {
+        LLVM_DEBUG(dbgs() << "  Chase hop needs a body to land behind, "
+                          << IterTime << " is too little, skipping\n");
+        PREFETCH_SKIP(NumSkippedChainCover);
+        return false;
+      }
+      Value *Tested = nullptr;
+      BranchInst *NullBr = findNullGuard(*C.Load, *DT, *C.L, Tested);
+      if (!NullBr || Tested->stripPointerCasts() != A) {
+        LLVM_DEBUG(dbgs() << "  The source's null test on the chased value "
+                          << "does not guard the candidate, skipping\n");
+        PREFETCH_SKIP(NumSkippedSafety);
+        return false;
+      }
+      auto *Cmp = cast<ICmpInst>(NullBr->getCondition());
+      BasicBlock *NonNullArm = Cmp->getPredicate() == ICmpInst::ICMP_EQ
+                                   ? NullBr->getSuccessor(1)
+                                   : NullBr->getSuccessor(0);
+      auto AvailableAtArm = [&](const Value *V) -> bool {
+        auto *I = dyn_cast<Instruction>(V);
+        if (!I)
+          return true;
+        if (I->getParent() == NonNullArm)
+          return isa<PHINode>(I);
+        return DT->dominates(I->getParent(), NonNullArm);
+      };
+      bool IndicesAvailable = true;
+      for (const GetElementPtrInst *GEP : ChaseChain) {
+        for (unsigned K = 1; K < GEP->getNumOperands(); ++K) {
+          if (!AvailableAtArm(GEP->getOperand(K))) {
+            IndicesAvailable = false;
+            break;
+          }
+        }
+        if (!IndicesAvailable)
+          break;
+      }
+      if (!IndicesAvailable) {
+        LLVM_DEBUG(dbgs() << "  A slot index is not available at the null "
+                             "test's arm, skipping\n");
+        PREFETCH_SKIP(NumSkippedSafety);
+        return false;
+      }
+      P.Dir = PrefetchDirection::DirectionBChase;
+      P.TargetLoop = C.L;
+      P.DataDistance = 1;
+      P.IterTime = IterTime;
+      LLVM_DEBUG(dbgs() << "  [DirectionBChase] next hop through "
+                        << A->getNameOrAsOperand() << ", carried by "
+                        << Carrier->getNameOrAsOperand() << ", " << IterTime
+                        << " cycles of compare body to land behind\n");
+      return true;
+    }
+  }
   // The data prefetch is always worth issuing: reaching &b[...] means
   // reading a[iv+n], which both codegen paths do ahead of time. What
   // covers the reads the clone itself makes is scheduled below, once the
@@ -7846,6 +8057,15 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
       return P;
     }
+    if (PrefetchChasePipeLine) {
+      SmallVector<GetElementPtrInst *, 4> ChaseChain;
+      if (isChaseCarrier(gepChainRoot(LoadPtr, ChaseChain), *C.L)) {
+        LLVM_DEBUG(dbgs() << "  Address is carried by a pointer chase, not "
+                          << "advanced by an induction variable, skipping\n");
+        PREFETCH_SKIP(NumSkippedChaseCarrier);
+        return P;
+      }
+    }
 
     unsigned IterTime = estimateIterationTime(C.L);
     LLVM_DEBUG(dbgs() << "  [findPlacement] IterTime=" << IterTime << "\n");
@@ -8103,7 +8323,8 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   if (P.TargetLoop && C.Profile.AvgLatency > 0 &&
       P.Dir != PrefetchDirection::DirectionBIndirect &&
       P.Dir != PrefetchDirection::DirectionBChain &&
-      P.Dir != PrefetchDirection::DirectionBBatch) {
+      P.Dir != PrefetchDirection::DirectionBBatch &&
+      P.Dir != PrefetchDirection::DirectionBChase) {
     unsigned IterTime = estimateIterationTime(P.TargetLoop);
     if (IterTime > 0) {
       unsigned Dist = P.Distance;
@@ -8175,6 +8396,19 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // registers both times, so it is compute, not latency, and rides the IPC
     // multiplier with the rest.
     Overhead = ((float)ComputeCost * 2 * PrefetchIpcMultiplier + CopyCost + 1) *
+               C.Profile.Count;
+  } else if (P.Dir == PrefetchDirection::DirectionBChase) {
+    // The next hop's slot, read inside the source's own null test: the GEP
+    // chain cloned on the chased value, the read itself -- a hit, being on
+    // the line the candidate's own load of the node header brings in,
+    // except where the slot sits in the node's second line and the read is
+    // then the prefetch for the next iteration's tower load -- the null
+    // test and branch that guard the prefetches, and the calls.
+    unsigned ComputeCost = computeSliceCostTTI(P.Indirect.PreIndexInsts);
+    ComputeCost += 2; // the hop's null test and the branch
+    unsigned PrefetchCount = 1 + (chasePayloadDistance(C) ? 1 : 0);
+    Overhead = ((float)ComputeCost * PrefetchIpcMultiplier +
+                (float)L1LatencyCycles + PrefetchCount) *
                C.Profile.Count;
   } else if (P.Dir == PrefetchDirection::DirectionBIndirect &&
       !P.Indirect.IndexLoads.empty()) {
@@ -8263,7 +8497,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     return false;
   }
 
-  unsigned Cost = estimateHotPathCost(P);
+  unsigned Cost = estimateHotPathCost(C, P);
   if (Budget < Cost) {
     LLVM_DEBUG(dbgs() << "  [Budget] needs at least " << Cost
                       << " instructions, " << Budget << " left\n");
@@ -8287,7 +8521,9 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
 /// keep the speculative loads in bounds, neither of which is known until the
 /// code is there. It is used only to turn a candidate away that plainly does
 /// not fit; what a candidate is charged is what it actually added.
-unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) {
+unsigned
+  UniversalDataPrefetch::estimateHotPathCost(const PrefetchCandidate &C,
+                                             const PlacementDecision &P) {
   // The address and the call.
   unsigned Cost = 2;
 
@@ -8320,6 +8556,14 @@ unsigned UniversalDataPrefetch::estimateHotPathCost(const PlacementDecision &P) 
     if (Info.ChainLoad &&
         canUseNonFaultingLoad(Info.ChainLoad, /*AllowAtomic=*/true))
       Cost += 3;
+  } else if (P.Dir == PrefetchDirection::DirectionBChase) {
+    // The slot chain cloned on the chased value -- the in-loop GEPs the
+    // analysis collected, plus the one that leads from the carrier to the
+    // tower, which sits outside the loop and is not in that list -- the
+    // hop's read, the null test and branch that guard the prefetches, and
+    // the calls, one per line asked for.
+    Cost += P.Indirect.PreIndexInsts.size() + 1 + 2 +
+            (1 + (chasePayloadDistance(C) ? 1u : 0u));
   } else if (P.Dir == PrefetchDirection::DirectionBPromoted) {
     // One address and one call per line of the span, all of them in the inner
     // preheader, which is on the enclosing loop's hot path.
@@ -10061,6 +10305,143 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   return true;
 }
 
+/// The chase pipeline's codegen: read the next hop's slot inside the source's
+/// own null test, and prefetch what the hop names.
+///
+/// What the loop does with the node the chase reads -- the compare body --
+/// is the lead, and the null test is what makes the hop's slot safe to read
+/// there: the node has been validated, the slot the same one the loop reads
+/// an advance-iteration later under the invariant that a node reachable at
+/// this level has height above it. The hop's own value has not been
+/// validated, so the prefetches wait behind a test of their own, in a
+/// diamond the rest of the arm runs around; the slot read itself needs no
+/// such guard, being the read the loop is about to make anyway.
+bool UniversalDataPrefetch::generateChasePipelineCode(
+    PrefetchCandidate &C, const PlacementDecision &P) {
+  LoadInst *A = P.Indirect.IndexLoads.front();
+  Loop *L = P.TargetLoop;
+
+  // Where the source's own null test has cleared the chased value. The
+  // placement saw this; codegen looks again rather than carrying blocks
+  // across the two, the same way it re-derives everything else.
+  Value *Tested = nullptr;
+  BranchInst *NullBr = findNullGuard(*C.Load, *DT, *L, Tested);
+  if (!NullBr || Tested->stripPointerCasts() != A) {
+    LLVM_DEBUG(dbgs() << "  The source's null test on the chased value is "
+                      << "gone, skipping\n");
+    PREFETCH_SKIP(NumSkippedSafety);
+    return false;
+  }
+  auto *Cmp = cast<ICmpInst>(NullBr->getCondition());
+  BasicBlock *NonNullArm = Cmp->getPredicate() == ICmpInst::ICMP_EQ
+                               ? NullBr->getSuccessor(1)
+                               : NullBr->getSuccessor(0);
+  // The arm's first instruction, before the candidate and everything else
+  // the advance iteration does with the node. What the hop read waits on
+  // is the chase result the loop has just waited on itself, so the slot
+  // read issues as early as the node is knowable.
+  Instruction *RestStart = &*NonNullArm->getFirstInsertionPt();
+  IRBuilder<> B(RestStart);
+
+  // The next node as a pointer, the value the chase just read. A fresh
+  // cast rather than the loop's own: the loop's inttoptr may sit after the
+  // insertion point, and the cast computes nothing either way.
+  Value *Next = A->getType()->isPointerTy()
+                    ? (Value *)A
+                    : B.CreateIntToPtr(A, B.getPtrTy(), "chase.next");
+  // The slot the chase reads, as the loop builds it -- the same GEP chain,
+  // the same indices, in the same order -- rebuilt on the node the chase
+  // just named: the read the loop makes an advance-iteration later, moved
+  // to where its result has an iteration of compare body to land behind.
+  SmallVector<GetElementPtrInst *, 4> Chain;
+  gepChainRoot(A->getPointerOperand(), Chain);
+  Value *Slot = Next;
+  for (GetElementPtrInst *GEP : reverse(Chain)) {
+    SmallVector<Value *, 4> Idxs;
+    for (unsigned K = 1; K < GEP->getNumOperands(); ++K)
+      Idxs.push_back(GEP->getOperand(K));
+    Slot = GEP->isInBounds() ? B.CreateInBoundsGEP(GEP->getSourceElementType(),
+                                                   Slot, Idxs, "chase.slot")
+                             : B.CreateGEP(GEP->getSourceElementType(), Slot,
+                                           Idxs, "chase.slot");
+  }
+
+  // The hop's own value, read as the loop will read it: the same width, the
+  // same alignment, and the same ordering -- a second acquire of an address
+  // the program acquires itself an iteration later is one more edge than
+  // it asked for and never fewer.
+  auto *NN = B.CreateAlignedLoad(A->getType(), Slot, A->getAlign(), "chase.nn");
+  if (A->isAtomic())
+    NN->setAtomic(A->getOrdering(), A->getSyncScopeID());
+  Value *NNPtr = A->getType()->isPointerTy()
+                     ? (Value *)NN
+                     : B.CreateIntToPtr(NN, B.getPtrTy(), "chase.nn.p");
+  Value *NonNull = B.CreateICmpNE(NN, ConstantInt::get(NN->getType(), 0),
+                                  "chase.nn.nonnull");
+
+  // What the prefetches ask for: the node the hop names -- the line the
+  // next advance iteration's key load and tower read sit on -- and, when
+  // the loop reads a payload at a fixed distance from the node, that
+  // line. The payload GEP is deliberately not in-bounds: the payload is
+  // its own allocation, and llvm.prefetch never faults, but poison is
+  // still poison.
+  int64_t PayloadOffsetVal = 0;
+  uint64_t PayloadBytes = chasePayloadDistance(C);
+  const auto *SlotAddRec =
+      dyn_cast<SCEVAddRecExpr>(SE->getSCEV(A->getPointerOperand()));
+  const SCEVConstant *StepC =
+      SlotAddRec ? dyn_cast<SCEVConstant>(SlotAddRec->getStepRecurrence(*SE))
+                 : nullptr;
+  int64_t StepBytes = StepC ? StepC->getAPInt().getSExtValue() : 0;
+  if (StepBytes > 0)
+    PayloadOffsetVal = (int64_t)PayloadBytes;
+  else if (StepBytes < 0)
+    PayloadOffsetVal = -(int64_t)PayloadBytes;
+  if (!PayloadOffsetVal)
+    LLVM_DEBUG(dbgs() << " No constant slot stride to side the payload "
+                      << "line with or distance to size it with, "
+                      << " prefetching the node alone\n");
+
+  CallInst *First = emitPrefetch(B, NNPtr, &C.Profile);
+  CallInst *Last = First;
+  if (PayloadOffsetVal) {
+    Value *Payload = B.CreateGEP(
+        B.getInt8Ty(), NNPtr,
+        ConstantInt::get(B.getInt64Ty(), PayloadOffsetVal), "chase.payload");
+    Last = emitPrefetch(B, Payload, &C.Profile);
+    ++NumChasePayloadPrefetches;
+  }
+  // Prefetches read the hop's value before the loop has validated it
+  // as a node, so they go where only a non-null hop reaches. The rest of
+  // the arm -- the candidate load and the compare the lead is measured
+  // against -- runs either way.
+  BasicBlock *Arm = NonNullArm;
+  BasicBlock *Guarded =
+      SplitBlock(Arm, First, DT, LI, nullptr, "chase.guarded");
+  BasicBlock *Tail =
+      SplitBlock(Guarded, RestStart, DT, LI, nullptr, "chase.tail");
+  Instruction *OldBr = Arm->getTerminator();
+  IRBuilder<> ArmB(OldBr);
+  ArmB.CreateCondBr(NonNull, Guarded, Tail);
+  OldBr->eraseFromParent();
+  DT->insertEdge(Arm, Tail);
+  // The blocks SCEV recorded the loop's exits against may have moved into
+  // the tail.
+  SE->forgetLoop(L);
+  ChangedCFG = true;
+  ++NumChasePipelines;
+
+  LLVM_DEBUG(dbgs() << "  Inserted chase pipeline: " << *NN << "\n"
+                    << "  Prefetching: " << *First << "\n");
+  if (Last != First)
+    LLVM_DEBUG(dbgs() << "  Prefetching: " << *Last << "\n");
+  ORE->emit(OptimizationRemark(DEBUG_TYPE, "ChasePrefetchInserted", C.Load)
+            << "Inserted chase-pipeline prefetch(hop-1, payload offset="
+            << ore::NV("offset", PayloadOffsetVal) << ")");
+
+  return true;
+}
+
 /// Cover the span the short inner loop is about to read, at a distance counted
 /// in the enclosing loop's iterations. The prefetches go in the inner loop's
 /// preheader, which runs once per outer iteration, so this is an outer-loop
@@ -10183,6 +10564,9 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 
   if (P.Dir == PrefetchDirection::DirectionBChain)
     return generateChainPrefetchCode(C, P);
+
+  if (P.Dir == PrefetchDirection::DirectionBChase)
+    return generateChasePipelineCode(C, P);
 
   if (P.Dir == PrefetchDirection::DirectionBBatch)
     return generateBatchPrefetchCode(C, P);
@@ -10590,7 +10974,7 @@ bool UniversalDataPrefetch::run() {
     // again without them before giving up on the candidate. The ones for the
     // loads deeper down go first: each of those is a whole second clone of the
     // slice, where an index prefetch is one address and a call.
-    if (estimateHotPathCost(P) > Budget && P.numDeepPrefetches() > 0) {
+    if (estimateHotPathCost(C, P) > Budget && P.numDeepPrefetches() > 0) {
       LLVM_DEBUG(dbgs() << "  Does not fit in " << Budget
                         << " instructions; retrying without the prefetches for "
                            "the deeper loads\n");
@@ -10606,7 +10990,7 @@ bool UniversalDataPrefetch::run() {
                              /*WithDeepPrefetches=*/false);
     }
 
-    if (estimateHotPathCost(P) > Budget && P.numIndexPrefetches() > 0) {
+    if (estimateHotPathCost(C, P) > Budget && P.numIndexPrefetches() > 0) {
       LLVM_DEBUG(dbgs() << "  Does not fit in " << Budget
                         << " instructions; retrying without the index "
                            "prefetches\n");
@@ -10710,7 +11094,8 @@ bool UniversalDataPrefetch::run() {
     dbgs() << "  Candidates: " << Candidates.size() << "\n";
     dbgs() << "  Prefetches inserted: "
            << (NumPrefetchesDirB + NumPrefetchesDirBIndirect +
-               NumPrefetchesDirA + NumPromotedPrefetches)
+               NumPrefetchesDirA + NumPromotedPrefetches + NumChasePipelines +
+               NumChasePayloadPrefetches)
            << "\n";
     dbgs() << "  Skipped (profit): " << NumSkippedProfit << "\n";
     dbgs() << "  Skipped (budget): " << NumSkippedBudget << "\n";
