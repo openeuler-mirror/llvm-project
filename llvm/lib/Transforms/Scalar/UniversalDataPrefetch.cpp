@@ -1375,6 +1375,8 @@ STATISTIC(NumChasePayloadPrefetches,
 STATISTIC(NumSkippedChaseCarrier,
           "Candidates whose address is carried by a pointer chase, not an "
           "induction variable");
+STATISTIC(NumSkippedConditionalRead,
+          "Loads skipped as the loop runs them only conditionally");
 
 /// Which gate last refused a candidate, for `-prefetch-verbose-dump` to name.
 ///
@@ -6065,9 +6067,10 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // Borrowed for its isSafeToExpand query on the induction variable's step;
   // nothing is expanded here. The step has to be rebuildable in the preheader
   // for a run-time-step loop to be usable at all, and the answer must be the
-  // same one codegen will get, so it is asked before the candidate is accepted
-  // rather than after work has been done on it.
-  SCEVExpander StepProbe(*SE, TargetLoad->getDataLayout(), "prefetch_step");
+  // same one codegen will get, so it is asked before the candidate is
+  // accepted rather than after work has been done on it.
+  SCEVExpander StepProbe(*SE, TargetLoad->getModule()->getDataLayout(),
+                         "prefetch_step");
 
   // Only process loads in the main loop body, not in epilogue/exit blocks
   // that are created by loop unrolling. The load's block must be dominated
@@ -6078,8 +6081,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   }
 
   // Unrolling leaves epilogue blocks inside the loop that the header does not
-  // dominate; the cloned address computation has to be reachable from wherever
-  // the prefetch is placed, so those are out.
+  // dominate; the cloned address computation has to be reachable from
+  // wherever the prefetch is placed, so those are out.
   if (!DT->dominates(L->getHeader(), TargetLoad->getParent())) {
     PREFETCH_SKIP(NumSkippedIndirect);
     return false;
@@ -6103,16 +6106,16 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
 
   // The step an induction variable is accepted for. A constant step is always
   // taken. A step the loop only learns at run time is taken when the option
-  // allows it and the value can be rebuilt where the clamp needs it -- the step
-  // of an affine recurrence is loop-invariant by construction, but
+  // allows it and the value can be rebuilt where the clamp needs it -- the
+  // step of an affine recurrence is loop-invariant by construction, but
   // "loop-invariant" is not the same as "safe to materialise": a udiv in it
   // would be a division hoisted out of whatever guarded it.
   //
   // Two places below decide what the induction variable is -- the DFS, which
   // stops there, and the PostOrder scan, which records it -- and they have to
   // decide it the same way. A PHI the DFS declines to recognise is walked
-  // through as an ordinary value, and the scan then refuses the whole slice for
-  // having found no induction variable at all.
+  // through as an ordinary value, and the scan then refuses the whole slice
+  // for having found no induction variable at all.
   auto stepUsable = [&](const SCEV *StepSCEV) {
     return isa<SCEVConstant>(StepSCEV) || (PrefetchNonConstantIndirectStep &&
                                            StepProbe.isSafeToExpand(StepSCEV));
@@ -6158,12 +6161,13 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     if (!Expanded)
       Visited.insert(I);
 
-    // An instruction outside the loop is not cloned: the clone uses the value
-    // itself, which is the same value on every iteration. That works only where
-    // the value is already computed by the time the clone runs, and an
-    // instruction outside this loop need not be -- a sibling loop's, or one in
-    // a block reached only on the way out. Cloning cannot rescue it either,
-    // since what it is built from is outside the slice, so the candidate goes.
+    // An instruction outside the loop is not cloned: the clone uses the
+    // value itself, which is the same value on every iteration. That works
+    // only where the value is already computed by the time the clone runs,
+    // and an instruction outside this loop need not be -- a sibling loop's,
+    // or one in a block reached only on the way out. Cloning cannot rescue
+    // it either, since what it is built from is outside the slice, so the
+    // candidate goes.
     if (!Expanded && !L->contains(I->getParent())) {
       if (!DT->dominates(I, &*L->getHeader()->getFirstInsertionPt())) {
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Slice operand from outside "
@@ -6182,14 +6186,16 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       Worklist.push_back({I, true});
 
       if (auto *PN = dyn_cast<PHINode>(I)) {
-        // The induction variable is substituted wholesale, so its incoming
-        // values -- the increment, and through it the IV again -- are no part
-        // of the address computation and would only be cloned dead.
+        // The induction variable is substituted wholesale, so its
+        // incoming values -- the increment, and through it the IV again
+        // -- are no part of the address computation and would only be
+        // cloned dead.
         if (isLoopIV(PN))
           continue;
-        // A header PHI that is not the induction variable may still be one the
-        // loop body feeds across the back edge. The clone takes the carried
-        // value in its place, so that value is what the slice needs.
+        // A header PHI that is not the induction variable may still be
+        // one the loop body feeds across the back edge. The clone takes
+        // the carried value in its place, so that value is what the
+        // slice needs.
         Value *Carried = nullptr;
         if (matchCarriedPhi(PN, L, Carried)) {
           Info.CarriedPhis[PN] = Carried;
@@ -6198,21 +6204,22 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
               Worklist.push_back({CarriedInst, false});
           continue;
         }
-        // The carried value feeding back into the PHI is the one recurrence
-        // worth having: the load's own result as its own next index. The
-        // address slice below is a projection of it, and the prefetch runs
-        // the load one step early rather than computing an address further
-        // ahead. Recognised only when the option is on; nothing downstream
-        // looks at ChainPhi otherwise.
+        // The carried value feeding back into the PHI is the one
+        // recurrence worth having: the load's own result as its own
+        // next index. The address slice below is a projection of it,
+        // and the prefetch runs the load one step early rather than
+        // computing an address further ahead. Recognised only when the
+        // option is on; nothing downstream looks at ChainPhi otherwise.
         if (PrefetchChainPipeline && matchChainPhi(PN, L, TargetLoad)) {
           Info.ChainPhi = PN;
           Info.ChainLoad = TargetLoad;
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] Chain PHI: " << *PN << "\n");
           continue;
         }
-        // Any other PHI merges the arms of a branch or a switch. What that
-        // terminator tests is not one of the PHI's operands but is needed to
-        // rebuild it as selects, so pull it into the slice too.
+        // Any other PHI merges the arms of a branch or a switch. What
+        // that terminator tests is not one of the PHI's operands but is
+        // needed to rebuild it as selects, so pull it into the slice
+        // too.
         IndirectAccessInfo::SelectRecipe R;
         if (!buildPhiSelectRecipe(PN, L, R)) {
           LLVM_DEBUG(dbgs() << "  [IndirectAccess] PHI is not an arm merge: "
@@ -6239,22 +6246,23 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     }
   }
 
-  // Which values the clone computes the same as the loop does, because nothing
-  // they are built from varies with the iteration. A load addressed by such a
-  // value is read from exactly where the loop reads it, so it is neither ahead
-  // of the loop nor in need of bounding.
+  // Which values the clone computes the same as the loop does, because
+  // nothing they are built from varies with the iteration. A load addressed
+  // by such a value is read from exactly where the loop reads it, so it is
+  // neither ahead of the loop nor in need of bounding.
   //
   // SCEV answers this for an address built out of pointers the loop does not
   // recompute, and not for one read out of memory: a field holding a pointer
-  // that no iteration writes is at a fixed address, but SCEV cannot see through
-  // the load of it. A hash table reached as this->rep->table is the ordinary
-  // shape of that, and reading the whole chase as an indirection to be bounded
-  // rejects it for want of an object to bound it in.
+  // that no iteration writes is at a fixed address, but SCEV cannot see
+  // through the load of it. A hash table reached as this->rep->table is the
+  // ordinary shape of that, and reading the whole chase as an indirection to
+  // be bounded rejects it for want of an object to bound it in.
   //
   // Chasing through a load means dereferencing what it returns, so it is
-  // allowed only where the loop cannot have written that pointer out from under
-  // it: the clone runs at the header, before the body's stores, and a pointer
-  // the body would have replaced is a fault rather than a wrong prefetch.
+  // allowed only where the loop cannot have written that pointer out from
+  // under it: the clone runs at the header, before the body's stores, and a
+  // pointer the body would have replaced is a fault rather than a wrong
+  // prefetch.
   //
   // PostOrder is topological, so one forward walk settles it.
   DenseSet<const Instruction *> Unvarying;
@@ -6281,12 +6289,13 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   }
 
   // Which values in the slice were computed from a load the clone reads ahead
-  // of where the loop has got to. Such a value is not one the loop ever holds:
-  // the load it came from was read at an address the loop has not reached, and
-  // the clone keeps it in bounds only well enough not to fault, not well enough
-  // to be right. Anything that would misbehave on a value the loop never
-  // produces may not be run on one. A load whose address is loop-invariant is
-  // read from the same place by the clone as by the loop and taints nothing.
+  // of where the loop has got to. Such a value is not one the loop ever
+  // holds: the load it came from was read at an address the loop has not
+  // reached, and the clone keeps it in bounds only well enough not to fault,
+  // not well enough to be right. Anything that would misbehave on a value the
+  // loop never produces may not be run on one. A load whose address is
+  // loop-invariant is read from the same place by the clone as by the loop
+  // and taints nothing.
   //
   // PostOrder is topological, so one forward walk settles it.
   DenseSet<const Instruction *> FromSpeculativeLoad;
@@ -6305,44 +6314,136 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // Now scan PostOrder to find IV, IndexLoad, and classify instructions
   bool FoundIV = false;
 
+  // Whether the loop is guaranteed to run an instruction at least once
+  // after entry, which -- through the block-escape argument underneath
+  // allLoopPathLeadsToBlock, that any path avoiding the block leaves the
+  // loop before the iteration completes -- means every completed
+  // iteration runs it. A clone at the header therefore reads a load the
+  // predicate covers only at address completed iterations have already
+  // validated, plus once on the final partial iteration where the loop
+  // exits first; for a load whose address does not move that adddress is
+  // the same one the first iteration validated, and for one on the
+  // induction variable the clamp below holds it where the loop itself
+  // reads.
+  SimpleLoopSafetyInfo SafetyInfo;
+  SafetyInfo.computeLoopSafetyInfo(L);
+
+  // The instructions whose clones produce a value the source itself
+  // computes on the iterations it runs them, and the ones whose clone
+  // run inside the region a copied null test opens. Both are filled by
+  // the scan below, load by load and instruction by instruction; the
+  // induction variable is settled here instead, because its increment
+  // can sit ahead of the phi in PostOrder -- the walk that made the
+  // order breaks the recurrence at the phi -- and everything built on
+  // the variable is as true as the arithmetic that builds it: the clone
+  // advances it to the iteration it is prefetching for, whichis the
+  // schedule itself.
+  DenseSet<const Instruction *> InSlice(PostOrder.begin(), PostOrder.end());
+  DenseSet<const Instruction *> TrueValue;
+  DenseSet<const Instruction *> InGuardedRegion;
+  auto usableIV = [&](PHINode *PN) -> const SCEVAddRecExpr * {
+    if (!SE->isSCEVable(PN->getType()))
+      return nullptr;
+    const auto *AddRec = dyn_cast<SCEVAddRecExpr>(SE->getSCEV(PN));
+    if (AddRec && AddRec->getLoop() == L && AddRec->isAffine() &&
+        stepUsable(AddRec->getStepRecurrence(*SE)))
+      return AddRec;
+    return nullptr;
+  };
+  for (Instruction *I : PostOrder)
+    if (auto *PN = dyn_cast<PHINode>(I))
+      if (usableIV(PN))
+        TrueValue.insert(PN);
+
   for (Instruction *I : PostOrder) {
+    // What this instruction's clone is built from. An operand from
+    // outside the slice is a value the loop holds as it is: outside the
+    // loop it does not vary, and inside the loop the slice would have
+    // pulled it in. One inside the slice is the clone of anothe slice
+    // instruction, and that is a value the loop holds only where the
+    // scan below has named the instruction true. A load admitted as an
+    // ordinary read -- run where the loop runs it, on inputs like that
+    // -- is named true, as is everything non-load built only from true
+    // values; a protected load, or one under no protection at all, is
+    // not, and an address built from what it answers is not an address
+    // the loop ever computes.
+    bool OpsTrue = all_of(I->operands(), [&](const Use &U) {
+      auto *OpInst = dyn_cast<Instruction>(U.get());
+      return !OpInst || !InSlice.count(OpInst) || TrueValue.count(OpInst);
+    });
+    // Whether the clone of this instruction runs inside the region a
+    // copied null test opens: the only place a value a guarded load
+    // reads may be consumed, as that is the only place the source runs
+    // what consumes it. A consumer of a guarded value is emitted after
+    // the guarded load, which is inside the region, and so are its
+    // consumers in turn; PostOrder is topological, so one look at the
+    // operands settles it.
+    bool InRegion = any_of(I->operands(), [&](const Use &U) {
+      auto *OpInst = dyn_cast<Instruction>(U.get());
+      return OpInst && InGuardedRegion.count(OpInst);
+    });
+
     if (auto *PN = dyn_cast<PHINode>(I)) {
       // Check if this is a loop induction variable using SCEV
-      // (more robust than InductionDescriptor for unrolled loops). A PHI of a
-      // type SCEV does not model -- an iterator carried by value as
+      // (more robust than InductionDescriptor for unrolled loops). A PHI
+      // of a type SCEV does not model -- an iterator carried by value as
       // [2 x i64] -- is not one, and SCEV may not be asked about it.
-      const SCEV *PHISCEV =
-          SE->isSCEVable(PN->getType()) ? SE->getSCEV(PN) : nullptr;
-      const auto *AddRec = dyn_cast_or_null<SCEVAddRecExpr>(PHISCEV);
-      if (AddRec && AddRec->getLoop() == L && AddRec->isAffine()) {
-        const SCEV *StepSCEV = AddRec->getStepRecurrence(*SE);
-        if (stepUsable(StepSCEV)) {
-          Info.IV = PN;
-          Info.Step = StepSCEV;
-          FoundIV = true;
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Found IV: " << *PN
-                            << " step=" << *StepSCEV << "\n");
-          continue;
-        }
+      if (const auto *AddRec = usableIV(PN)) {
+        Info.IV = PN;
+        Info.Step = AddRec->getStepRecurrence(*SE);
+        FoundIV = true;
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Found IV: " << *PN
+                          << " step=" << *Info.Step << "\n");
+        continue;
       }
 
+      // A merge the clone rebuilds as selects reads the branch
+      // condition as well as the arms, and takes the arm the rebuilt
+      // select says to, so the condition is as much an operand of the
+      // copy as the values the arms hold are.
+      auto SelectIt = Info.PhiSelects.find(PN);
+      if (SelectIt != Info.PhiSelects.end())
+        if (auto *CondInst = dyn_cast<Instruction>(SelectIt->second.Cond)) {
+          OpsTrue = OpsTrue &&
+                    (!InSlice.count(CondInst) || TrueValue.count(CondInst));
+          InRegion = InRegion || InGuardedRegion.count(CondInst);
+        }
       // Not an induction variable. It stays in the slice only if the DFS
-      // recognised it as an arm merge or as carrying a value across the back
-      // edge, and recorded what to rebuild it from -- or as the chain the
-      // load walks, whose recurrence is the schedule rather than something to
-      // rebuild.
-      if (Info.PhiSelects.count(PN) || Info.CarriedPhis.count(PN) ||
-          PN == Info.ChainPhi)
+      // recognised it as an arm merge or as carrying a value across the
+      // back edge, and recorded what to rebuild it from -- or as the
+      // chain the load walks, whose recurrence is the schedule rather
+      // than something to rebuild. What either of the first two rebuilds
+      // is a value the loop itself computes -- the arm the condition
+      // picks, or the carried value one iteration on -- when everthing
+      // it is built from is true. The chain's phi is not true at any
+      // price: its value is the pointer being chased, which the clone
+      // holds only through whatever protection the hops were given, and
+      // the chase would be wrong to trust further than that.
+      if (Info.PhiSelects.count(PN) || Info.CarriedPhis.count(PN)) {
+        if (OpsTrue)
+          TrueValue.insert(PN);
+        continue;
+      }
+      if (PN == Info.ChainPhi)
         continue;
       LLVM_DEBUG({
         dbgs() << "  [IndirectAccess] Non-induction PHI: " << *I;
-        if (PHISCEV)
-          dbgs() << " SCEV: " << *PHISCEV;
+        if (SE->isSCEVable(PN->getType()))
+          dbgs() << " SCEV: " << *SE->getSCEV(PN);
         dbgs() << "\n";
       });
       PREFETCH_SKIP(NumSkippedIndirect);
       return false;
     }
+
+    // Everything in the slice that is neither a phi nor a load is
+    // arithemetic, a cast , a select or a call: a function of its inputs
+    // and, for a call, of the memory it reads where its argument point.
+    // With its inputs true its computes a value the source itself
+    // computes on the iterarions it runs it, which is what makes it true
+    // in turn.
+    if (OpsTrue && !isa<LoadInst>(I))
+      TrueValue.insert(I);
 
     if (auto *LI = dyn_cast<LoadInst>(I)) {
       // Found a load in the dependency chain
@@ -6350,161 +6451,260 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         continue; // Skip the target load itself
 
       const SCEV *PtrSCEV = SE->getSCEV(LI->getPointerOperand());
+      bool AddressIsInvariant =
+          SE->isLoopInvariant(PtrSCEV, L) || Unvarying.count(LI);
+      bool OnIV = !AddressIsInvariant && dependsOnLoopRecurrence(PtrSCEV, L);
 
-      // A load whose address does not move -- a loop-invariant base such as
-      // prob_table or hash_values.data(), or a chase through fields no
-      // iteration writes -- is read from the same place by the clone as by the
-      // loop. It is neither an index load nor a hazard.
-      if (SE->isLoopInvariant(PtrSCEV, L) || Unvarying.count(LI))
+      // Whether the clone may read the load as an ordinary load. The
+      // clone runs at the header, before every branch the body holds, So
+      // the loop must run the load on every completed iteration -- or on
+      // every iteration that reaches it at all, which is what dominating
+      // the target's block settles: the source reaches the target only
+      // through the load, so every iteration that runs the target runs
+      // the load first, whatever other arms the body holds. That is the
+      // invariant-pointer-chase shape, where the whole hash-table walk
+      // lives under the same guard as the lookup it feeds. Or a copied
+      // null test must open the very region the source runs it in. In all
+      // three cases the address must also be built from values the loop
+      // itself holds or from the induction variable the clone advances:
+      // a value out of a load the clone reads speculatively is not one
+      // the loop holds, and an address built from it is not one the loop
+      // ever visits.
+      bool MustRun = SafetyInfo.isGuaranteedToExecute(*LI, DT, L) ||
+                     DT->dominates(LI->getParent(), TargetLoad->getParent());
+      bool ReadsAsTheLoopDoes = (MustRun || InRegion) && OpsTrue;
+
+      // The source's own null test, where it holds: the loop runs this
+      // load only where the test says the address's base is not null, and
+      // that is not something the loop does every iteration -- a phi the
+      // arms of the body hand the header can be null on any one of them,
+      // and the iterations it is null on are ones the source never reads
+      // the load on. MustRun is not the same question: isGuaranteedToExecute
+      // stops at the first iteration, which any entry to the loop runs,
+      // and the dominancw arm counts only the iterations that reach the
+      // target, not the ones that reach the load's guard and refuse it.
+      // Both would admit a load whose clone faults on the first iteration
+      // the source declines to run it, so the test is asked first and the
+      // load is routed past every ordinary-read admission, to the copied
+      // test below that runs it exactly where the source does.
+      Value *NullTested = nullptr;
+      BranchInst *NullBr = findNullGuard(*LI, *DT, *L, NullTested);
+
+      // A load whose address does not move -- a loop-invariant base such
+      // as prob_table or hash_values.data(), or a chase through fields no
+      // iteration writes -- is read from the same place by the clone as
+      // by the loop. It is neither an index load nor a hazard, and read
+      // as the loop reads it its value is theloop's own.
+      if (AddressIsInvariant && ReadsAsTheLoopDoes && !NullBr) {
+        TrueValue.insert(LI);
         continue;
+      }
 
-      // Every other load in the slice is read ahead of where the loop has got
-      // to, and what makes that safe is its address being an affine function of
-      // the clamped induction variable: an address this loop does visit. A load
-      // addressed by another load's result carries no such guarantee -- its
-      // index is unvalidated data read from memory ahead of time. The clone can
-      // still run it if the address is held inside an object that is mapped
-      // whatever the loop does, which costs a subtract, a compare and a select
-      // and yields a wrong index rather than a fault. Failing an object to
-      // point at, the load itself can be made not to fault, which is what SVE's
-      // non-faulting load is for. Such a load is not affine and so gets no
-      // prefetch of its own; it is cloned on the index loads' values like the
-      // rest of the post-index slice.
-      if (!dependsOnLoopRecurrence(PtrSCEV, L)) {
-        IndirectAccessInfo::PointerBound B;
-        if (findPointerBound(LI, LI->getDataLayout(), B)) {
-          if (maskKeepsAddressInBound(LI, LI->getDataLayout(), B)) {
-            LLVM_DEBUG(dbgs() << "  [IndirectAccess] Mask already holds the "
-                                 "address inside "
-                              << B.Base->getName() << ": " << *LI << "\n");
-            continue;
-          }
-          Info.SanitizePointer[LI] = B;
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will hold address inside "
-                            << B.Base->getName() << " for: " << *LI << "\n");
-          continue;
-        }
-        // The source's own null test, re-run by the clone on its own
-        // iteration's value. The copy decides from what it computes, so what
-        // it computes must be what the source would see at that iteration:
-        // every load the tested value is built from must read memory no
-        // iteration writes. One that a store in the loop may change answers
-        // for the wrong iteration, and a test on a wrong value admits a load
-        // the source would never run.
-        Value *Tested = nullptr;
-        bool GuardSound =
-            preferBypassBranch() && findNullGuard(*LI, *DT, *L, Tested);
-        if (GuardSound) {
-          SmallVector<Value *, 8> Stack = {Tested};
-          SmallPtrSet<Value *, 16> Seen;
-          while (GuardSound && !Stack.empty()) {
-            Value *V = Stack.pop_back_val();
-            if (!Seen.insert(V).second)
-              continue;
-            // Arguments, constants and instructions outside the loop are the
-            // same at every iteration.
-            auto *VI = dyn_cast<Instruction>(V);
-            if (!VI || !L->contains(VI))
-              continue;
-            if (auto *PL = dyn_cast<LoadInst>(VI)) {
-              bool Stable = PL != TargetLoad && Unvarying.count(PL);
-              if (!Stable && PL != TargetLoad &&
-                  is_contained(Info.IndexLoads, PL)) {
-                MemoryLocation Loc = MemoryLocation::get(PL);
-                Stable = !PrefetchGuardStableIndexLoads ||
-                         none_of(LoopWriters, [&](Instruction *W) {
-                           return isModSet(AA->getModRefInfo(W, Loc));
-                         });
-              }
-              GuardSound = Stable;
-              continue;
-            }
-            for (Value *Op : VI->operands())
-              Stack.push_back(Op);
-          }
-          if (!GuardSound)
-            LLVM_DEBUG(dbgs() << "  [IndirectAccess] Null test reads memory "
-                                 "the loop may write, not copying it for: "
-                              << *LI << "\n");
-        }
-        if (GuardSound) {
-          if (!Info.GuardedLoads.empty()) {
-            LLVM_DEBUG(dbgs() << "  [IndirectAccess] Second guarded load "
-                                 "in one slice: "
-                              << *LI << "\n");
+      if (OnIV) {
+        // An address that is a function of the clamped induction
+        // variable is an address this loop does visit, which is what
+        // makes reading the load ahead of where the loop has got to
+        // safe -- and only the iterations the loop runs the load on are
+        // ones it visits that address on, which is what
+        // ReadAsTheLoopDoes above has to settle first.
+
+        // Check alias safety: only reject if the store DEFINITELY aliases
+        // with the index load (isMustAlias). MayAlias is acceptable because
+        // the clone load reads the same address — even if a store might
+        // write to the same location, the clone load just reads stale data
+        // which is fine for prefetch address computation (the prefetch
+        // target won't fault, it just might not be perfectly accurate).
+        // However, if the store writes to the SAME array element that the
+        // index load reads (isMustAlias), cloning the load would read
+        // stale data and produce a wrong prefetch address.
+        MemoryLocation LoadLoc = MemoryLocation::get(LI);
+        for (StoreInst *SI : LoopStores) {
+          MemoryLocation StoreLoc = MemoryLocation::get(SI);
+          if (AA->isMustAlias(LoadLoc, StoreLoc)) {
+            LLVM_DEBUG(dbgs()
+                       << "  [IndirectAccess] Index load must-alias with "
+                          "store, skipping\n");
             PREFETCH_SKIP(NumSkippedIndirect);
             return false;
           }
-          Info.GuardedLoads[LI] = Tested;
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will read inside a copy "
-                               "of the source's null test (tested "
-                            << *Tested << "): " << *LI << "\n");
+        }
+
+        if (ReadsAsTheLoopDoes && !NullBr) {
+          Info.IndexLoads.push_back(LI);
+          TrueValue.insert(LI);
+          LLVM_DEBUG(dbgs()
+                     << " [IndirectAccess] Found index load:" << *LI << "\n");
           continue;
         }
-        if (canUseNonFaultingLoad(LI)) {
-          Info.NonFaultingLoads.insert(LI);
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will read without faulting: "
-                            << *LI << "\n");
-          continue;
-        }
-        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Load addressed by another "
-                             "load, and no object to hold its address in: "
-                          << *LI << "\n");
-        PREFETCH_SKIP(NumSkippedIndirect);
-        return false;
       }
 
-      // Check alias safety: only reject if the store DEFINITELY aliases
-      // with the index load (isMustAlias). MayAlias is acceptable because
-      // the clone load reads the same address — even if a store might
-      // write to the same location, the clone load just reads stale data
-      // which is fine for prefetch address computation (the prefetch
-      // target won't fault, it just might not be perfectly accurate).
-      // However, if the store writes to the SAME array element that the
-      // index load reads (isMustAlias), cloning the load would read
-      // stale data and produce a wrong prefetch address.
-      MemoryLocation LoadLoc = MemoryLocation::get(LI);
-      for (StoreInst *SI : LoopStores) {
-        MemoryLocation StoreLoc = MemoryLocation::get(SI);
-        if (AA->isMustAlias(LoadLoc, StoreLoc)) {
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Index load must-alias with "
-                               "store, skipping\n");
+      // The load is read off the path the loop takes, or at an address
+      // built from values it does not hold. What makes reading it anyway
+      // safe is its address being held inside an object that is mapped
+      // whatever the loop does, which costs a subtract, a compare and a
+      // select and yields a wrong index rather than a fault; failing an
+      // object to point at, the source's own null test, re-run by the
+      // clone on its own iteration's value, opens the region the load is
+      // read in; or the load itself can be made not to fault, which is
+      // what SVE's non-faulting load is for. Such a load gets no
+      // prefetch of its own; it is cloned on the index loads' values
+      // like the rest of the post-index slice, and its value is one the
+      // loop holds only where the loop runs it, which is what the taint
+      // above makes the rest of the slice answer to.
+      IndirectAccessInfo::PointerBound B;
+      if (findPointerBound(LI, LI->getModule()->getDataLayout(), B)) {
+        if (maskKeepsAddressInBound(LI, LI->getModule()->getDataLayout(), B)) {
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Mask already holds the "
+                               "address inside "
+                            << B.Base->getName() << ": " << *LI << "\n");
+          // The mask holds the address inside the object on any input
+          // at all, so the clone reads the same element the source
+          // does whenever the values the address is built from are
+          // true.
+          if (OpsTrue)
+            TrueValue.insert(LI);
+          continue;
+        }
+        Info.SanitizePointer[LI] = B;
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will hold address inside "
+                          << B.Base->getName() << " for: " << *LI << "\n");
+        // The Clamped address is the source's own wherever the loop runs
+        // the load, which is the extent the loop keeps it inside of.
+        if (MustRun && OpsTrue)
+          TrueValue.insert(LI);
+        continue;
+      }
+      // The source's own null test, re-run by the clone on its own
+      // iteration's value. The copy decides from what it computes, so
+      // what it computes must be what the source would see at that
+      // iteration: every load the tested value is built from must be
+      // true, and must read memory no iteration writes. for one that a
+      // store in the loop may change answers for the wrong iteration,
+      // and a test on a wrong value admits a load the source would
+      // never run. And the copy says only that the tested value is not
+      // null; every other input of the address must be a value the loop
+      // holds, which is what OpsTrue has settled, for the address the
+      // copy then reads to be one the source somputes.
+      Value *Tested = nullptr;
+      bool GuardSound = preferBypassBranch() && OpsTrue && NullBr;
+      if (NullBr && !preferBypassBranch())
+        LLVM_DEBUG(dbgs() << " [IndirectAccess] Null test found and the "
+                             "mechanisms not the bypass branch: "
+                          << *LI << "\n");
+      if (GuardSound) {
+        Tested = NullTested;
+        SmallVector<Value *, 8> Stack = {Tested};
+        SmallPtrSet<Value *, 16> Seen;
+        while (GuardSound && !Stack.empty()) {
+          Value *V = Stack.pop_back_val();
+          if (!Seen.insert(V).second)
+            continue;
+          // Arguments, constants and instructions outside the
+          // loop are the same at every iteration.
+          auto *VI = dyn_cast<Instruction>(V);
+          if (!VI || !L->contains(VI))
+            continue;
+          if (auto *PL = dyn_cast<LoadInst>(VI)) {
+            bool Stable =
+                PL != TargetLoad && TrueValue.count(PL) && Unvarying.count(PL);
+            if (!Stable && PL != TargetLoad && TrueValue.count(PL) &&
+                is_contained(Info.IndexLoads, PL)) {
+              MemoryLocation Loc = MemoryLocation::get(PL);
+              Stable = !PrefetchGuardStableIndexLoads ||
+                       none_of(LoopWriters, [&](Instruction *W) {
+                         return isModSet(AA->getModRefInfo(W, Loc));
+                       });
+            }
+            GuardSound = Stable;
+            continue;
+          }
+          for (Value *Op : VI->operands())
+            Stack.push_back(Op);
+        }
+        if (!GuardSound)
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Null test on a value the "
+                               "clone does not compute as the loop does, "
+                               "not copying it for: "
+                            << *LI << "\n");
+      }
+      if (GuardSound) {
+        if (!Info.GuardedLoads.empty()) {
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Second guarded load "
+                               "in one slice: "
+                            << *LI << "\n");
           PREFETCH_SKIP(NumSkippedIndirect);
           return false;
         }
+        Info.GuardedLoads[LI] = Tested;
+        TrueValue.insert(LI);
+        InGuardedRegion.insert(LI);
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will read inside a copy "
+                             "of the source's null test (tested "
+                          << *Tested << "): " << *LI << "\n");
+        continue;
       }
-
-      Info.IndexLoads.push_back(LI);
-      LLVM_DEBUG(dbgs() << "  [IndirectAccess] Found index load: " << *LI
-                        << "\n");
-      continue;
+      // A load the scan routed here past the ordinary-read admissions
+      // -- the null test above found no guard for, or the mechanism is
+      // not the bypass branch -- falls through to the same protections
+      // as any other, and the reason it needed them is what the
+      // diagnostics below report.
+      if (canUseNonFaultingLoad(LI)) {
+        Info.NonFaultingLoads.insert(LI);
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Will read without faulting: "
+                          << *LI << "\n");
+        // The non-faulting read answers the genuine content wherever
+        // the address does not fault, which is every iteration of a
+        // load the loop always runs.
+        if (MustRun && OpsTrue)
+          TrueValue.insert(LI);
+        continue;
+      }
+      if (AddressIsInvariant || OnIV)
+        LLVM_DEBUG(dbgs() << " [IndirectAccess] Load the loop does not run"
+                             "every iteration, and no bound, test or "
+                             "non-faulting read to read it with:"
+                          << *LI << "\n");
+      else
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Load addressed by another "
+                             "load, and no object to hold its address in: "
+                          << *LI << "\n");
+      PREFETCH_SKIP((AddressIsInvariant || OnIV) ? NumSkippedConditionalRead
+                                                 : NumSkippedIndirect);
+      return false;
     }
 
     if (auto *CB = dyn_cast<CallBase>(I)) {
-      // A call in the address slice is cloned whole rather than opened up: the
-      // whole callee is the part of it the address is computed by, so slicing
-      // it would extract the same instructions and the call already says them
-      // in one. What it costs is charged as the callee's own body, not as one
-      // instruction, so the distance and the budget see what is really there.
+      // A call in the address slice is cloned whole rather than opened
+      // up: the whole callee is the part of it the address is computed
+      // by, so slicing it would extract the same instructions and the
+      // call already says them in one. What it costs is charged as the
+      // callee's own body, not as one instruction, so the distance and
+      // the budget see what is really there.
       //
       // Running it a second time has to change nothing that the loop can
-      // observe, which is what rules out a call that writes memory or throws,
-      // and it has to finish, which is what rules out one that need not return.
+      // observe, which is what rules out a call that writes memory or
+      // throws, and it has to finish, which is what rules out one that
+      // need not return.
       if (CB->mayWriteToMemory() || !CB->doesNotThrow() || !CB->willReturn()) {
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call with side effects: " << *I
                           << "\n");
         PREFETCH_SKIP(NumSkippedIndirect);
         return false;
       }
-      // Reading memory is allowed, but only of a call the loop itself makes.
-      // A callee that reads is one that can fault, and nothing here can reach
-      // inside it to bound where it reads; what keeps it in bounds is that its
-      // arguments -- and, for an indirect call, the function it lands on -- are
-      // the ones some iteration of this loop passes it. That holds while every
-      // operand comes from the clamped induction variable or from a value the
-      // loop is holding now, and stops holding the moment one comes from a load
-      // read ahead of the loop, whose value is not one the loop ever passes.
-      if (CB->mayReadFromMemory() && FromSpeculativeLoad.count(CB)) {
+      // Reading memory is allowed, but only of a call the loop itself
+      // makes. A callee that reads is one that can fault, and nothing
+      // here can reach inside it to bound where it reads; what keeps it
+      // in bounds is that its arguments -- and, for an indirect call, the
+      // function it lands on -- are the ones some iteration of this loop
+      // passes it. That holds while every operand comes from the clamped
+      // induction variable or from a value the loop is holding now, and
+      // stops holding the moment one comes from a load read ahead of the
+      // loop or from one read only where a copied test says to, whose
+      // value is not one the loop ever passes. OpsTrue above has settled
+      // exactly that, and FromSpeculativeLoad keeps the older, stricter
+      // word on arguments read ahead of the loop.
+      if ((CB->mayReadFromMemory() && FromSpeculativeLoad.count(CB)) ||
+          !OpsTrue) {
         LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call reads memory on an "
                              "argument read ahead of the loop: "
                           << *I << "\n");
@@ -6516,12 +6716,12 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   }
 
   // A division in the slice runs on values from an iteration the loop has not
-  // reached, and on the near side of any store the loop would have made before
-  // getting there, so a divisor the original only ever saw as nonzero can
-  // arrive here as zero. Forcing it off the values that trap costs one compare
-  // and one select and no branch; on the iterations where the original would
-  // have faulted the clone computes a wrong address, which is a wasted prefetch
-  // and nothing more.
+  // reached, and on the near side of any store the loop would have made
+  // before getting there, so a divisor the original only ever saw as nonzero
+  // can arrive here as zero. Forcing it off the values that trap costs one
+  // compare and one select and no branch; on the iterations where the
+  // original would have faulted the clone computes a wrong address, which is
+  // a wasted prefetch and nothing more.
   for (Instruction *I : PostOrder)
     if (isSanitizableDivision(I)) {
       Info.SanitizeDivisor.insert(I);
@@ -6530,18 +6730,18 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     }
 
   // Flattening a merge runs every arm. The slice is speculative to begin
-  // with, but its safety rests on every address in it being an affine function
-  // of the clamped induction variable -- an address the loop itself visits. An
-  // arm's instructions carry no such guarantee: the branch is there precisely
-  // because one arm is not always valid, so a load under it may fault when
-  // another arm was taken, and no clamp here can bound where it reads. Only
-  // arms that cannot fault may be flattened. Everything on the path to the load
-  // dominates its block; the arms are exactly what does not.
+  // with, but its safety rests on every address in it being an affine
+  // function of the clamped induction variable -- an address the loop itself
+  // visits. An arm's instructions carry no such guarantee: the branch is
+  // there precisely because one arm is not always valid, so a load under it
+  // may fault when another arm was taken, and no clamp here can bound where
+  // it reads. Only arms that cannot fault may be flattened. Everything on the
+  // path to the load dominates its block; the arms are exactly what does not.
   //
   // A value carried across the back edge is the other thing that does not: it
-  // is computed after the load, in the latch or under a branch reaching it, so
-  // running it before the load is speculation of the same kind and answers to
-  // the same requirement.
+  // is computed after the load, in the latch or under a branch reaching it,
+  // so running it before the load is speculation of the same kind and answers
+  // to the same requirement.
   if (!Info.PhiSelects.empty() || !Info.CarriedPhis.empty()) {
     for (Instruction *I : PostOrder) {
       if (DT->dominates(I->getParent(), TargetLoad->getParent()))
@@ -6551,7 +6751,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         continue;
       if (auto *AL = dyn_cast<LoadInst>(I)) {
         IndirectAccessInfo::PointerBound B;
-        if (findPointerBound(AL, AL->getDataLayout(), B)) {
+        if (findPointerBound(AL, AL->getModule()->getDataLayout(), B)) {
           Info.SanitizePointer[AL] = B;
           continue;
         }
@@ -6570,10 +6770,10 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   if (!FoundIV) {
     // A chain needs no induction variable: the distance is not a number of
     // iterations to advance one to but the single step of the chain itself,
-    // and the address the prefetch is issued on is a projection of the load's
-    // own value. The analysis is valid on that footing alone; the placement
-    // that follows decides whether one step is worth an instruction a
-    // iteration.
+    // and the address the prefetch is issued on is a projection of the
+    // load's own value. The analysis is valid on that footing alone; the
+    // placement that follows decides whether one step is worth an
+    // instruction a iteration.
     if (Info.ChainPhi) {
       LLVM_DEBUG(dbgs() << "  [IndirectAccess] No IV, but a chain: the "
                            "recurrence is the schedule\n");
@@ -6590,9 +6790,9 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   }
 
   // Split the slice around the index loads. Codegen clones the pre-index
-  // instructions on an advanced induction variable, then the index loads, then
-  // the post-index instructions on the values they returned; the last of those
-  // is the prefetch address, which is why the target load's own pointer
+  // instructions on an advanced induction variable, then the index loads,
+  // then the post-index instructions on the values they returned; the last of
+  // those is the prefetch address, which is why the target load's own pointer
   // computation belongs in the slice rather than outside it.
   //
   // Position in the topological order does not make the split: a second index
@@ -6600,7 +6800,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // has to be cloned before both. What separates the two halves is
   // reachability -- an instruction is a post-index instruction exactly when
   // some index load's value reaches it. With no index load at all (an inlined
-  // b[f(i)]) everything lands in the first half, which is what that case wants.
+  // b[f(i)]) everything lands in the first half, which is what that case
+  // wants.
   DenseSet<const Instruction *> AfterIndex(Info.IndexLoads.begin(),
                                            Info.IndexLoads.end());
   for (Instruction *I : PostOrder) {
@@ -6610,8 +6811,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
     bool Reached = any_of(I->operands(), [&](const Use &U) {
       return AfterIndex.count(dyn_cast<Instruction>(U.get()));
     });
-    // A rebuilt merge also reads what the terminator tested, which is not an
-    // operand of the PHI it replaces.
+    // A rebuilt merge also reads what the terminator tested, which is not
+    // an operand of the PHI it replaces.
     if (!Reached)
       if (auto *PN = dyn_cast<PHINode>(I)) {
         auto It = Info.PhiSelects.find(PN);
@@ -8637,9 +8838,25 @@ bool UniversalDataPrefetch::canUseRingBuffer(const PlacementDecision &P) {
   if (P.DataDistance < 1)
     return false;
 
-  // Reject volatile index load — can't replace it with ring buffer read
-  if (IndexLoad->isVolatile())
+  // Reject volatile or atomic index loads. The ring replaces the load with
+  // an ordinary read of a stack slot: a volatile load's semantics have
+  // nowhere to go, and an atomic load's ordering is not something a stack
+  // read carries.
+  if (IndexLoad->isVolatile() || IndexLoad->isAtomic())
     return false;
+
+  // The warm-up reads a[] for the first n iterations from the preheader,
+  // speculatively. An index load that runs only under a guard would have
+  // the loop form addresses a[] never sees in the source program -- the
+  // guard that bounds the index is exactly what the warm-up steps over --
+  // so the load has to run on every iteration. For a simplified loop that
+  // means its block dominates the latch.
+  BasicBlock *Latch = L->getLoopLatch();
+  if (!Latch || !DT->dominates(IndexLoad->getParent(), Latch)) {
+    LLVM_DEBUG(dbgs() << "  [RingBuffer] Rejecting: index load does not "
+                         "run on every iteration\n");
+    return false;
+  }
 
   // The ring's own counter is built in the induction variable's type, which a
   // pointer cannot be: it is counted from zero and masked, neither of which a
@@ -8651,11 +8868,11 @@ bool UniversalDataPrefetch::canUseRingBuffer(const PlacementDecision &P) {
     return false;
 
   // Reject if anything in the loop may write to a[].
-  // The ring buffer is the only transform here that changes program semantics:
-  // it replaces the original index load with a value read n iterations
-  // earlier. Any writer to that location makes the cached value stale and the
-  // program compute a wrong result, so this has to cover calls, memory
-  // intrinsics and atomics as well as plain stores.
+  // The ring buffer is the only transform here that changes program
+  // semantics: it replaces the original index load with a value read n
+  // iterations earlier. Any writer to that location makes the cached value
+  // stale and the program compute a wrong result, so this has to cover calls,
+  // memory intrinsics and atomics as well as plain stores.
   MemoryLocation IndexLoc = MemoryLocation::get(IndexLoad);
   for (BasicBlock *BB : L->blocks()) {
     for (Instruction &I : *BB) {
@@ -8929,19 +9146,19 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   }
 
   // This path keeps the constant step the rest of the cloned-slice path has
-  // given up, and refuses here rather than further down where the failure would
-  // be incidental.
+  // given up, and refuses here rather than further down where the failure
+  // would be incidental.
   //
-  // The reason is what the clamped value becomes. Everywhere else it addresses
-  // a prefetch, so a bound that stops a step short of the truth costs one
-  // prefetch; here the clamped read is stored in the ring and handed back n
-  // iterations later as the index an iteration really uses, which is why this
-  // function asks findIVLastValueSCEV directly instead of going through
-  // classifyIVBound. That needs a backedge-taken count, and a loop whose step
-  // has no sign until it runs does not have one -- so a run-time step would
-  // fail below in any case, as a safety refusal that says nothing about why.
-  // Refusing it here sends the candidate to the non-ring cloned-slice path,
-  // which can take it.
+  // The reason is what the clamped value becomes. Everywhere else it
+  // addresses a prefetch, so a bound that stops a step short of the truth
+  // costs one prefetch; here the clamped read is stored in the ring and
+  // handed back n iterations later as the index an iteration really uses,
+  // which is why this function asks findIVLastValueSCEV directly instead of
+  // going through classifyIVBound. That needs a backedge-taken count, and a
+  // loop whose step has no sign until it runs does not have one -- so a
+  // run-time step would fail below in any case, as a safety refusal that says
+  // nothing about why. Refusing it here sends the candidate to the non-ring
+  // cloned-slice path, which can take it.
   auto RingStep = Info.constStep();
   if (!RingStep) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: step is not a constant\n");
@@ -8972,9 +9189,9 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     return false;
   }
 
-  // The warm-up below reads a[] from the preheader, i.e. speculatively. Only a
-  // rotated loop guarantees that reaching the preheader implies at least one
-  // iteration, which is what makes element 0 known to be in bounds.
+  // The warm-up below reads a[] from the preheader, i.e. speculatively. Only
+  // a rotated loop guarantees that reaching the preheader implies at least
+  // one iteration, which is what makes element 0 known to be in bounds.
   if (!L->isRotatedForm()) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: loop is not in rotated form\n");
     PREFETCH_SKIP(NumSkippedSafety);
@@ -9015,6 +9232,128 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
+
+  // ========================================================================
+  // Part -1: everything that can refuse, before anything is emitted.
+  // ========================================================================
+  // The refusals below are the ones that used to sit after the alloca, the
+  // warm-up and the ring's header code had been built. None of them depends
+  // on code this function emits, and a refusal that arrives late leaves a
+  // dead buffer, n speculative loads and stores in the preheader, and half a
+  // ring in the header of a loop that then transforms by cloning -- the
+  // warm-up alone being real loads, it could fault where the source never
+  // would. Every check is therefore decided here, and the code after Part 0
+  // cannot fail.
+  //
+  // Where the induction variable stops has to be exact here. Everywhere else
+  // the clamp only decides what gets prefetched, so a bound that stops a
+  // step short of the truth costs one prefetch and nothing else; here the
+  // clamped read is what the ring hands back n iterations later as the index
+  // the loop uses, so stopping short means an iteration that still runs
+  // reads the wrong element. Backing the bound out of the latch's comparison
+  // operand would have to know whether the latch tests the induction
+  // variable or its increment, which differs between a counting-up and a
+  // counting-down loop; evaluating the recurrence at the backedge-taken
+  // count does not have to know.
+  const SCEV *LastIVSCEV = findIVLastValueSCEV(L, IV, *SE, Expander);
+  if (!LastIVSCEV) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: last induction value unavailable\n");
+    PREFETCH_SKIP(NumSkippedSafety);
+    return false;
+  }
+
+  // The demand read's pointer must be computed by the pre-index slice: that
+  // is the computation whose clone takes the original load's place. A
+  // pointer nothing in the slice builds has no clone to read ahead from.
+  Value *OrigIndexPtr = IndexLoad->getPointerOperand();
+  Value *StrippedPtr = OrigIndexPtr->stripPointerCasts();
+  auto *StrippedInst = dyn_cast<Instruction>(StrippedPtr);
+  if (!StrippedInst || !is_contained(Info.PreIndexInsts, StrippedInst)) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: index pointer is not built by "
+                      << "the pre-index slice\n");
+    PREFETCH_SKIP(NumSkippedSafety);
+    return false;
+  }
+
+  // The data prefetch needs an address this transform computes: the tail of
+  // the post-index slice, or the target load's own pointer when the slice
+  // reaches it directly. An integer there would silently turn an index into
+  // a pointer and prefetch a garbage location, so the type is checked here
+  // rather than after the address has been built.
+  Type *DataAddrTy = nullptr;
+  Value *TargetPtr = C.Load->getPointerOperand()->stripPointerCasts();
+  if (!Info.PostIndexInsts.empty())
+    DataAddrTy = Info.PostIndexInsts.back()->getType();
+  else if (TargetPtr == (Value *)IndexLoad)
+    DataAddrTy = IndexLoad->getType();
+  else if (isa<Instruction>(TargetPtr) &&
+           is_contained(Info.PreIndexInsts, cast<Instruction>(TargetPtr)))
+    DataAddrTy = TargetPtr->getType();
+  if (!DataAddrTy || !DataAddrTy->isPointerTy()) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: no pointer address to prefetch "
+                      << "from this shape\n");
+    PREFETCH_SKIP(NumSkippedSafety);
+    return false;
+  }
+
+  // The slice clone refuses only a PHI it has no way to rebuild. That is
+  // decidable without emitting anything, and the walk below mirrors
+  // cloneSliceInst's order -- PreIndexInsts fully, then PostIndexInsts -- so
+  // its answer is the one codegen will get: a carried value stands in for
+  // itself unless something ahead of the PHI in the walk rebuilt it, and a
+  // select-flattened PHI is always rebuilt.
+  DenseSet<Value *> Remapped;
+  Remapped.insert(IV);
+  auto SliceCloneable = [&](ArrayRef<Instruction *> Slice) {
+    for (Instruction *I : Slice) {
+      auto *PN = dyn_cast<PHINode>(I);
+      if (!PN) {
+        Remapped.insert(I);
+        continue;
+      }
+      if (auto Carried = Info.CarriedPhis.find(PN);
+          Carried != Info.CarriedPhis.end()) {
+        if (!Remapped.count(Carried->second))
+          return false;
+      } else if (!Info.PhiSelects.count(PN)) {
+        return false;
+      }
+      Remapped.insert(I);
+    }
+    return true;
+  };
+  if (!SliceCloneable(Info.PreIndexInsts) ||
+      !SliceCloneable(Info.PostIndexInsts)) {
+    LLVM_DEBUG(dbgs() << "  Ring buffer: slice PHI cannot be rebuilt\n");
+    PREFETCH_SKIP(NumSkippedSafety);
+    return false;
+  }
+
+  // The refusals above fire before anything exists to undo. The defensive
+  // refusals below cannot make that claim: if the invariant behind one of
+  // them ever drifts, emission has already happened, so emission records
+  // exactly what it added and a refusal takes it back out again. The blocks
+  // are snapshotted rather than the creations counted, which keeps the
+  // expansions SCEVExpander makes on this function's behalf covered too.
+  SmallVector<BasicBlock *, 4> EmittedBlocks = {&F.getEntryBlock(), Preheader,
+                                                Header, Latch};
+  DenseSet<Instruction *> PreExisting;
+  for (BasicBlock *BB : EmittedBlocks)
+    for (Instruction &I : *BB)
+      PreExisting.insert(&I);
+  auto Rollback = [&]() {
+    for (BasicBlock *BB : reverse(EmittedBlocks)) {
+      SmallVector<Instruction *, 32> Added;
+      for (Instruction &I : *BB)
+        if (!PreExisting.count(&I))
+          Added.push_back(&I);
+      for (Instruction *I : reverse(Added)) {
+        if (!I->use_empty())
+          I->replaceAllUsesWith(PoisonValue::get(I->getType()));
+        I->eraseFromParent();
+      }
+    }
+  };
 
   // ========================================================================
   // Part 0: Allocate ring buffer in function entry block
@@ -9090,10 +9429,10 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   Instruction *InsertPt = &*Header->getFirstInsertionPt();
   IRBuilder<> Builder(InsertPt);
 
-  // Ring buffer index. Recovering the iteration number from the IV would need a
-  // division by the IV step, so carry a dedicated 0,1,2,... counter instead; it
-  // costs one add in the latch. findPlacement rounds the distance to a power of
-  // two so the wrap is an AND rather than a urem.
+  // Ring buffer index. Recovering the iteration number from the IV would need
+  // a division by the IV step, so carry a dedicated 0,1,2,... counter
+  // instead; it costs one add in the latch. findPlacement rounds the distance
+  // to a power of two so the wrap is an AND rather than a urem.
 
   PHINode *Counter =
       PHINode::Create(IVTy, 2, "ring_counter", Header->getFirstNonPHIIt());
@@ -9113,26 +9452,12 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   LLVM_DEBUG(dbgs() << "  Ring buffer read: " << *CachedIdx << "\n");
 
-  // Compute safe_iv = clamp(iv + n*step, bound) for boundary check.
-  //
-  // Where the induction variable stops has to be exact here. Everywhere else
-  // the clamp only decides what gets prefetched, so a bound that stops a step
-  // short of the truth costs one prefetch and nothing else; here the clamped
-  // read is what the ring hands back n iterations later as the index the loop
-  // uses, so stopping short means an iteration that still runs reads the wrong
-  // element. Backing the bound out of the latch's comparison operand would have
-  // to know whether the latch tests the induction variable or its increment,
-  // which differs between a counting-up and a counting-down loop; evaluating
-  // the recurrence at the backedge-taken count does not have to know.
+  // Compute safe_iv = clamp(iv + n*step, bound) for boundary check. The
+  // bound's availability was decided before anything was emitted; what
+  // remains here is only its expansion.
   int64_t OffsetVal =
       RingStepPositive ? (int64_t)n * RingStepMag : -(int64_t)n * RingStepMag;
 
-  const SCEV *LastIVSCEV = findIVLastValueSCEV(L, IV, *SE, Expander);
-  if (!LastIVSCEV) {
-    LLVM_DEBUG(dbgs() << "  Ring buffer: last induction value unavailable\n");
-    PREFETCH_SKIP(NumSkippedSafety);
-    return false;
-  }
   Value *Bound =
       Expander.expandCodeFor(LastIVSCEV, IVTy, Preheader->getTerminator());
 
@@ -9145,9 +9470,14 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   DenseMap<Value *, Value *> VMap;
   VMap[IV] = SafeIV;
 
+  // Clonability was decided before anything was emitted, so these clones
+  // are not expected to refuse; the defensive path keeps a drifted
+  // invariant from building on, and takes what was emitted back out.
   for (Instruction *I : Info.PreIndexInsts) {
     Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".rb");
+    assert(Clone && "slice clonability was checked before emission");
     if (!Clone) {
+      Rollback();
       PREFETCH_SKIP(NumSkippedSafety);
       return false;
     }
@@ -9156,15 +9486,12 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   // Ahead-load: load a[safe_iv] — the ONLY memory load for array a[]
   // This is a stride-1 stream that the HW prefetcher tracks efficiently.
-  Value *OrigIndexPtr = IndexLoad->getPointerOperand();
   Value *NewIndexPtr = VMap.lookup(OrigIndexPtr);
+  if (!NewIndexPtr)
+    NewIndexPtr = VMap.lookup(OrigIndexPtr->stripPointerCasts());
+  assert(NewIndexPtr && "index pointer coverage was checked before emission");
   if (!NewIndexPtr) {
-    Value *Stripped = OrigIndexPtr->stripPointerCasts();
-    if (auto *StrippedInst = dyn_cast<Instruction>(Stripped))
-      NewIndexPtr = VMap.lookup(StrippedInst);
-  }
-  if (!NewIndexPtr || NewIndexPtr == OrigIndexPtr) {
-    LLVM_DEBUG(dbgs() << "  Cannot find transformed index ptr\n");
+    Rollback();
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
@@ -9188,31 +9515,27 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // Clone PostIndexInsts with AheadLoad → compute &b[ahead_load]
   for (Instruction *I : Info.PostIndexInsts) {
     Value *Clone = cloneSliceInst(I, Info, VMap, Builder, ".rb");
+    assert(Clone && "slice clonability was checked before emission");
     if (!Clone) {
+      Rollback();
       PREFETCH_SKIP(NumSkippedSafety);
       return false;
     }
     LLVM_DEBUG(dbgs() << "  Cloned post-index: " << *Clone << "\n");
   }
 
-  // Compute data prefetch address
+  // Compute data prefetch address. Its availability and pointer type were
+  // decided before anything was emitted.
   Value *DataPrefetchAddr = nullptr;
   if (!Info.PostIndexInsts.empty())
     DataPrefetchAddr = VMap.lookup(Info.PostIndexInsts.back());
-  if (!DataPrefetchAddr) {
-    Value *TargetPtr = C.Load->getPointerOperand()->stripPointerCasts();
-    DataPrefetchAddr = VMap.lookup(TargetPtr);
-  }
-  if (!DataPrefetchAddr) {
-    LLVM_DEBUG(dbgs() << "  Cannot determine data prefetch address\n");
-    PREFETCH_SKIP(NumSkippedSafety);
-    return false;
-  }
-  // Must be a real address. Casting an integer here would silently turn an
-  // index into a pointer and prefetch a garbage location.
-  if (!DataPrefetchAddr->getType()->isPointerTy()) {
-    LLVM_DEBUG(dbgs() << "  Data prefetch address is not a pointer: "
-                      << *DataPrefetchAddr << "\n");
+  if (!DataPrefetchAddr)
+    DataPrefetchAddr =
+        VMap.lookup(C.Load->getPointerOperand()->stripPointerCasts());
+  assert(DataPrefetchAddr && DataPrefetchAddr->getType()->isPointerTy() &&
+         "data prefetch address was checked before emission");
+  if (!DataPrefetchAddr || !DataPrefetchAddr->getType()->isPointerTy()) {
+    Rollback();
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
@@ -9227,9 +9550,9 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   // ========================================================================
   // Part 3: Index prefetch (if index load is delinquent)
-  // With a ring buffer the ahead-load a[iv+n] is the only read of a[], so it is
-  // what the index prefetch has to cover. Its distance was scheduled from the
-  // ahead-load's own distance plus the index array's latency.
+  // With a ring buffer the ahead-load a[iv+n] is the only read of a[], so it
+  // is what the index prefetch has to cover. Its distance was scheduled from
+  // the ahead-load's own distance plus the index array's latency.
   // ========================================================================
   if (k > 0) {
     const SCEV *kSCEV = SE->getConstant(APInt(64, k));
