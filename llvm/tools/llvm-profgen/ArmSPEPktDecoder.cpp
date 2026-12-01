@@ -13,10 +13,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "ArmSPEPktDecoder.h"
-#include "llvm/Support/Endian.h"
 #include "llvm/Support/Debug.h"
-#include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
 using namespace sampleprof;
@@ -34,16 +34,36 @@ using namespace sampleprof;
 
 void ArmSPEPkt::print(raw_ostream &OS) const {
   switch (Type) {
-  case ArmSPEPktType::PAD:        OS << "PAD"; break;
-  case ArmSPEPktType::END:        OS << "END"; break;
-  case ArmSPEPktType::TIMESTAMP:  OS << "TIMESTAMP val=" << Payload; break;
-  case ArmSPEPktType::EVENTS:     OS << "EVENTS val=0x" << format_hex(Payload, 0, true); break;
-  case ArmSPEPktType::DATA_SOURCE:OS << "DATA_SOURCE val=0x" << format_hex(Payload, 0, true); break;
-  case ArmSPEPktType::CONTEXT:    OS << "CONTEXT idx=" << Index << " val=" << Payload; break;
-  case ArmSPEPktType::OP_TYPE:    OS << "OP_TYPE idx=" << Index << " val=0x" << format_hex(Payload, 0, true); break;
-  case ArmSPEPktType::ADDRESS:    OS << "ADDRESS idx=" << Index << " val=0x" << format_hex(Payload, 0, true); break;
-  case ArmSPEPktType::COUNTER:    OS << "COUNTER idx=" << Index << " val=" << Payload; break;
-  default:                        OS << "UNKNOWN"; break;
+  case ArmSPEPktType::PAD:
+    OS << "PAD";
+    break;
+  case ArmSPEPktType::END:
+    OS << "END";
+    break;
+  case ArmSPEPktType::TIMESTAMP:
+    OS << "TIMESTAMP val=" << Payload;
+    break;
+  case ArmSPEPktType::EVENTS:
+    OS << "EVENTS val=0x" << format_hex(Payload, 0, true);
+    break;
+  case ArmSPEPktType::DATA_SOURCE:
+    OS << "DATA_SOURCE val=0x" << format_hex(Payload, 0, true);
+    break;
+  case ArmSPEPktType::CONTEXT:
+    OS << "CONTEXT idx=" << Index << " val=" << Payload;
+    break;
+  case ArmSPEPktType::OP_TYPE:
+    OS << "OP_TYPE idx=" << Index << " val=0x" << format_hex(Payload, 0, true);
+    break;
+  case ArmSPEPktType::ADDRESS:
+    OS << "ADDRESS idx=" << Index << " val=0x" << format_hex(Payload, 0, true);
+    break;
+  case ArmSPEPktType::COUNTER:
+    OS << "COUNTER idx=" << Index << " val=" << Payload;
+    break;
+  default:
+    OS << "UNKNOWN";
+    break;
   }
 }
 
@@ -62,8 +82,7 @@ std::optional<uint64_t> ArmSPEPktDecoder::readPayload(unsigned Size) {
   return Val;
 }
 
-std::optional<std::pair<ArmSPEPkt, size_t>>
-ArmSPEPktDecoder::parsePacket() {
+std::optional<std::pair<ArmSPEPkt, size_t>> ArmSPEPktDecoder::parsePacket() {
   if (Cur >= End)
     return std::nullopt;
 
@@ -90,7 +109,8 @@ ArmSPEPktDecoder::parsePacket() {
     Pkt.Type = ArmSPEPktType::TIMESTAMP;
     Cur++;
     auto Payload = readPayload(8);
-    if (!Payload) return std::nullopt;
+    if (!Payload)
+      return std::nullopt;
     Pkt.Payload = *Payload;
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
@@ -101,7 +121,8 @@ ArmSPEPktDecoder::parsePacket() {
     Pkt.Index = hdr0 & 0x30; // payload size in bits[5:4]
     Cur++;
     auto Payload = readPayload(payloadLen(hdr0));
-    if (!Payload) return std::nullopt;
+    if (!Payload)
+      return std::nullopt;
     Pkt.Payload = *Payload;
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
@@ -111,7 +132,8 @@ ArmSPEPktDecoder::parsePacket() {
     Pkt.Type = ArmSPEPktType::DATA_SOURCE;
     Cur++;
     auto Payload = readPayload(payloadLen(hdr0));
-    if (!Payload) return std::nullopt;
+    if (!Payload)
+      return std::nullopt;
     Pkt.Payload = *Payload;
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
@@ -122,7 +144,8 @@ ArmSPEPktDecoder::parsePacket() {
     Pkt.Index = hdr0 & 0x03; // EL (exception level)
     Cur++;
     auto Payload = readPayload(payloadLen(hdr0));
-    if (!Payload) return std::nullopt;
+    if (!Payload)
+      return std::nullopt;
     Pkt.Payload = *Payload;
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
@@ -134,7 +157,8 @@ ArmSPEPktDecoder::parsePacket() {
     Cur++;
     // OP_TYPE has fixed 1-byte payload
     auto Payload = readPayload(1);
-    if (!Payload) return std::nullopt;
+    if (!Payload)
+      return std::nullopt;
     Pkt.Payload = *Payload;
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
@@ -147,7 +171,8 @@ ArmSPEPktDecoder::parsePacket() {
     Cur++;
     unsigned pLen = payloadLen(hdr0);
     auto Payload = readPayload(pLen);
-    if (!Payload) return std::nullopt;
+    if (!Payload)
+      return std::nullopt;
     Pkt.Payload = *Payload;
     Pkt.Payload &= (1ULL << 56) - 1;
     return std::make_pair(Pkt, Cur - Start - startPos);
@@ -160,7 +185,8 @@ ArmSPEPktDecoder::parsePacket() {
     Cur++;
     unsigned pLen = payloadLen(hdr0);
     auto Payload = readPayload(pLen);
-    if (!Payload) return std::nullopt;
+    if (!Payload)
+      return std::nullopt;
     Pkt.Payload = *Payload;
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
@@ -168,7 +194,8 @@ ArmSPEPktDecoder::parsePacket() {
   // Extended format, 0y001xxxxx. A second header byte names the sub-type, and
   // the payload length is encoded in that byte rather than the first.
   if ((hdr0 & 0xE0) == 0x20) {
-    if (Cur + 1 >= End) return std::nullopt;
+    if (Cur + 1 >= End)
+      return std::nullopt;
     uint8_t hdr1 = Cur[1];
 
     // Alignment: padding up to the boundary named by hdr0, which is where the
@@ -194,7 +221,8 @@ ArmSPEPktDecoder::parsePacket() {
       Pkt.Index = ((hdr0 & 0x03) << 3) | (hdr1 & 0x07);
       Cur += 2;
       auto Payload = readPayload(payloadLen(hdr1));
-      if (!Payload) return std::nullopt;
+      if (!Payload)
+        return std::nullopt;
       Pkt.Payload = *Payload;
       if (IsAddr)
         Pkt.Payload &= (1ULL << 56) - 1;
@@ -205,15 +233,16 @@ ArmSPEPktDecoder::parsePacket() {
     // payload of unknown length along with them, so resynchronise one byte at
     // a time instead.
     LLVM_DEBUG(dbgs() << "[ArmSPE] Unknown extended packet hdr0=0x"
-                      << format_hex(hdr0, 0, true) << " hdr1=0x" << format_hex(hdr1, 0, true)
-                      << "\n");
+                      << format_hex(hdr0, 0, true) << " hdr1=0x"
+                      << format_hex(hdr1, 0, true) << "\n");
     Cur++;
     return std::make_pair(Pkt, Cur - Start - startPos);
   }
 
   // Unknown packet
-  LLVM_DEBUG(dbgs() << "[ArmSPE] Unknown packet hdr0=0x" << format_hex(hdr0, 0, true)
-                    << " at offset " << (Cur - Start) << "\n");
+  LLVM_DEBUG(dbgs() << "[ArmSPE] Unknown packet hdr0=0x"
+                    << format_hex(hdr0, 0, true) << " at offset "
+                    << (Cur - Start) << "\n");
   Cur++; // skip unknown byte
   return std::make_pair(Pkt, Cur - Start - startPos);
 }
@@ -310,19 +339,28 @@ std::optional<ArmSPERecord> ArmSPEPktDecoder::decodeNextRecord() {
   return std::nullopt;
 }
 
-namespace llvm { namespace sampleprof {
+namespace llvm {
+namespace sampleprof {
 uint8_t decodeDataSource(uint16_t Source) {
   // Common data source encoding (IMPDEF, but common across ARM cores)
   // Based on ARM SPE common data source definitions
   switch (Source) {
-  case 0x0: return 0;  // L1
-  case 0x8: return 1;  // L2
-  case 0x9: return 1;  // L2 (peer core)
-  case 0xA: return 2;  // L3 / local cluster
-  case 0xB: return 2;  // L3 / system cache
-  case 0xC: return 2;  // L3 / peer cluster
-  case 0xD: return 4;  // Remote
-  case 0xE: return 3;  // DRAM
+  case 0x0:
+    return 0; // L1
+  case 0x8:
+    return 1; // L2
+  case 0x9:
+    return 1; // L2 (peer core)
+  case 0xA:
+    return 2; // L3 / local cluster
+  case 0xB:
+    return 2; // L3 / system cache
+  case 0xC:
+    return 2; // L3 / peer cluster
+  case 0xD:
+    return 4; // Remote
+  case 0xE:
+    return 3; // DRAM
   default:
     // Try to infer from events if data source is unknown
     return 0xFF; // Unknown
@@ -350,4 +388,5 @@ bool isCacheMiss(uint32_t Events) {
   return (Events & EV_LLC_MISS) || (Events & EV_L1D_REFILL);
 }
 
-}} // namespace llvm::sampleprof
+} // namespace sampleprof
+} // namespace llvm

@@ -109,7 +109,7 @@ void LineLocation::print(raw_ostream &OS) const {
 }
 
 raw_ostream &llvm::sampleprof::operator<<(raw_ostream &OS,
-                                           const LineLocation &Loc) {
+                                          const LineLocation &Loc) {
   Loc.print(OS);
   return OS;
 }
@@ -119,11 +119,10 @@ LLVM_DUMP_METHOD void LoadProfileEntry::dump() const { print(dbgs()); }
 #endif
 
 raw_ostream &llvm::sampleprof::operator<<(raw_ostream &OS,
-                                           const LoadProfileEntry &LPE) {
+                                          const LoadProfileEntry &LPE) {
   LPE.print(OS);
   return OS;
 }
-
 
 /// Merge the samples in \p Other into this record.
 /// Optionally scale sample counts by \p Weight.

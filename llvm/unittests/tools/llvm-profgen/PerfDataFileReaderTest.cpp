@@ -284,18 +284,17 @@ TEST(ArmSPEDataSourceTest, LevelComesFromOutermostAccessWithoutAMiss) {
             dataSourceFromEvents(EV_RETIRED | EV_L1D_ACCESS | EV_L1D_REFILL));
 
   // Reached the LLC and hit there.
-  EXPECT_EQ(2, dataSourceFromEvents(EV_RETIRED | EV_L1D_ACCESS |
-                                    EV_L1D_REFILL | EV_LLC_ACCESS));
+  EXPECT_EQ(2, dataSourceFromEvents(EV_RETIRED | EV_L1D_ACCESS | EV_L1D_REFILL |
+                                    EV_LLC_ACCESS));
 
   // Missed the LLC too: the line came from memory.
-  EXPECT_EQ(3, dataSourceFromEvents(EV_RETIRED | EV_L1D_ACCESS |
-                                    EV_L1D_REFILL | EV_LLC_ACCESS |
-                                    EV_LLC_MISS));
+  EXPECT_EQ(3, dataSourceFromEvents(EV_RETIRED | EV_L1D_ACCESS | EV_L1D_REFILL |
+                                    EV_LLC_ACCESS | EV_LLC_MISS));
 
   // Same, but another socket's memory answered.
-  EXPECT_EQ(4, dataSourceFromEvents(EV_RETIRED | EV_L1D_ACCESS |
-                                    EV_L1D_REFILL | EV_LLC_ACCESS |
-                                    EV_LLC_MISS | EV_REMOTE_ACCESS));
+  EXPECT_EQ(4, dataSourceFromEvents(EV_RETIRED | EV_L1D_ACCESS | EV_L1D_REFILL |
+                                    EV_LLC_ACCESS | EV_LLC_MISS |
+                                    EV_REMOTE_ACCESS));
 
   // A record naming no level at all is not a data access. It must not read as
   // an L1 hit, which is what a zeroed data-source field looks like.

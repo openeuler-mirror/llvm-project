@@ -156,10 +156,9 @@ static cl::opt<bool>
                            cl::desc("Enable the loop data prefetch pass"),
                            cl::init(true));
 
-static cl::opt<bool>
-    EnableUniversalPrefetcher("enable-universal-prefetcher", cl::Hidden,
-                              cl::desc("Enable the universal data prefetch pass"),
-                              cl::init(false));
+static cl::opt<bool> EnableUniversalPrefetcher(
+    "enable-universal-prefetcher", cl::Hidden,
+    cl::desc("Enable the universal data prefetch pass"), cl::init(false));
 
 // Composition with the pass the universal prefetcher was meant to replace.
 // Design doc 4.1 states the displacement as intent; the OpenVSwitch flow100k

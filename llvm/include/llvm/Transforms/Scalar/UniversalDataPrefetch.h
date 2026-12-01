@@ -52,7 +52,8 @@ public:
 
 /// An optimization pass inserting data prefetches based on SPE load latency
 /// profile data.
-class UniversalDataPrefetchPass : public PassInfoMixin<UniversalDataPrefetchPass> {
+class UniversalDataPrefetchPass
+    : public PassInfoMixin<UniversalDataPrefetchPass> {
 public:
   UniversalDataPrefetchPass() = default;
 

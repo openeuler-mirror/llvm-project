@@ -18,15 +18,12 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
-
-
-
 using namespace llvm;
 using namespace sampleprof;
 
-static cl::opt<std::string> OutputFile(
-    "output", cl::Required, cl::desc("Output profile file path"),
-    cl::value_desc("file"));
+static cl::opt<std::string> OutputFile("output", cl::Required,
+                                       cl::desc("Output profile file path"),
+                                       cl::value_desc("file"));
 
 static cl::list<std::string> FuncSpecs(
     "function", cl::ZeroOrMore,
@@ -127,8 +124,9 @@ int main(int argc, const char *argv[]) {
     // Get or create FunctionSamples
     SampleContext Context(FuncId);
     FunctionSamples &FS = ProfileMap[Context];
-    // Must set context on FunctionSamples — ProfileMap operator[] doesn't do it.
-    // Without this, FS.getContext() returns EmptyKey and crashes the writer.
+    // Must set context on FunctionSamples — ProfileMap operator[] doesn't do
+    // it. Without this, FS.getContext() returns EmptyKey and crashes the
+    // writer.
     FS.setContext(Context);
     FS.addTotalSamples(Count);
     FS.addHeadSamples(Count);
@@ -146,8 +144,8 @@ int main(int argc, const char *argv[]) {
     FS.addLoadProfile(LineOffset, 0, Entry);
 
     outs() << "Added load profile for " << FuncId << " at line offset "
-           << LineOffset << ": latency=" << AvgLatency
-           << " count=" << Count << "\n";
+           << LineOffset << ": latency=" << AvgLatency << " count=" << Count
+           << "\n";
   }
 
   // Process callsite specs: link callee profiles into caller's inline tree.
@@ -197,8 +195,8 @@ int main(int argc, const char *argv[]) {
     CallerFS.addBodySamples(LineOffset, Discriminator, 0);
     CallerFS.addCalledTargetSamples(LineOffset, Discriminator, CalleeFId, 1);
 
-    outs() << "Added callsite: " << CallerFId << " at offset "
-           << LineOffset << " calls " << CalleeFId << "\n";
+    outs() << "Added callsite: " << CallerFId << " at offset " << LineOffset
+           << " calls " << CalleeFId << "\n";
   }
 
   // Write the profile

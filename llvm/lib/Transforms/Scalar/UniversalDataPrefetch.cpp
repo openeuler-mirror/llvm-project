@@ -35,8 +35,8 @@
 #include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/CodeMetrics.h"
-#include "llvm/Analysis/LazyBlockFrequencyInfo.h"
 #include "llvm/Analysis/IVDescriptors.h"
+#include "llvm/Analysis/LazyBlockFrequencyInfo.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
@@ -49,6 +49,7 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
@@ -57,7 +58,6 @@
 #include "llvm/IR/IntrinsicsAArch64.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
-#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/ProfileData/SampleProf.h"
 #include "llvm/ProfileData/SampleProfReader.h"
 #include "llvm/Support/CommandLine.h"
@@ -300,9 +300,8 @@ static void setProfileTotalCount(Module &M, uint64_t Total) {
   LLVMContext &Ctx = M.getContext();
   NamedMDNode *NMD = M.getOrInsertNamedMetadata(ProfileTotalMDName);
   NMD->clearOperands();
-  NMD->addOperand(MDNode::get(
-      Ctx, ConstantAsMetadata::get(
-               ConstantInt::get(Type::getInt64Ty(Ctx), Total))));
+  NMD->addOperand(MDNode::get(Ctx, ConstantAsMetadata::get(ConstantInt::get(
+                                       Type::getInt64Ty(Ctx), Total))));
 }
 
 /// What setProfileTotalCount wrote, or zero where nothing did. Zero means the
@@ -372,10 +371,9 @@ private:
   const FunctionSamples *samplesFor(const Function &F) const;
   const FunctionSamples *samplesFor(const DISubprogram &SP) const;
   const LoadProfileEntry *resolve(const Instruction *I) const;
-  void matchDriftedProfiles(Function &F, const FunctionSamples &Samples,
-                            LoopInfo &LI,
-                            DenseMap<Instruction *, const LoadProfileEntry *>
-                                &Resolved) const;
+  void matchDriftedProfiles(
+      Function &F, const FunctionSamples &Samples, LoopInfo &LI,
+      DenseMap<Instruction *, const LoadProfileEntry *> &Resolved) const;
   void reportUnmatchedProfile(Function &F, const FunctionSamples &Samples,
                               OptimizationRemarkEmitter &ORE) const;
 };
@@ -385,9 +383,8 @@ private:
 /// \p F's own samples, under the name F's suffix-elision policy gives it.
 const FunctionSamples *
 LoadProfileAnnotator::samplesFor(const Function &F) const {
-  StringRef Policy =
-      F.getFnAttribute("sample-profile-suffix-elision-policy")
-          .getValueAsString();
+  StringRef Policy = F.getFnAttribute("sample-profile-suffix-elision-policy")
+                         .getValueAsString();
   return Reader.getSamplesFor(
       canonicalProfileName(F.getName(), Policy, Reader.hasUniqSuffix()));
 }
@@ -682,8 +679,8 @@ namespace {
 void invalidateDelinquentInfoCache();
 } // end anonymous namespace
 
-PreservedAnalyses UniversalPrefetchAnnotationPass::run(Module &M,
-                                                       ModuleAnalysisManager &) {
+PreservedAnalyses
+UniversalPrefetchAnnotationPass::run(Module &M, ModuleAnalysisManager &) {
   invalidateDelinquentInfoCache();
   annotateLoadProfiles(M);
   // Metadata only; nothing an analysis is derived from.
@@ -718,12 +715,13 @@ static constexpr float RingAccessCycles = 3.0f;
 
 static cl::opt<float> PrefetchMinExposedStall(
     "prefetch-min-exposed-stall", cl::init(L1LatencyCycles), cl::Hidden,
-    cl::desc("Skip a load whose accesses expose less than this many cycles of "
-             "wait on average. A prefetch is issued on every iteration while "
-             "only the accesses that missed had anything to hide, so a load "
-             "that misses rarely enough pays for the instruction out of a "
-             "stall it seldom has. The default is the cost of an L1 hit: below "
-             "that, the fetch is worth less than the access it stands in for."));
+    cl::desc(
+        "Skip a load whose accesses expose less than this many cycles of "
+        "wait on average. A prefetch is issued on every iteration while "
+        "only the accesses that missed had anything to hide, so a load "
+        "that misses rarely enough pays for the instruction out of a "
+        "stall it seldom has. The default is the cost of an L1 hit: below "
+        "that, the fetch is worth less than the access it stands in for."));
 
 static cl::opt<unsigned> PrefetchMinProfileCount(
     "prefetch-min-profile-count", cl::init(0), cl::Hidden,
@@ -826,14 +824,15 @@ static cl::opt<float> PrefetchMaxTlbWalkShare(
 
 static cl::opt<int> PrefetchAArch64StreamingLevel(
     "prefetch-aarch64-streaming-level", cl::init(-1), cl::Hidden,
-    cl::desc("Which cache a dropped line is staged in: 0=L1, 1=L2, 2=L3, and "
-             "-1 (the default) to leave it to the portable intrinsic. AArch64 "
-             "only, and unset by default, because reaching it means leaving "
-             "llvm.prefetch -- that intrinsic sets the stream bit only for "
-             "locality zero and locality zero also pins the level to L1, so "
-             "pldl2strm cannot be spelled through it. Ignored on other "
-             "targets, for prefetches that are keeping their line, and for any "
-             "other value, which is warned about once and then treated as -1."));
+    cl::desc(
+        "Which cache a dropped line is staged in: 0=L1, 1=L2, 2=L3, and "
+        "-1 (the default) to leave it to the portable intrinsic. AArch64 "
+        "only, and unset by default, because reaching it means leaving "
+        "llvm.prefetch -- that intrinsic sets the stream bit only for "
+        "locality zero and locality zero also pins the level to L1, so "
+        "pldl2strm cannot be spelled through it. Ignored on other "
+        "targets, for prefetches that are keeping their line, and for any "
+        "other value, which is warned about once and then treated as -1."));
 
 // How far ahead a prefetch can usefully run is bounded by what the cache holds:
 // the lines between a prefetch and the load that consumes it have to stay
@@ -1085,11 +1084,12 @@ static cl::opt<bool> PrefetchProfileTripCount(
 
 static cl::opt<bool> PrefetchCappedDistanceNeedsTripCount(
     "prefetch-capped-distance-needs-trip-count", cl::init(false), cl::Hidden,
-    cl::desc("Refuse a load whose distance came out past "
-             "-prefetch-max-iterations-ahead in a loop whose trip count is "
-             "unknown. Asking for more lead than the cap allows, in a loop that "
-             "may run twice, leaves the address clamp fetching the same last "
-             "element on every iteration."));
+    cl::desc(
+        "Refuse a load whose distance came out past "
+        "-prefetch-max-iterations-ahead in a loop whose trip count is "
+        "unknown. Asking for more lead than the cap allows, in a loop that "
+        "may run twice, leaves the address clamp fetching the same last "
+        "element on every iteration."));
 
 static cl::opt<bool> PrefetchRingRoundUpNeedsTripCount(
     "prefetch-ring-round-up-needs-trip-count", cl::init(false), cl::Hidden,
@@ -1171,10 +1171,10 @@ static float effectiveSlowShare(const LoadProfileEntry &P) {
 
 /// Returns the slow latency, L2-inclusive when -prefetch-include-l2 is set.
 static float effectiveSlowLatency(const LoadProfileEntry &P,
-                                 float FastBaseline) {
-  return PrefetchIncludeL2 ? slowLatencyWithL2(P, FastBaseline)
-                           : P.slowLatency(FastBaseline,
-                                           PrefetchMinAttributedShare);
+                                  float FastBaseline) {
+  return PrefetchIncludeL2
+             ? slowLatencyWithL2(P, FastBaseline)
+             : P.slowLatency(FastBaseline, PrefetchMinAttributedShare);
 }
 
 /// Returns the exposed stall, L2-inclusive when -prefetch-include-l2 is set,
@@ -1183,9 +1183,9 @@ static float effectiveSlowLatency(const LoadProfileEntry &P,
 /// all report the figure the decision was taken on.
 static float effectiveExposedStall(const LoadProfileEntry &P,
                                    float FastBaseline) {
-  return PrefetchIncludeL2 ? exposedStallWithL2(P, FastBaseline)
-                           : P.exposedStall(FastBaseline,
-                                            PrefetchMinAttributedShare);
+  return PrefetchIncludeL2
+             ? exposedStallWithL2(P, FastBaseline)
+             : P.exposedStall(FastBaseline, PrefetchMinAttributedShare);
 }
 
 /// The share of the accesses that came from memory rather than from any cache.
@@ -1313,7 +1313,8 @@ STATISTIC(NumCandidatesLayer1, "Candidates from Layer 1 (loop-local)");
 STATISTIC(NumCandidatesLayer2, "Candidates from Layer 2 (cross-function)");
 STATISTIC(NumCandidatesLayer3, "Candidates from Layer 3 (call-chain)");
 STATISTIC(NumPrefetchesDirB, "Prefetches inserted (Direction B, loop-based)");
-STATISTIC(NumPrefetchesDirBIndirect, "Prefetches inserted (Direction B indirect)");
+STATISTIC(NumPrefetchesDirBIndirect,
+          "Prefetches inserted (Direction B indirect)");
 STATISTIC(NumPrefetchesDirA, "Prefetches inserted (Direction A, call-chain)");
 STATISTIC(NumPartialInlined, "Partial inlining performed");
 STATISTIC(NumRingBuffersUsed, "Ring buffers used for two-level indirect");
@@ -1333,9 +1334,11 @@ STATISTIC(NumSkippedIndirect,
 STATISTIC(NumSkippedSlice,
           "Candidates skipped because the callee's address slice could not be "
           "extracted");
-STATISTIC(NumSkippedInline,
-          "Candidates skipped because the callee could not be partially inlined");
-STATISTIC(NumSkippedMissDensity, "Loops skipped as memory-throughput saturated");
+STATISTIC(
+    NumSkippedInline,
+    "Candidates skipped because the callee could not be partially inlined");
+STATISTIC(NumSkippedMissDensity,
+          "Loops skipped as memory-throughput saturated");
 STATISTIC(NumSkippedColdPath, "Candidates skipped as sitting on a cold path");
 STATISTIC(NumSkippedColdSite,
           "Candidates skipped as sitting on a site the program rarely runs");
@@ -1346,7 +1349,8 @@ STATISTIC(NumSkippedTlbWalk,
 STATISTIC(NumPreLoopPrefetches, "Prefetches inserted in a loop preheader");
 STATISTIC(NumPromotedPrefetches,
           "Prefetches for a short inner loop issued from the enclosing loop");
-STATISTIC(NumSkippedSameCacheLine, "Candidates already covered by another's line");
+STATISTIC(NumSkippedSameCacheLine,
+          "Candidates already covered by another's line");
 STATISTIC(NumSkippedByteDistance,
           "Cloned-slice candidates prefetching inside the line being read");
 STATISTIC(NumSkippedRingNonConstStep,
@@ -1615,8 +1619,8 @@ struct PlacementDecision {
   // Indirect.IndexLoads entry, zero where that index load needs no prefetch of
   // its own.
   SmallVector<unsigned, 2> IndexDistances;
-  unsigned DataDistance = 0;   // n: data prefetch distance
-  bool CanBoundCheck = true;   // Whether boundary check is possible
+  unsigned DataDistance = 0; // n: data prefetch distance
+  bool CanBoundCheck = true; // Whether boundary check is possible
   IndirectAccessInfo Indirect;
 
   // Cycles one iteration of TargetLoop takes, as estimated when the distances
@@ -1640,9 +1644,9 @@ struct PlacementDecision {
   SmallVector<unsigned, 2> DeepDistances;
 
   // For DirectionBPromoted: how many prefetches it takes to cover the span the
-  // inner loop reads, and how many of its iterations each one covers. TargetLoop
-  // is the enclosing loop whose iterations Distance counts; the candidate's own
-  // loop is the short one they are issued from.
+  // inner loop reads, and how many of its iterations each one covers.
+  // TargetLoop is the enclosing loop whose iterations Distance counts; the
+  // candidate's own loop is the short one they are issued from.
   unsigned PromotedCount = 0;
   uint64_t PromotedItersPerLine = 1;
 
@@ -1653,8 +1657,8 @@ struct PlacementDecision {
   // own); the prefetches go after BatchStores in the producing loop, and
   // Distance is 0 by construction -- the lead is not a distance.
   struct BatchStore {
-    StoreInst *Store;      // the store of the pointer into the array
-    BasicBlock *Block;     // its block, in the producing loop
+    StoreInst *Store;     // the store of the pointer into the array
+    BasicBlock *Block;    // its block, in the producing loop
     unsigned BlockWeight; // BFI weight of Block, for the lead estimate
   };
   SmallVector<BatchStore, 4> BatchStores;
@@ -1758,17 +1762,17 @@ namespace {
 /// partial-inline clone reaches it first. \p Emitted collects the FFR-touching
 /// instructions this call creates, so that the guard on the register can tell
 /// them from anyone else's.
-static Value *emitNonFaultingLoad(Value *Ptr, Type *ValTy,
-                                  IRBuilder<> &Builder, const Twine &Name,
-                                  SmallPtrSetImpl<const Instruction *> &Emitted);
+static Value *
+emitNonFaultingLoad(Value *Ptr, Type *ValTy, IRBuilder<> &Builder,
+                    const Twine &Name,
+                    SmallPtrSetImpl<const Instruction *> &Emitted);
 
 /// The core implementation class for universal data prefetching.
 class UniversalDataPrefetch {
 public:
-  UniversalDataPrefetch(Function &F, AliasAnalysis *AA,
-                        BlockFrequencyInfo *BFI,
-                        DominatorTree *DT, LoopInfo *LI,
-                        ScalarEvolution *SE, const TargetTransformInfo *TTI,
+  UniversalDataPrefetch(Function &F, AliasAnalysis *AA, BlockFrequencyInfo *BFI,
+                        DominatorTree *DT, LoopInfo *LI, ScalarEvolution *SE,
+                        const TargetTransformInfo *TTI,
                         OptimizationRemarkEmitter *ORE, ProfileSummaryInfo *PSI,
                         std::function<TargetLibraryInfo &(Function &)> GetTLI)
       : F(F), AA(AA), BFI(BFI), DT(DT), LI(LI), SE(SE), TTI(TTI), ORE(ORE),
@@ -1874,13 +1878,12 @@ private:
   // --- Step 2: Partial inlining for Layer 2 candidates ---
   bool shouldPartialInline(Function *Callee, CallBase *CB);
   bool callerArgIsLoaded(CallBase *CB, Loop *L, const Argument *IVArg);
-  bool analyzeCalleeSlice(Function *Callee, LoadInst *CalleeLoad,
-                          CallBase *CB, Loop *L,
-                          PlacementDecision::CalleeSliceData &Info);
-  bool generatePartialInlinePrefetch(
-      PrefetchCandidate &C,
-      const PlacementDecision::CalleeSliceData &Info,
-      Loop *L, unsigned Distance);
+  bool analyzeCalleeSlice(Function *Callee, LoadInst *CalleeLoad, CallBase *CB,
+                          Loop *L, PlacementDecision::CalleeSliceData &Info);
+  bool
+  generatePartialInlinePrefetch(PrefetchCandidate &C,
+                                const PlacementDecision::CalleeSliceData &Info,
+                                Loop *L, unsigned Distance);
 
   // --- Step 3: Address slice extraction ---
   void extractAddressSlice(LoadInst *Load,
@@ -1924,10 +1927,11 @@ private:
           Group);
   bool generateIndirectPrefetchCode(PrefetchCandidate &C,
                                     const PlacementDecision &P);
-  bool generateIndirectPrefetchCodeWithRingBuffer(
-      PrefetchCandidate &C, const PlacementDecision &P);
+  bool generateIndirectPrefetchCodeWithRingBuffer(PrefetchCandidate &C,
+                                                  const PlacementDecision &P);
   bool canUseRingBuffer(const PlacementDecision &P);
-  float indexReadCost(const IndirectAccessInfo &Info, ArrayRef<unsigned> Covered);
+  float indexReadCost(const IndirectAccessInfo &Info,
+                      ArrayRef<unsigned> Covered);
   bool shouldUseRingBuffer(const PlacementDecision &P);
   void scheduleSliceDistances(PlacementDecision &P, unsigned n,
                               unsigned IterTime, unsigned MaxAhead,
@@ -1966,8 +1970,7 @@ private:
   /// set, takes the place of the hint: the chain-slot caller has a structure
   /// that says more than any profile does, its slot being read once and never
   /// again, and asks for the lowest keep hint outright.
-  CallInst *emitPrefetch(IRBuilder<> &B, Value *Addr,
-                         const LoadProfileEntry *P,
+  CallInst *emitPrefetch(IRBuilder<> &B, Value *Addr, const LoadProfileEntry *P,
                          std::optional<unsigned> LocalityHint = std::nullopt);
   unsigned emitPreLoopPrefetches(Loop *L, const SCEVAddRecExpr *AddRec,
                                  unsigned Distance, const LoadProfileEntry *P);
@@ -1987,7 +1990,6 @@ sliceClosure(const IndirectAccessInfo &Info, Value *Upto);
 
 static SmallVector<Instruction *, 16>
 deepStageClones(const IndirectAccessInfo &Info, const PlacementDecision &P);
-
 
 // ============================================================================
 // Phase 0: Precompute module-level delinquent load info
@@ -2223,11 +2225,9 @@ static Value *findIVEndValue(Loop *L, PHINode *IV, ScalarEvolution &SE,
       continue;
     Value *Other = Op0 == IV ? Op1 : Op0;
     bool ExitOnTrue = !L->contains(BI->getSuccessor(0));
-    bool Stops =
-        (ExitCmp->getPredicate() == ICmpInst::ICMP_EQ && ExitOnTrue) ||
-        (ExitCmp->getPredicate() == ICmpInst::ICMP_NE && !ExitOnTrue);
-    if (!Stops || !L->isLoopInvariant(Other) ||
-        !DT.dominates(BB, Latch))
+    bool Stops = (ExitCmp->getPredicate() == ICmpInst::ICMP_EQ && ExitOnTrue) ||
+                 (ExitCmp->getPredicate() == ICmpInst::ICMP_NE && !ExitOnTrue);
+    if (!Stops || !L->isLoopInvariant(Other) || !DT.dominates(BB, Latch))
       continue;
     if (End && End != Other)
       return nullptr;
@@ -2631,8 +2631,7 @@ unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
   // understates an outer loop by the inner trip count, which then asks for a
   // prefetch far further ahead than the loop can use. Both are the same
   // quantity: the block's execution frequency relative to the header's.
-  const uint64_t HeaderFreq =
-      BFI->getBlockFreq(L->getHeader()).getFrequency();
+  const uint64_t HeaderFreq = BFI->getBlockFreq(L->getHeader()).getFrequency();
 
   double Weighted = 0.0;
   for (BasicBlock *BB : L->blocks()) {
@@ -2655,10 +2654,9 @@ unsigned UniversalDataPrefetch::estimateIterationTime(Loop *L) {
 
     // A zero header frequency means the loop is unreachable and every ratio
     // would be 0/0; fall back to counting each block once.
-    double Weight =
-        HeaderFreq
-            ? (double)BFI->getBlockFreq(BB).getFrequency() / (double)HeaderFreq
-            : 1.0;
+    double Weight = HeaderFreq ? (double)BFI->getBlockFreq(BB).getFrequency() /
+                                     (double)HeaderFreq
+                               : 1.0;
     Weighted += Weight * (double)*BlockCost.getValue();
   }
 
@@ -2726,9 +2724,9 @@ static SlowTail slowTailOf(const LoadProfileEntry &P) {
   Out.Share = effectiveSlowShare(P);
   float Attributed = 0.0f, Weighted = 0.0f;
   if (PrefetchIncludeL2) {
-    for (uint8_t Level : {LoadProfileEntry::DS_L2, LoadProfileEntry::DS_L3,
-                          LoadProfileEntry::DS_DRAM,
-                          LoadProfileEntry::DS_REMOTE}) {
+    for (uint8_t Level :
+         {LoadProfileEntry::DS_L2, LoadProfileEntry::DS_L3,
+          LoadProfileEntry::DS_DRAM, LoadProfileEntry::DS_REMOTE}) {
       float Share = P.sourceShare(Level);
       Attributed += Share;
       Weighted += Share * spreadFactorFor(Level);
@@ -2773,10 +2771,11 @@ static unsigned latencyInIterations(const LoadProfileEntry &P,
                                     unsigned IterTime) {
   assert(IterTime && "caller rejects a loop with no estimated cost");
   SlowTail Tail = slowTailOf(P);
-  float Slack = 1.0f - std::clamp(PrefetchLatencyCoverage.getValue(), 0.0f, 1.0f);
-  float Reach = Slack < 1.0f
-                    ? std::clamp((Tail.Share - Slack) / (1.0f - Slack), 0.0f, 1.0f)
-                    : 0.0f;
+  float Slack =
+      1.0f - std::clamp(PrefetchLatencyCoverage.getValue(), 0.0f, 1.0f);
+  float Reach = Slack < 1.0f ? std::clamp((Tail.Share - Slack) / (1.0f - Slack),
+                                          0.0f, 1.0f)
+                             : 0.0f;
 
   // One sample set the maximum, so it is an upper bound on the tail rather than
   // a description of it; reaching it only as the tail grows to the whole
@@ -2814,8 +2813,8 @@ bool UniversalDataPrefetch::isOnColdPath(const Instruction *I, Loop *L) {
     return false;
 
   LLVM_DEBUG(dbgs() << "  [ColdPath] " << *I << " runs on " << Fraction
-                    << " of the iterations of "
-                    << L->getHeader()->getName() << ", skipping\n");
+                    << " of the iterations of " << L->getHeader()->getName()
+                    << ", skipping\n");
   PREFETCH_SKIP(NumSkippedColdPath);
   return true;
 }
@@ -2827,12 +2826,11 @@ bool UniversalDataPrefetch::isColdSite(const Instruction *I) {
   // The sample loader leaves a function it has no samples for without an
   // entry count, so no count here means the training run never saw it.
   std::optional<uint64_t> Count = BFI->getBlockProfileCount(I->getParent());
-  if (Count &&
-      PSI->isHotCountNthPercentile(PrefetchHotSitePercentile, *Count))
+  if (Count && PSI->isHotCountNthPercentile(PrefetchHotSitePercentile, *Count))
     return false;
 
-  LLVM_DEBUG(dbgs() << "  [ColdSite] " << *I << " count="
-                    << (Count ? std::to_string(*Count) : "none")
+  LLVM_DEBUG(dbgs() << "  [ColdSite] " << *I
+                    << " count=" << (Count ? std::to_string(*Count) : "none")
                     << ", skipping\n");
   PREFETCH_SKIP(NumSkippedColdSite);
   ++NumColdSites;
@@ -2907,10 +2905,10 @@ unsigned UniversalDataPrefetch::profileTripCount(Loop *L) {
   }
   if (!PerEntry)
     PerEntry = PerEntryAnywhere;
-  LLVM_DEBUG(dbgs() << "  [profileTripCount] " << PerIteration << "/"
-                    << PerEntry << (PerEntry == PerEntryAnywhere
-                                        ? " (no dominating load)" : "")
-                    << "\n");
+  LLVM_DEBUG(
+      dbgs() << "  [profileTripCount] " << PerIteration << "/" << PerEntry
+             << (PerEntry == PerEntryAnywhere ? " (no dominating load)" : "")
+             << "\n");
   if (!PerEntry)
     return 0;
 
@@ -3035,9 +3033,8 @@ bool UniversalDataPrefetch::fitDistanceToTripCount(Loop *L,
   // half its iterations instead of nothing at all.
   unsigned Reduced = TripCount / 2;
   if (Reduced < PrefetchMinShortLoopDistance) {
-    LLVM_DEBUG(dbgs() << "  Trip count " << TripCount
-                      << " leaves only " << Reduced
-                      << " iterations of lead time, skipping\n");
+    LLVM_DEBUG(dbgs() << "  Trip count " << TripCount << " leaves only "
+                      << Reduced << " iterations of lead time, skipping\n");
     PREFETCH_SKIP(NumSkippedDistance);
     return false;
   }
@@ -3114,9 +3111,10 @@ static bool valueReachesFrom(Value *Root, Value *Target) {
 /// meaningful if the clone computes the same base as the loop does, which is
 /// why a base the induction variable reaches disqualifies the whole question:
 /// there the terms would cancel on paper while differing in fact.
-std::optional<uint64_t> UniversalDataPrefetch::indirectByteDistance(
-    const PrefetchCandidate &C, const IndirectAccessInfo &Info,
-    unsigned Distance) {
+std::optional<uint64_t>
+UniversalDataPrefetch::indirectByteDistance(const PrefetchCandidate &C,
+                                            const IndirectAccessInfo &Info,
+                                            unsigned Distance) {
   auto *GEP = dyn_cast<GetElementPtrInst>(C.Load->getPointerOperand());
   if (!GEP)
     return std::nullopt;
@@ -3125,8 +3123,7 @@ std::optional<uint64_t> UniversalDataPrefetch::indirectByteDistance(
   if (!Info.IV || valueReachesFrom(Base, Info.IV))
     return std::nullopt;
 
-  const SCEV *Offset =
-      SE->getMinusSCEV(SE->getSCEV(GEP), SE->getSCEV(Base));
+  const SCEV *Offset = SE->getMinusSCEV(SE->getSCEV(GEP), SE->getSCEV(Base));
   const auto *AddRec = dyn_cast<SCEVAddRecExpr>(Offset);
   if (!AddRec || AddRec->getLoop() != C.L || !AddRec->isAffine())
     return std::nullopt;
@@ -3146,11 +3143,11 @@ std::optional<uint64_t> UniversalDataPrefetch::indirectByteDistance(
 /// halving the distance to fit -- which is all a short loop with nothing around
 /// it is left with -- hides a fraction of it on half the iterations.
 ///
-/// What such a loop reads is a span of a fixed size, though, and where that span
-/// will be some number of *outer* iterations from now is an ordinary affine
-/// question in the enclosing loop's terms. So the prefetch leaves the inner
-/// loop: it is issued once per outer iteration, from the inner loop's preheader,
-/// and covers the whole span at the outer loop's own distance.
+/// What such a loop reads is a span of a fixed size, though, and where that
+/// span will be some number of *outer* iterations from now is an ordinary
+/// affine question in the enclosing loop's terms. So the prefetch leaves the
+/// inner loop: it is issued once per outer iteration, from the inner loop's
+/// preheader, and covers the whole span at the outer loop's own distance.
 bool UniversalDataPrefetch::promoteToEnclosingLoop(const PrefetchCandidate &C,
                                                    const SCEVAddRecExpr *AddRec,
                                                    PlacementDecision &P) {
@@ -3208,18 +3205,19 @@ bool UniversalDataPrefetch::promoteToEnclosingLoop(const PrefetchCandidate &C,
   uint64_t Count = ((uint64_t)TripCount + ItersPerLine - 1) / ItersPerLine;
   if (Count > PrefetchPreLoopCount) {
     LLVM_DEBUG(dbgs() << "  [Promote] a span of " << TripCount
-                      << " iterations needs " << Count << " prefetches, over the "
-                      << PrefetchPreLoopCount
+                      << " iterations needs " << Count
+                      << " prefetches, over the " << PrefetchPreLoopCount
                       << " that stay outstanding together\n");
     return false;
   }
 
   const SCEV *Advanced = SE->getAddExpr(
-      SpanStart, SE->getMulExpr(OuterStep,
-                                SE->getConstant(OuterStep->getType(), Distance)));
+      SpanStart, SE->getMulExpr(OuterStep, SE->getConstant(OuterStep->getType(),
+                                                           Distance)));
   SCEVExpander Expander(*SE, F.getDataLayout(), "promoted_addr");
   if (!Expander.isSafeToExpand(Advanced)) {
-    LLVM_DEBUG(dbgs() << "  [Promote] advanced span start not safe to expand\n");
+    LLVM_DEBUG(
+        dbgs() << "  [Promote] advanced span start not safe to expand\n");
     return false;
   }
 
@@ -3258,13 +3256,14 @@ static std::optional<unsigned> aarch64StreamingLevel() {
     return static_cast<unsigned>(Level);
   if (Level != -1) {
     // Function-local static: initialised once, and thread-safely.
-    static const bool Warned = [Level] {
-      WithColor::warning()
-          << "-prefetch-aarch64-streaming-level=" << Level
-          << " names no cache level (expected 0, 1 or 2); ignoring it and "
-             "letting the portable prefetch stage dropped lines in L1\n";
-      return true;
-    }();
+    static const bool Warned =
+        [Level] {
+          WithColor::warning()
+              << "-prefetch-aarch64-streaming-level=" << Level
+              << " names no cache level (expected 0, 1 or 2); ignoring it and "
+                 "letting the portable prefetch stage dropped lines in L1\n";
+          return true;
+        }();
     (void)Warned;
   }
   return std::nullopt;
@@ -3274,9 +3273,10 @@ static std::optional<unsigned> aarch64StreamingLevel() {
 /// every load -- a line read once should not be kept -- and on AArch64 the
 /// streaming form needs a different intrinsic, so the call is built here rather
 /// than at each of the nine sites that used to spell it out.
-CallInst *UniversalDataPrefetch::emitPrefetch(
-    IRBuilder<> &B, Value *Addr, const LoadProfileEntry *P,
-    std::optional<unsigned> LocalityHint) {
+CallInst *
+UniversalDataPrefetch::emitPrefetch(IRBuilder<> &B, Value *Addr,
+                                    const LoadProfileEntry *P,
+                                    std::optional<unsigned> LocalityHint) {
   // The two paths below do not accept the same addresses. llvm.prefetch is
   // overloaded on its pointer and would follow Addr into any address space,
   // while llvm.aarch64.prefetch takes a plain ptr and is not overloaded, so an
@@ -3303,19 +3303,18 @@ CallInst *UniversalDataPrefetch::emitPrefetch(
     if (std::optional<unsigned> Level = aarch64StreamingLevel()) {
       Function *AArch64PrefetchFunc = Intrinsic::getOrInsertDeclaration(
           F.getParent(), Intrinsic::aarch64_prefetch);
-      return B.CreateCall(AArch64PrefetchFunc,
-                          {Addr, B.getInt32(0), // read
-                           B.getInt32(*Level),
-                           B.getInt32(1),  // stream
-                           B.getInt32(1)}); // data cache
+      return B.CreateCall(AArch64PrefetchFunc, {Addr, B.getInt32(0), // read
+                                                B.getInt32(*Level),
+                                                B.getInt32(1),   // stream
+                                                B.getInt32(1)}); // data cache
     }
   }
 
   Function *PrefetchFunc = Intrinsic::getOrInsertDeclaration(
       F.getParent(), Intrinsic::prefetch, Addr->getType());
-  return B.CreateCall(PrefetchFunc, {Addr, B.getInt32(0), // read
-                                     B.getInt32(Locality),
-                                     B.getInt32(1)});     // data cache
+  return B.CreateCall(PrefetchFunc,
+                      {Addr, B.getInt32(0),                   // read
+                       B.getInt32(Locality), B.getInt32(1)}); // data cache
 }
 
 /// Cover the head of the loop, which the in-loop prefetch starts too late for.
@@ -3382,15 +3381,14 @@ unsigned UniversalDataPrefetch::emitPreLoopPrefetches(
     // has no business reading is dropped by the hardware rather than faulting,
     // which is why the head needs no bound check where the ring buffer's
     // spin-up, which loads for real, does.
-    Value *AddrVal =
-        Expander.expandCodeFor(Addr, Builder.getPtrTy(), InsertPt);
+    Value *AddrVal = Expander.expandCodeFor(Addr, Builder.getPtrTy(), InsertPt);
     emitPrefetch(Builder, AddrVal, P);
     ++Emitted;
   }
 
-  LLVM_DEBUG(dbgs() << "  [PreLoop] " << Emitted
-                    << " prefetches in " << Preheader->getName()
-                    << " covering iterations 0.." << (Distance - 1) << "\n");
+  LLVM_DEBUG(dbgs() << "  [PreLoop] " << Emitted << " prefetches in "
+                    << Preheader->getName() << " covering iterations 0.."
+                    << (Distance - 1) << "\n");
   NumPreLoopPrefetches += Emitted;
   return Emitted;
 }
@@ -3489,8 +3487,8 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
         for (Instruction &I : *BB) {
           if (auto *LI = dyn_cast<LoadInst>(&I)) {
             const LoadProfileEntry *LPE = getLoadProfile(LI);
-            if (LPE && isDelinquentLoad(*LPE) &&
-                !isOnColdPath(LI, L) && !isColdSite(LI)) {
+            if (LPE && isDelinquentLoad(*LPE) && !isOnColdPath(LI, L) &&
+                !isColdSite(LI)) {
               PrefetchCandidate C;
               C.Layer = CandidateLayer::LoopLocal;
               C.Load = LI;
@@ -3501,9 +3499,9 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
               ++NumCandidatesLayer1;
 
               LLVM_DEBUG(dbgs() << "  [Layer1] Candidate: " << *LI
-                     << " latency=" << LPE->AvgLatency
-                     << " count=" << LPE->Count
-                     << " block=" << BB->getName() << "\n");
+                                << " latency=" << LPE->AvgLatency
+                                << " count=" << LPE->Count
+                                << " block=" << BB->getName() << "\n");
             }
           }
         }
@@ -3646,21 +3644,21 @@ std::vector<PrefetchCandidate> UniversalDataPrefetch::identifyCandidates() {
   dedupCacheLines(Candidates);
 
   // The allowance runs out partway down this list, so what the list is ordered
-  // by is what decides who gets the last of it. Order it by what the misses cost
-  // the function -- how often the load runs, times what it waits -- rather than
-  // by where the walk over the loops happened to reach it.
-  stable_sort(Candidates,
-              [](const PrefetchCandidate &A, const PrefetchCandidate &B) {
-                uint64_t HotA = (uint64_t)A.Profile.Count * A.Profile.AvgLatency;
-                uint64_t HotB = (uint64_t)B.Profile.Count * B.Profile.AvgLatency;
-                return HotA > HotB;
-              });
+  // by is what decides who gets the last of it. Order it by what the misses
+  // cost the function -- how often the load runs, times what it waits -- rather
+  // than by where the walk over the loops happened to reach it.
+  stable_sort(
+      Candidates, [](const PrefetchCandidate &A, const PrefetchCandidate &B) {
+        uint64_t HotA = (uint64_t)A.Profile.Count * A.Profile.AvgLatency;
+        uint64_t HotB = (uint64_t)B.Profile.Count * B.Profile.AvgLatency;
+        return HotA > HotB;
+      });
   LLVM_DEBUG({
     dbgs() << "  Candidates by cost:\n";
     for (auto [Idx, C] : enumerate(Candidates))
-      dbgs() << "    #" << Idx << " cost="
-             << (uint64_t)C.Profile.Count * C.Profile.AvgLatency << " "
-             << *C.Load << "\n";
+      dbgs() << "    #" << Idx
+             << " cost=" << (uint64_t)C.Profile.Count * C.Profile.AvgLatency
+             << " " << *C.Load << "\n";
   });
 
   if (PrefetchTopN > 0 && Candidates.size() > PrefetchTopN) {
@@ -3816,8 +3814,8 @@ void UniversalDataPrefetch::dedupCacheLines(
     // without this the two counts that went into it are not recoverable from a
     // dump -- and how small the slower one was is the whole question about the
     // restatement above. `slower=` is the count whose distribution was kept and
-    // `scale=` is what it was multiplied by; a small count with a large scale is
-    // one access being spoken of as several.
+    // `scale=` is what it was multiplied by; a small count with a large scale
+    // is one access being spoken of as several.
     if (PrefetchVerboseDump) {
       std::string Line;
       raw_string_ostream OS(Line);
@@ -3834,8 +3832,8 @@ void UniversalDataPrefetch::dedupCacheLines(
       OS << " counts=" << Covered->Profile.Count << "+" << C.Profile.Count
          << " avgs=" << Covered->Profile.AvgLatency << "/"
          << C.Profile.AvgLatency << " slower=" << Slower.Count << " scale="
-         << format("%.2f", Slower.Count ? (double)Merged.Count / Slower.Count
-                                        : 0.0)
+         << format("%.2f",
+                   Slower.Count ? (double)Merged.Count / Slower.Count : 0.0)
          << "\n";
       errs() << Line;
     }
@@ -3843,9 +3841,8 @@ void UniversalDataPrefetch::dedupCacheLines(
     Covered->Profile = Merged;
     PREFETCH_SKIP(NumSkippedSameCacheLine);
 
-    LLVM_DEBUG(dbgs() << "  [Dedup] " << *C.Load
-                      << " shares a cache line with " << *Covered->Load
-                      << "\n");
+    LLVM_DEBUG(dbgs() << "  [Dedup] " << *C.Load << " shares a cache line with "
+                      << *Covered->Load << "\n");
   }
 
   if (Kept.size() != Candidates.size())
@@ -3959,9 +3956,9 @@ AAResults &UniversalDataPrefetch::getCalleeAA(Function *Callee) {
   }
   if (!Slot->AA) {
     Slot->AC = std::make_unique<AssumptionCache>(*Callee);
-    Slot->BAA = std::make_unique<BasicAAResult>(Callee->getDataLayout(),
-                                                *Callee, GetTLI(*Callee),
-                                                *Slot->AC, &Slot->DT);
+    Slot->BAA =
+        std::make_unique<BasicAAResult>(Callee->getDataLayout(), *Callee,
+                                        GetTLI(*Callee), *Slot->AC, &Slot->DT);
     Slot->AA = std::make_unique<AAResults>(GetTLI(*Callee));
     Slot->AA->addAAResult(*Slot->BAA);
   }
@@ -3969,7 +3966,7 @@ AAResults &UniversalDataPrefetch::getCalleeAA(Function *Callee) {
 }
 
 bool UniversalDataPrefetch::shouldPartialInline(Function *Callee,
-                                                 CallBase *CB) {
+                                                CallBase *CB) {
   if (!Callee || Callee->isDeclaration() || Callee->empty()) {
     PREFETCH_SKIP(NumSkippedInline);
     return false;
@@ -4077,8 +4074,8 @@ static Value *findValueStoredInCallee(LoadInst *LI) {
     // An earlier load of the same location is as good an answer as the store:
     // it is visited in turn and stands for whatever it reads.
     if (Value *V = FindAvailableLoadedValue(LI, BB, ScanFrom, MaxScan - Scanned,
-                                            /*AA=*/nullptr, /*IsLoadCSE=*/nullptr,
-                                            &Scanned))
+                                            /*AA=*/nullptr,
+                                            /*IsLoadCSE=*/nullptr, &Scanned))
       return V;
     // Stopping short of the top of the block means the scan hit a write it
     // could not see past.
@@ -4222,7 +4219,8 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       // Reject volatile loads
       if (auto *LI = dyn_cast<LoadInst>(I)) {
         if (LI->isVolatile()) {
-          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject volatile load: " << *I << "\n");
+          LLVM_DEBUG(dbgs()
+                     << "  [CalleeSlice] Reject volatile load: " << *I << "\n");
           PREFETCH_SKIP(NumSkippedSlice);
           return false;
         }
@@ -4233,7 +4231,8 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       if (auto *CB2 = dyn_cast<CallBase>(I)) {
         if (CB2->mayReadOrWriteMemory() || !CB2->doesNotThrow() ||
             !CB2->willReturn() || CB2->hasOperandBundles()) {
-          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject side-effect call: " << *I << "\n");
+          LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject side-effect call: " << *I
+                            << "\n");
           PREFETCH_SKIP(NumSkippedSlice);
           return false;
         }
@@ -4269,8 +4268,10 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
         if (isa<AllocaInst>(getUnderlyingObject(LI2->getPointerOperand()))) {
           Value *Fwd = findValueStoredInCallee(LI2);
           if (!Fwd) {
-            LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject load from a stack slot "
-                                 "with no reachable store: " << *I << "\n");
+            LLVM_DEBUG(dbgs()
+                       << "  [CalleeSlice] Reject load from a stack slot "
+                          "with no reachable store: "
+                       << *I << "\n");
             PREFETCH_SKIP(NumSkippedSlice);
             return false;
           }
@@ -4313,8 +4314,10 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
                              ? valueEnteringProbeLoop(PN, PL)
                              : nullptr;
           if (!Entry) {
-            LLVM_DEBUG(dbgs() << "  [CalleeSlice] Reject PHI carried by a callee "
-                                 "loop: " << *I << "\n");
+            LLVM_DEBUG(dbgs()
+                       << "  [CalleeSlice] Reject PHI carried by a callee "
+                          "loop: "
+                       << *I << "\n");
             PREFETCH_SKIP(NumSkippedSlice);
             return false;
           }
@@ -4323,7 +4326,8 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
             if (!Visited.count(EntryInst))
               Worklist.push_back({EntryInst, false});
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Probe loop PHI stands for its "
-                               "entry value: " << *Entry << "\n");
+                               "entry value: "
+                            << *Entry << "\n");
           continue;
         }
         // Only one merge is spread across prefetches: the clones multiply with
@@ -4367,7 +4371,8 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
   if (L) {
     PHINode *IV = findInductionVariable(L, *SE);
     if (IV) {
-      // First pass: check if any callee argument IS the IV (directly or through casts)
+      // First pass: check if any callee argument IS the IV (directly or through
+      // casts)
       for (unsigned ArgNo = 0; ArgNo < Callee->arg_size(); ++ArgNo) {
         Value *ActualArg = CB->getArgOperand(ArgNo);
         // Match IV directly, or through trunc/zext/sext/casts
@@ -4388,10 +4393,11 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
       }
 
       // Second pass: if no direct IV arg, check if any callee argument depends
-      // on IV through a computation chain in the caller (e.g., pbpos = hash_values[i] & mask).
-      // This handles the pattern: callee takes a computed value, not IV directly.
-      // We trace from IV through the caller's instructions to find which arg it feeds.
-      // Only check arguments the clone actually needs.
+      // on IV through a computation chain in the caller (e.g., pbpos =
+      // hash_values[i] & mask). This handles the pattern: callee takes a
+      // computed value, not IV directly. We trace from IV through the caller's
+      // instructions to find which arg it feeds. Only check arguments the clone
+      // actually needs.
       if (!Info.IVArg) {
         SmallSet<unsigned, 8> UsedArgNos;
         collectSliceArgNos(Callee, CalleeLoad, Info, UsedArgNos);
@@ -4436,8 +4442,9 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
           }
           if (FoundIV) {
             Info.IVArg = Callee->getArg(ArgNo);
-            LLVM_DEBUG(dbgs() << "  [CalleeSlice] IV-dependent arg (via def-use): "
-                              << *Info.IVArg << " (arg " << ArgNo << ")\n");
+            LLVM_DEBUG(dbgs()
+                       << "  [CalleeSlice] IV-dependent arg (via def-use): "
+                       << *Info.IVArg << " (arg " << ArgNo << ")\n");
             break;
           }
         }
@@ -4651,10 +4658,9 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
     AAResults &CalleeAA = getCalleeAA(Callee);
     SmallPtrSet<const Value *, 16> Tainted;
     for (Instruction *I : Info.Slice) {
-      bool FromTainted =
-          any_of(I->operands(), [&](const Use &U) {
-            return Tainted.count(Info.resolve(U.get()));
-          });
+      bool FromTainted = any_of(I->operands(), [&](const Use &U) {
+        return Tainted.count(Info.resolve(U.get()));
+      });
       if (auto *LI = dyn_cast<LoadInst>(I)) {
         if (FromTainted) {
           LLVM_DEBUG(dbgs() << "  [CalleeSlice] Load's address is computed "
@@ -4669,9 +4675,9 @@ bool UniversalDataPrefetch::analyzeCalleeSlice(
         if (!Replaced && !CallerLoopWrites.empty() &&
             !calleeNamesLocation(LI->getPointerOperand())) {
           MemoryLocation Loc = MemoryLocation::get(LI);
-            Replaced = any_of(CallerLoopWrites, [&](Instruction *W) {
-              return isModSet(AA->getModRefInfo(W, Loc));
-            });
+          Replaced = any_of(CallerLoopWrites, [&](Instruction *W) {
+            return isModSet(AA->getModRefInfo(W, Loc));
+          });
         }
         if (Replaced) {
           Tainted.insert(LI);
@@ -4757,7 +4763,6 @@ static Value *retreatIV(Value *V, int64_t Off, IRBuilder<> &Builder,
   return retreatIV(V, OffV, Builder, Name);
 }
 
-
 // Rebuild, at the loop header, the caller's computation of \p V from the
 // induction variable, with \p SafeIV standing in for the IV. Returns the
 // rebuilt value, \p V itself when it is already available at the header, or
@@ -4832,18 +4837,15 @@ static Value *clampAdvancedIVRuntimeDir(Value *IV, Value *Offset,
                                         IRBuilder<> &Builder) {
   Value *Advanced = advanceIV(IV, Offset, Builder, "iv_advanced");
   Value *Limit = advanceIV(Bound, NegOffset, Builder, "iv_limit");
-  Value *Cmp = Builder.CreateICmp(IV->getType()->isPointerTy()
-                                      ? CmpInst::ICMP_ULE
-                                      : CmpInst::ICMP_SLE,
-                                  IV, Limit, "bound_check");
+  Value *Cmp = Builder.CreateICmp(
+      IV->getType()->isPointerTy() ? CmpInst::ICMP_ULE : CmpInst::ICMP_SLE, IV,
+      Limit, "bound_check");
   Value *Dir = Builder.CreateXor(Cmp, StepIsNegative, "bound_dir");
   return Builder.CreateSelect(Dir, Advanced, Bound, "safe_iv");
 }
 
-
 Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
-                                               Value *V,
-                                               IRBuilder<> &Builder) {
+                                               Value *V, IRBuilder<> &Builder) {
   Instruction *InsertPt = &*Builder.GetInsertPoint();
   DenseMap<Value *, Value *> Cloned;
   SmallPtrSet<Value *, 16> Advanced{IV};
@@ -4893,7 +4895,8 @@ Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
     }
     if (LI && FromSpeculative) {
       LLVM_DEBUG(dbgs() << "  [PartialInline] Second-level load in caller "
-                           "chain: " << *I << "\n");
+                           "chain: "
+                        << *I << "\n");
       Failed = true;
       Clone->deleteValue();
       return nullptr;
@@ -4926,8 +4929,7 @@ Value *UniversalDataPrefetch::cloneCallerChain(PHINode *IV, Value *SafeIV,
 }
 
 bool UniversalDataPrefetch::generatePartialInlinePrefetch(
-    PrefetchCandidate &C,
-    const PlacementDecision::CalleeSliceData &Info,
+    PrefetchCandidate &C, const PlacementDecision::CalleeSliceData &Info,
     Loop *L, unsigned Distance) {
 
   Function *Callee = C.CallSite->getCalledFunction();
@@ -5050,10 +5052,11 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
         return false;
       int64_t Step = ConstStep->getAPInt().getSExtValue();
       bool PositiveStep = Step > 0;
-      if (!PositiveStep) Step = -Step;
+      if (!PositiveStep)
+        Step = -Step;
 
-      int64_t OffsetVal = PositiveStep ? (int64_t)Distance * Step
-                                       : -(int64_t)Distance * Step;
+      int64_t OffsetVal =
+          PositiveStep ? (int64_t)Distance * Step : -(int64_t)Distance * Step;
       Instruction *HeaderPt = &*Builder.GetInsertPoint();
       // The cloned code may contain loads, so the clamp is mandatory and the
       // end value has to be available where the clamp is built. Preferably it
@@ -5071,8 +5074,8 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
         return false;
       Constant *StepC = ConstantInt::getSigned(IVTy, Step);
       Value *Bound = PositiveStep
-          ? Builder.CreateSub(EndVal, StepC, "loop_bound")
-          : Builder.CreateAdd(EndVal, StepC, "loop_bound");
+                         ? Builder.CreateSub(EndVal, StepC, "loop_bound")
+                         : Builder.CreateAdd(EndVal, StepC, "loop_bound");
       Value *SafeIV =
           clampAdvancedIV(IV, OffsetVal, Bound, PositiveStep, Builder);
 
@@ -5100,7 +5103,8 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     }
   }
 
-  Value *OrigPtr = Info.resolve(C.Load->getPointerOperand()->stripPointerCasts());
+  Value *OrigPtr =
+      Info.resolve(C.Load->getPointerOperand()->stripPointerCasts());
   SmallVector<Value *, 4> Arms;
   if (Info.MergedAddr)
     Arms = distinctIncoming(Info.MergedAddr);
@@ -5108,9 +5112,9 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
   unsigned Emitted = 0;
 
   for (unsigned Arm = 0; Arm != NumArms; ++Arm) {
-    // The argument mappings are the same for every arm -- the advanced index and
-    // everything rebuilt on it is computed once -- so each arm starts from them
-    // and only the slice below is cloned again.
+    // The argument mappings are the same for every arm -- the advanced index
+    // and everything rebuilt on it is computed once -- so each arm starts from
+    // them and only the slice below is cloned again.
     DenseMap<const Value *, Value *> ArmMap = VMap;
     Value *ClonedPtr = nullptr;
 
@@ -5225,7 +5229,8 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
     };
     if (!ReachesInsertPt(ClonedPtr)) {
       LLVM_DEBUG(dbgs() << "  Prefetch address does not reach the insertion "
-                           "point: " << *ClonedPtr << "\n");
+                           "point: "
+                        << *ClonedPtr << "\n");
       PREFETCH_SKIP(NumSkippedSafety);
       dropArm();
       continue;
@@ -5250,8 +5255,7 @@ bool UniversalDataPrefetch::generatePartialInlinePrefetch(
 
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "PartialInlined", C.CallSite)
             << "Partially inlined address slice from "
-            << ore::NV("Callee", Callee->getName())
-            << " and inserted prefetch"
+            << ore::NV("Callee", Callee->getName()) << " and inserted prefetch"
             << (L ? " (loop)" : " (call-chain)"));
 
   return true;
@@ -5439,7 +5443,8 @@ bool UniversalDataPrefetch::buildPhiSelectRecipe(
     if (!BI->isConditional())
       return false;
     R.Cond = BI->getCondition();
-    Edges.push_back({BI->getSuccessor(0), ConstantInt::getTrue(BI->getContext())});
+    Edges.push_back(
+        {BI->getSuccessor(0), ConstantInt::getTrue(BI->getContext())});
     Edges.push_back({BI->getSuccessor(1), nullptr});
   } else if (auto *SI = dyn_cast<SwitchInst>(IDom->getTerminator())) {
     R.Cond = SI->getCondition();
@@ -5596,8 +5601,9 @@ static bool findPointerBound(const LoadInst *LI, const DataLayout &DL,
 /// here made the tier available to whichever candidate the ranking happened to
 /// reach first and to no other in the same function -- see
 /// docs/superpowers/specs/2026-09-23-ffr-self-block-design.md.
-static bool functionUsesFFR(const Function &F,
-                            const SmallPtrSetImpl<const Instruction *> &Emitted) {
+static bool
+functionUsesFFR(const Function &F,
+                const SmallPtrSetImpl<const Instruction *> &Emitted) {
   for (const Instruction &I : instructions(F)) {
     const auto *CB = dyn_cast<CallBase>(&I);
     if (!CB)
@@ -5861,9 +5867,10 @@ bool UniversalDataPrefetch::preferBypassBranch() const {
 /// Read \p Ptr without faulting: set every first-fault bit, then load one
 /// element under a predicate that leaves only that element active. A fault
 /// clears the bit rather than raising, and the element reads as zero.
-static Value *emitNonFaultingLoad(Value *Ptr, Type *ValTy,
-                                  IRBuilder<> &Builder, const Twine &Name,
-                                  SmallPtrSetImpl<const Instruction *> &Emitted) {
+static Value *
+emitNonFaultingLoad(Value *Ptr, Type *ValTy, IRBuilder<> &Builder,
+                    const Twine &Name,
+                    SmallPtrSetImpl<const Instruction *> &Emitted) {
   // The instruction has integer element forms only, so a pointer is read as
   // the integer of its own width and cast back.
   bool WasPtr = ValTy->isPointerTy();
@@ -5931,7 +5938,8 @@ static Value *sanitizeDivisor(Value *D, unsigned Opcode, IRBuilder<> &Builder) {
   Value *Traps;
   if (Opcode == Instruction::SDiv || Opcode == Instruction::SRem) {
     // Signed division traps on 0 and, for the most negative dividend, on -1.
-    // Adding one maps that pair onto 0 and 1, which one unsigned compare covers.
+    // Adding one maps that pair onto 0 and 1, which one unsigned compare
+    // covers.
     Traps = Builder.CreateICmpULT(Builder.CreateAdd(D, One),
                                   ConstantInt::get(Ty, 2), "div.trap");
   } else {
@@ -6004,10 +6012,11 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
   // The guards have to be built before the clone is inserted, so that they land
   // ahead of the instruction that reads them.
   if (Info.SanitizeDivisor.count(I))
-    Clone->setOperand(1, sanitizeDivisor(Clone->getOperand(1),
-                                         Clone->getOpcode(), Builder));
+    Clone->setOperand(
+        1, sanitizeDivisor(Clone->getOperand(1), Clone->getOpcode(), Builder));
 
-  if (auto It = Info.SanitizePointer.find(I); It != Info.SanitizePointer.end()) {
+  if (auto It = Info.SanitizePointer.find(I);
+      It != Info.SanitizePointer.end()) {
     auto *LoadClone = cast<LoadInst>(Clone);
     const DataLayout &DL = Builder.GetInsertBlock()->getDataLayout();
     LoadClone->setOperand(LoadInst::getPointerOperandIndex(),
@@ -6034,7 +6043,7 @@ Value *UniversalDataPrefetch::cloneSliceInst(Instruction *I,
 }
 
 bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
-                                                   IndirectAccessInfo &Info) {
+                                                  IndirectAccessInfo &Info) {
   // DFS post-order traversal from the target load's pointer operand
   // to find the loop induction variable and any intermediate loads.
   //
@@ -6105,9 +6114,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
   // through as an ordinary value, and the scan then refuses the whole slice for
   // having found no induction variable at all.
   auto stepUsable = [&](const SCEV *StepSCEV) {
-    return isa<SCEVConstant>(StepSCEV) ||
-           (PrefetchNonConstantIndirectStep &&
-            StepProbe.isSafeToExpand(StepSCEV));
+    return isa<SCEVConstant>(StepSCEV) || (PrefetchNonConstantIndirectStep &&
+                                           StepProbe.isSafeToExpand(StepSCEV));
   };
 
   auto isLoopIV = [&](PHINode *PN) {
@@ -6199,8 +6207,7 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         if (PrefetchChainPipeline && matchChainPhi(PN, L, TargetLoad)) {
           Info.ChainPhi = PN;
           Info.ChainLoad = TargetLoad;
-          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Chain PHI: " << *PN
-                            << "\n");
+          LLVM_DEBUG(dbgs() << "  [IndirectAccess] Chain PHI: " << *PN << "\n");
           continue;
         }
         // Any other PHI merges the arms of a branch or a switch. What that
@@ -6368,8 +6375,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
         if (findPointerBound(LI, LI->getDataLayout(), B)) {
           if (maskKeepsAddressInBound(LI, LI->getDataLayout(), B)) {
             LLVM_DEBUG(dbgs() << "  [IndirectAccess] Mask already holds the "
-                                 "address inside " << B.Base->getName() << ": "
-                              << *LI << "\n");
+                                 "address inside "
+                              << B.Base->getName() << ": " << *LI << "\n");
             continue;
           }
           Info.SanitizePointer[LI] = B;
@@ -6484,8 +6491,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
       // observe, which is what rules out a call that writes memory or throws,
       // and it has to finish, which is what rules out one that need not return.
       if (CB->mayWriteToMemory() || !CB->doesNotThrow() || !CB->willReturn()) {
-        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call with side effects: "
-                          << *I << "\n");
+        LLVM_DEBUG(dbgs() << "  [IndirectAccess] Call with side effects: " << *I
+                          << "\n");
         PREFETCH_SKIP(NumSkippedIndirect);
         return false;
       }
@@ -6572,7 +6579,8 @@ bool UniversalDataPrefetch::analyzeIndirectAccess(PrefetchCandidate &C,
                            "recurrence is the schedule\n");
     } else {
       LLVM_DEBUG({
-        dbgs() << "  [IndirectAccess] No IV found. PostOrder (" << PostOrder.size() << "):\n";
+        dbgs() << "  [IndirectAccess] No IV found. PostOrder ("
+               << PostOrder.size() << "):\n";
         for (Instruction *I : PostOrder)
           dbgs() << "    " << *I << "\n";
       });
@@ -6864,8 +6872,8 @@ bool UniversalDataPrefetch::tryIndirectPlacement(PrefetchCandidate &C,
   SCEVExpander BoundProbe(*SE, C.L->getHeader()->getDataLayout(), "prefetch");
   Value *EndVal = nullptr;
   const SCEV *LastVal = nullptr;
-  IVBoundRoute Route = classifyIVBound(C.L, P.Indirect.IV, *SE, *DT,
-                                       BoundProbe, EndVal, LastVal);
+  IVBoundRoute Route = classifyIVBound(C.L, P.Indirect.IV, *SE, *DT, BoundProbe,
+                                       EndVal, LastVal);
   if (Route == IVBoundRoute::None) {
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
@@ -6973,12 +6981,12 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
   // 1. The address: a chain of constant-offset GEPs over a pointer-load,
   // summed to a single byte offset from what the array holds. The chain is
   // what a container-of produces: the consumer reads a field of the object
-  // the array's element is embedded in -- cmap's nodes[] hold `&rule->cmap_node`
-  // and the read is `&rule->flow.mf`, a constant minus-and-plus hop from one
-  // to the other -- so the sum may come out negative and that is fine: it is
-  // still one fixed offset from the pointer the producer stored. Casts on
-  // either side of any link are fine; a variable offset anywhere is not
-  // this shape.
+  // the array's element is embedded in -- cmap's nodes[] hold
+  // `&rule->cmap_node` and the read is `&rule->flow.mf`, a constant
+  // minus-and-plus hop from one to the other -- so the sum may come out
+  // negative and that is fine: it is still one fixed offset from the pointer
+  // the producer stored. Casts on either side of any link are fine; a variable
+  // offset anywhere is not this shape.
   //
   // The load at the bottom may also sit behind a PHI that merges the array's
   // element with the rest of a hash-bucket chain -- CMAP_NODE_FOR_EACH walks
@@ -7010,8 +7018,8 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
     // prefetches exactly that line and lets the loop's own reads carry the
     // rest. One variable step is admitted; the byte sum keeps the constant
     // steps on either side of it.
-    bool VarOnly = any_of(G->indices(),
-                          [](Value *Idx) { return !isa<ConstantInt>(Idx); });
+    bool VarOnly =
+        any_of(G->indices(), [](Value *Idx) { return !isa<ConstantInt>(Idx); });
     if (!VarOnly)
       break;
     PtrBase = G->getPointerOperand();
@@ -7022,7 +7030,8 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
     if (auto *Merge = dyn_cast<PHINode>(PtrBase)) {
       for (Value *In : Merge->incoming_values()) {
         In = In->stripPointerCasts();
-        if (auto *InLoad = dyn_cast<LoadInst>(In); InLoad && InLoad->isSimple()) {
+        if (auto *InLoad = dyn_cast<LoadInst>(In);
+            InLoad && InLoad->isSimple()) {
           PtrLoad = InLoad;
           break;
         }
@@ -7138,8 +7147,7 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
         // The stored value must be a pointer of the type B loads out of the
         // array -- the same element type, or the check below would match
         // stores of a different granularity into the same object.
-        if (SI->getValueOperand()->getType() !=
-            PtrLoad->getType())
+        if (SI->getValueOperand()->getType() != PtrLoad->getType())
           continue;
         Stores.push_back({SI, BB});
         ProducingBlocks.insert(BB);
@@ -7162,8 +7170,8 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
     CallBase *FillCall = nullptr;
     for (BasicBlock *ScanBB = BEntry; ScanBB && !FillCall;
          ScanBB = DT->getNode(ScanBB) && DT->getNode(ScanBB)->getIDom()
-                       ? DT->getNode(ScanBB)->getIDom()->getBlock()
-                       : nullptr) {
+                      ? DT->getNode(ScanBB)->getIDom()->getBlock()
+                      : nullptr) {
       for (Instruction &I : *ScanBB) {
         auto *CB = dyn_cast<CallBase>(&I);
         if (!CB)
@@ -7358,8 +7366,8 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
     if (Loop *AL = LI->getLoopFor(FS.BB))
       Lead = std::max(Lead, estimateIterationTime(AL));
   if (Lead < PrefetchBatchMinLead) {
-    LLVM_DEBUG(dbgs() << "  [Batch] Structural lead " << Lead
-                      << " below floor " << PrefetchBatchMinLead << "\n");
+    LLVM_DEBUG(dbgs() << "  [Batch] Structural lead " << Lead << " below floor "
+                      << PrefetchBatchMinLead << "\n");
     PREFETCH_SKIP(NumSkippedBatchLead);
     return false;
   }
@@ -7391,11 +7399,10 @@ bool UniversalDataPrefetch::tryBatchPipelinePlacement(PrefetchCandidate &C,
   }
 
   LLVM_DEBUG(dbgs() << "  [DirectionBBatch] consumer loop "
-                    << B->getHeader()->getName() << ", "
-                    << P.BatchStores.size() << " producing store(s), offset "
+                    << B->getHeader()->getName() << ", " << P.BatchStores.size()
+                    << " producing store(s), offset "
                     << P.BatchOffset.getSExtValue() << ", lead " << Lead
-                    << (P.BatchCall ? ", producing callee" : "")
-                    << "\n");
+                    << (P.BatchCall ? ", producing callee" : "") << "\n");
   return true;
 }
 
@@ -7439,8 +7446,8 @@ bool UniversalDataPrefetch::tryBatchPipelineL2(PrefetchCandidate &C,
   if (!Callee || Callee->isDeclaration())
     return false;
   const DataLayout &DL = F.getDataLayout();
-  LLVM_DEBUG(dbgs() << "  [BatchL2] trying callee load " << *C.Load
-                    << " in " << Callee->getName() << "\n");
+  LLVM_DEBUG(dbgs() << "  [BatchL2] trying callee load " << *C.Load << " in "
+                    << Callee->getName() << "\n");
 
   // 1. The callee load's chain down to an argument, with the summed constant
   //    offset and at most one variable index step, mirroring the Layer-1
@@ -7461,7 +7468,8 @@ bool UniversalDataPrefetch::tryBatchPipelineL2(PrefetchCandidate &C,
       Bottom = G->getPointerOperand();
       continue;
     }
-    if (!any_of(G->indices(), [](Value *Idx) { return !isa<ConstantInt>(Idx); }))
+    if (!any_of(G->indices(),
+                [](Value *Idx) { return !isa<ConstantInt>(Idx); }))
       break;
     Bottom = G->getPointerOperand();
   }
@@ -7533,8 +7541,8 @@ bool UniversalDataPrefetch::tryBatchPipelineL2(PrefetchCandidate &C,
   CallBase *FillCall = nullptr;
   for (BasicBlock *ScanBB = BEntry; ScanBB && !FillCall;
        ScanBB = DT->getNode(ScanBB) && DT->getNode(ScanBB)->getIDom()
-                     ? DT->getNode(ScanBB)->getIDom()->getBlock()
-                     : nullptr) {
+                    ? DT->getNode(ScanBB)->getIDom()->getBlock()
+                    : nullptr) {
     for (Instruction &I : *ScanBB) {
       auto *CB = dyn_cast<CallBase>(&I);
       if (!CB || CB == C.CallSite)
@@ -7589,8 +7597,8 @@ bool UniversalDataPrefetch::tryBatchPipelineL2(PrefetchCandidate &C,
              << "; scanned the dominator chain:";
       for (BasicBlock *ScanBB = BEntry; ScanBB;
            ScanBB = DT->getNode(ScanBB) && DT->getNode(ScanBB)->getIDom()
-                         ? DT->getNode(ScanBB)->getIDom()->getBlock()
-                         : nullptr)
+                        ? DT->getNode(ScanBB)->getIDom()->getBlock()
+                        : nullptr)
         dbgs() << " " << ScanBB->getName();
       dbgs() << "\n";
     });
@@ -7691,9 +7699,9 @@ bool UniversalDataPrefetch::tryBatchPipelineL2(PrefetchCandidate &C,
 ///      global or argument of the caller with at most one variable index
 ///      -- the element address into the batch array;
 ///   3. a loop distinct from the consuming loop, some exit of which
-///      reaches its entry, stores pointers through the same field offset into the same
-///      array -- matched structurally: rooted at the array base, at most
-///      one variable index, constant tail equal to the field offset. The
+///      reaches its entry, stores pointers through the same field offset into
+///      the same array -- matched structurally: rooted at the array base, at
+///      most one variable index, constant tail equal to the field offset. The
 ///      structural match asks the exact question the alias engine would,
 ///      made answerable by pinning the spelling rather than the
 ///      provenance, which the two functions make incomparable;
@@ -7705,8 +7713,8 @@ bool UniversalDataPrefetch::tryBatchPipelineL2(PrefetchCandidate &C,
 /// itself: that pointer is a live value right there, and `stored + off` is
 /// the line the callee will want. Nothing is speculated -- the address is
 /// a value the program computed, and llvm.prefetch does not fault.
-bool UniversalDataPrefetch::tryBatchPipelineStructField(
-    PrefetchCandidate &C, PlacementDecision &P) {
+bool UniversalDataPrefetch::tryBatchPipelineStructField(PrefetchCandidate &C,
+                                                        PlacementDecision &P) {
   if (!PrefetchBatchPipeline)
     return false;
   if (C.Layer != CandidateLayer::CrossFunction || !C.CallSite || !C.L)
@@ -7787,8 +7795,7 @@ bool UniversalDataPrefetch::tryBatchPipelineStructField(
   }
   Value *ArrBase = EG->getPointerOperand()->stripPointerCasts();
   if (!isa<AllocaInst>(ArrBase) && !isa<GlobalVariable>(ArrBase) &&
-      !(isa<Argument>(ArrBase) &&
-        cast<Argument>(ArrBase)->getParent() == &F)) {
+      !(isa<Argument>(ArrBase) && cast<Argument>(ArrBase)->getParent() == &F)) {
     PREFETCH_SKIP(NumSkippedBatchShape);
     return false;
   }
@@ -8021,8 +8028,7 @@ bool UniversalDataPrefetch::tryBatchPipelineStructField(
   return true;
 }
 
-PlacementDecision UniversalDataPrefetch::findPlacement(
-    PrefetchCandidate &C) {
+PlacementDecision UniversalDataPrefetch::findPlacement(PrefetchCandidate &C) {
   PlacementDecision P;
 
   // Direction B: Loop-based prefetch
@@ -8030,11 +8036,13 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     // Check stride via SCEV
     Value *LoadPtr = C.Load->getPointerOperand();
     const SCEV *PtrSCEV = SE->getSCEV(LoadPtr);
-    LLVM_DEBUG(dbgs() << "  [findPlacement] LoadPtr SCEV: " << *PtrSCEV << "\n");
+    LLVM_DEBUG(dbgs() << "  [findPlacement] LoadPtr SCEV: " << *PtrSCEV
+                      << "\n");
     const SCEVAddRecExpr *AddRec = dyn_cast<SCEVAddRecExpr>(PtrSCEV);
     if (!AddRec || !AddRec->isAffine()) {
       // SCEV can't analyze this load - try indirect access analysis
-      LLVM_DEBUG(dbgs() << "  Load pointer not affine, trying indirect access...\n");
+      LLVM_DEBUG(
+          dbgs() << "  Load pointer not affine, trying indirect access...\n");
 
       // The indirect path is asked first. The batch pipeline's store-side
       // placement is the more precise one -- its lead is the loop boundary
@@ -8128,8 +8136,7 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
       return P;
     }
 
-    SCEVExpander Expander(*SE, F.getDataLayout(),
-                          "prefetch_addr");
+    SCEVExpander Expander(*SE, F.getDataLayout(), "prefetch_addr");
     if (!Expander.isSafeToExpand(PrefetchAddrSCEV)) {
       LLVM_DEBUG(dbgs() << "  Prefetch address not safe to expand, skipping\n");
       PREFETCH_SKIP(NumSkippedSafety);
@@ -8167,10 +8174,8 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
     P.TargetLoop = C.L;
     P.Distance = Distance;
 
-    LLVM_DEBUG(dbgs() << "  [DirectionB] Loop="
-                      << C.L->getHeader()->getName()
-                      << " Distance=" << Distance
-                      << " IterTime=" << IterTime
+    LLVM_DEBUG(dbgs() << "  [DirectionB] Loop=" << C.L->getHeader()->getName()
+                      << " Distance=" << Distance << " IterTime=" << IterTime
                       << " Latency=" << C.Profile.AvgLatency << "\n");
 
     return P;
@@ -8203,15 +8208,14 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
     unsigned CallerInsns = countInsnsBefore(C.CallSite);
     auto It = CachedInfo.FuncInsns.find(Callee);
-    unsigned CalleeInsns = (It != CachedInfo.FuncInsns.end())
-                               ? It->second : 0;
+    unsigned CalleeInsns = (It != CachedInfo.FuncInsns.end()) ? It->second : 0;
     unsigned InsnsBetween = CallerInsns + CalleeInsns;
 
     // What the gate above is asking is whether the fetch has time to land
     // before the load asks for the line, and neither term of InsnsBetween
     // measures that. The prefetch goes immediately before the call, so
-    // CallerInsns -- the instructions ahead of the call in its own block -- have
-    // already run by the time it is issued and buy no lead whatsoever. And
+    // CallerInsns -- the instructions ahead of the call in its own block --
+    // have already run by the time it is issued and buy no lead whatsoever. And
     // CalleeInsns is the callee's entire static size, so a callee whose
     // delinquent load sits in its entry block is credited with every
     // instruction in every arm it never enters. Reported either way so the two
@@ -8223,10 +8227,8 @@ PlacementDecision UniversalDataPrefetch::findPlacement(
 
     LLVM_DEBUG({
       dbgs() << "  [DirectionA] MinInsns=" << MinInsns
-             << " CallerInsns=" << CallerInsns
-             << " CalleeInsns=" << CalleeInsns
-             << " HonestLead=" << HonestLead
-             << " Total=" << InsnsBetween
+             << " CallerInsns=" << CallerInsns << " CalleeInsns=" << CalleeInsns
+             << " HonestLead=" << HonestLead << " Total=" << InsnsBetween
              << (InsnsBetween >= MinInsns ? " [OK]" : " [too few]") << "\n";
     });
 
@@ -8369,9 +8371,8 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // iteration cost, at least), so the comparison asks only that it reach
     // half the slow-access latency -- the same half the coverage gate uses,
     // asked of a number that cannot be a distance.
-    if (P.BatchLead * 2 <
-        (unsigned)C.Profile.slowLatency(L1LatencyCycles,
-                                        PrefetchMinAttributedShare)) {
+    if (P.BatchLead * 2 < (unsigned)C.Profile.slowLatency(
+                              L1LatencyCycles, PrefetchMinAttributedShare)) {
       LLVM_DEBUG(dbgs() << "  [Profitability] Batch lead " << P.BatchLead
                         << " covers under half of the slow latency\n");
       PREFETCH_SKIP(NumSkippedBatchLead);
@@ -8411,7 +8412,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
                 (float)L1LatencyCycles + PrefetchCount) *
                C.Profile.Count;
   } else if (P.Dir == PrefetchDirection::DirectionBIndirect &&
-      !P.Indirect.IndexLoads.empty()) {
+             !P.Indirect.IndexLoads.empty()) {
     // Two-level indirect: either mechanism adds an ahead read of the index
     // array, a[iv+n], and what that costs depends on the array's cache
     // behaviour -- unless it was scheduled a prefetch of its own, which is the
@@ -8439,19 +8440,18 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
     // those loads -- reads that hit, being what the prefetches scheduled
     // further ahead again were placed to cover. Two of them scheduled the same
     // distance share that clone rather than each getting one.
-    SmallVector<Instruction *, 16> DeepClones =
-        deepStageClones(P.Indirect, P);
+    SmallVector<Instruction *, 16> DeepClones = deepStageClones(P.Indirect, P);
     ComputeCost += computeSliceCostTTI(DeepClones);
-    CloneLoadCost +=
-        L1LatencyCycles *
-        count_if(DeepClones, [](Instruction *I) { return isa<LoadInst>(I); });
+    CloneLoadCost += L1LatencyCycles * count_if(DeepClones, [](Instruction *I) {
+                       return isa<LoadInst>(I);
+                     });
     // Clone load doesn't cause IPC degradation (it's a memory op, not ALU).
     // For two-level indirect, the clone load is the main overhead.
     // Use a lower IPC multiplier (3x) for ALU instructions since the
     // clone load cost already accounts for most of the overhead.
-    Overhead = (CloneLoadCost * C.Profile.Count) +
-               ((float)ComputeCost * C.Profile.Count * 
-                (PrefetchIpcMultiplier * 0.6f));
+    Overhead =
+        (CloneLoadCost * C.Profile.Count) +
+        ((float)ComputeCost * C.Profile.Count * (PrefetchIpcMultiplier * 0.6f));
   } else if (P.Dir == PrefetchDirection::DirectionBIndirect) {
     // Single-level indirect: only ALU overhead, no clone load.
     // Apply IPC degradation multiplier for loop body expansion.
@@ -8487,8 +8487,7 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
   bool Profitable = Benefit > Overhead * Threshold;
 
   LLVM_DEBUG(dbgs() << "  [Profitability] Dir=" << (int)P.Dir
-                    << " Benefit=" << Benefit
-                    << " Overhead=" << Overhead
+                    << " Benefit=" << Benefit << " Overhead=" << Overhead
                     << " Threshold=" << Threshold
                     << " Profitable=" << (Profitable ? "yes" : "no") << "\n");
 
@@ -8522,8 +8521,8 @@ bool UniversalDataPrefetch::isProfitable(const PrefetchCandidate &C,
 /// code is there. It is used only to turn a candidate away that plainly does
 /// not fit; what a candidate is charged is what it actually added.
 unsigned
-  UniversalDataPrefetch::estimateHotPathCost(const PrefetchCandidate &C,
-                                             const PlacementDecision &P) {
+UniversalDataPrefetch::estimateHotPathCost(const PrefetchCandidate &C,
+                                           const PlacementDecision &P) {
   // The address and the call.
   unsigned Cost = 2;
 
@@ -8543,8 +8542,9 @@ unsigned
     // Each index prefetch is an address and a call of its own.
     Cost += 2 * P.numIndexPrefetches();
     // A prefetch for a load further down the chain is not one address away: it
-    // is the slice up to that load built a second time, plus the call. Where two
-    // of them were scheduled the same distance that second time is built once.
+    // is the slice up to that load built a second time, plus the call. Where
+    // two of them were scheduled the same distance that second time is built
+    // once.
     Cost += deepStageClones(Info, P).size() + P.numDeepPrefetches();
   } else if (P.Dir == PrefetchDirection::DirectionBChain) {
     // The copy -- a load, or the four instructions a non-faulting read of it
@@ -8770,8 +8770,8 @@ deepStageClones(const IndirectAccessInfo &Info, const PlacementDecision &P) {
     if (Idx >= P.DeepDistances.size() || P.DeepDistances[Idx] == 0)
       continue;
     auto &Built = PerDistance[P.DeepDistances[Idx]];
-    for (Instruction *I : sliceClosure(
-             Info, DeepLoad->getPointerOperand()->stripPointerCasts()))
+    for (Instruction *I :
+         sliceClosure(Info, DeepLoad->getPointerOperand()->stripPointerCasts()))
       if (Built.insert(I).second)
         Out.push_back(I);
   }
@@ -8810,8 +8810,8 @@ sliceLoadSources(const IndirectAccessInfo &Info) {
 /// the same iteration, with no lead time at all.
 ///
 /// A load addressed by another load's value has no address to advance, so the
-/// prefetch covering it is a second clone of the slice, and that clone reads the
-/// loads under it at its own distance rather than at \p n. Each load is
+/// prefetch covering it is a second clone of the slice, and that clone reads
+/// the loads under it at its own distance rather than at \p n. Each load is
 /// therefore scheduled from the loads it feeds, deepest first, which is what
 /// lets a chain of any depth resolve rather than only b[a[i]].
 void UniversalDataPrefetch::scheduleSliceDistances(PlacementDecision &P,
@@ -8965,7 +8965,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   const SCEV *BaseSCEV = IndexAddRec->getStart();
 
   SCEVExpander Expander(*SE, M->getDataLayout(), "ring");
-  if (!Expander.isSafeToExpand(BaseSCEV) || !Expander.isSafeToExpand(StrideSCEV)) {
+  if (!Expander.isSafeToExpand(BaseSCEV) ||
+      !Expander.isSafeToExpand(StrideSCEV)) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: SCEV not safe to expand\n");
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
@@ -9000,7 +9001,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   BasicBlock *Latch = L->getLoopLatch();
   if (!Latch || pred_size(Header) != 2 || !isPowerOf2_32(n)) {
     LLVM_DEBUG(dbgs() << "  Ring buffer: need a simplified loop and a "
-                       << "power-of-two size (n=" << n << ")\n");
+                      << "power-of-two size (n=" << n << ")\n");
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
@@ -9023,8 +9024,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
 
   BasicBlock &EntryBlock = F.getEntryBlock();
   IRBuilder<> EntryBuilder(&EntryBlock, EntryBlock.getFirstInsertionPt());
-  AllocaInst *RingBuf = EntryBuilder.CreateAlloca(
-      RingTy, nullptr, "prefetch_ring");
+  AllocaInst *RingBuf =
+      EntryBuilder.CreateAlloca(RingTy, nullptr, "prefetch_ring");
   RingBuf->setAlignment(Align(M->getDataLayout().getTypeAllocSize(ElemTy)));
 
   // ========================================================================
@@ -9037,8 +9038,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // Expand base address: &a[StartVal]. SCEV keeps pointer-typed values
   // pointer-typed -- an IntToPtr is an SCEVUnknown of the pointer, not of the
   // integer -- so this expansion cannot meet a width gap.
-  Value *BasePtr = Expander.expandCodeFor(
-      BaseSCEV, PreBuilder.getPtrTy(), Preheader->getTerminator());
+  Value *BasePtr = Expander.expandCodeFor(BaseSCEV, PreBuilder.getPtrTy(),
+                                          Preheader->getTerminator());
 
   // Expand stride value (bytes per iteration), and the last iteration's
   // number. Both come out of SCEV in whatever type the loop counts in, which
@@ -9058,30 +9059,27 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
       SE->getTruncateOrZeroExtend(BTCSCEV, PreBuilder.getInt64Ty()),
       PreBuilder.getInt64Ty(), Preheader->getTerminator());
 
-  // Initialize: for j = 0 to n-1, ring[j] = load a[StartVal + min(j, last)*step]
-  // Slots beyond the last iteration are never read back, so clamping only has
-  // to keep the speculative load in bounds.
+  // Initialize: for j = 0 to n-1, ring[j] = load a[StartVal + min(j,
+  // last)*step] Slots beyond the last iteration are never read back, so
+  // clamping only has to keep the speculative load in bounds.
   for (unsigned j = 0; j < n; ++j) {
     Value *SafeJ = PreBuilder.CreateIntrinsic(
         Intrinsic::umin, {PreBuilder.getInt64Ty()},
         {PreBuilder.getInt64(j), LastIter}, {}, "ring_init_iter." + Twine(j));
-    Value *CurPtr = PreBuilder.CreateGEP(
-        PreBuilder.getInt8Ty(), BasePtr,
-        PreBuilder.CreateMul(SafeJ, StrideVal), "ring_ptr." + Twine(j));
+    Value *CurPtr = PreBuilder.CreateGEP(PreBuilder.getInt8Ty(), BasePtr,
+                                         PreBuilder.CreateMul(SafeJ, StrideVal),
+                                         "ring_ptr." + Twine(j));
 
-    Value *Val = PreBuilder.CreateLoad(
-        ElemTy, CurPtr, "ring_init." + Twine(j));
+    Value *Val = PreBuilder.CreateLoad(ElemTy, CurPtr, "ring_init." + Twine(j));
 
     // Store into ring[j]
     Value *SlotPtr = PreBuilder.CreateGEP(
-        RingTy, RingBuf,
-        {PreBuilder.getInt32(0), PreBuilder.getInt32(j)},
+        RingTy, RingBuf, {PreBuilder.getInt32(0), PreBuilder.getInt32(j)},
         "ring_slot." + Twine(j));
     PreBuilder.CreateStore(Val, SlotPtr);
   }
 
-  LLVM_DEBUG(dbgs() << "  Ring buffer initialized with " << n
-                    << " elements\n");
+  LLVM_DEBUG(dbgs() << "  Ring buffer initialized with " << n << " elements\n");
 
   // ========================================================================
   // Part 2: Ring buffer read + ahead-load + data prefetch in loop header
@@ -9111,8 +9109,7 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // Read ring[iv % n] → cached_idx (= a[iv], loaded n iterations ago)
   Value *ReadSlot = Builder.CreateGEP(
       RingTy, RingBuf, {Builder.getInt32(0), RingIdx}, "ring_read");
-  LoadInst *CachedIdx = Builder.CreateLoad(
-      ElemTy, ReadSlot, "cached_idx");
+  LoadInst *CachedIdx = Builder.CreateLoad(ElemTy, ReadSlot, "cached_idx");
 
   LLVM_DEBUG(dbgs() << "  Ring buffer read: " << *CachedIdx << "\n");
 
@@ -9127,8 +9124,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // to know whether the latch tests the induction variable or its increment,
   // which differs between a counting-up and a counting-down loop; evaluating
   // the recurrence at the backedge-taken count does not have to know.
-  int64_t OffsetVal = RingStepPositive ? (int64_t)n * RingStepMag
-                                       : -(int64_t)n * RingStepMag;
+  int64_t OffsetVal =
+      RingStepPositive ? (int64_t)n * RingStepMag : -(int64_t)n * RingStepMag;
 
   const SCEV *LastIVSCEV = findIVLastValueSCEV(L, IV, *SE, Expander);
   if (!LastIVSCEV) {
@@ -9136,8 +9133,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
     PREFETCH_SKIP(NumSkippedSafety);
     return false;
   }
-  Value *Bound = Expander.expandCodeFor(LastIVSCEV, IVTy,
-                                        Preheader->getTerminator());
+  Value *Bound =
+      Expander.expandCodeFor(LastIVSCEV, IVTy, Preheader->getTerminator());
 
   Value *SafeIV =
       clampAdvancedIV(IV, OffsetVal, Bound, RingStepPositive, Builder);
@@ -9256,16 +9253,16 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCodeWithRingBuffer(
   // After replacement, the original index load becomes dead → DCE removes it.
   // ========================================================================
   IndexLoad->replaceAllUsesWith(CachedIdx);
-  LLVM_DEBUG(dbgs() << "  Replaced index load " << *IndexLoad
-                    << " with " << *CachedIdx << "\n");
+  LLVM_DEBUG(dbgs() << "  Replaced index load " << *IndexLoad << " with "
+                    << *CachedIdx << "\n");
 
   NumPrefetchesDirBIndirect += k > 0 ? 2 : 1;
   ++NumRingBuffersUsed;
 
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "RingBufferPrefetchInserted", C.Load)
             << "Inserted ring buffer indirect prefetch (size="
-            << ore::NV("RingSize", n)
-            << ", data distance=" << ore::NV("n", n) << ")");
+            << ore::NV("RingSize", n) << ", data distance=" << ore::NV("n", n)
+            << ")");
 
   return true;
 }
@@ -9360,8 +9357,7 @@ static bool chainIndexIsMasked(const PHINode *ChainPhi,
 /// generated loop would walk the mask and reload every slot again for a
 /// prefetch the first loop's body could have carried.
 bool UniversalDataPrefetch::generateMaskWalkCode(
-    ArrayRef<std::pair<PrefetchCandidate *, const PlacementDecision *>>
-        Group) {
+    ArrayRef<std::pair<PrefetchCandidate *, const PlacementDecision *>> Group) {
   if (Group.empty())
     return false;
   const PlacementDecision &P0 = *Group.front().second;
@@ -9374,16 +9370,16 @@ bool UniversalDataPrefetch::generateMaskWalkCode(
   // The call's block is split after the call: everything the call's
   // successors run stays in the tail block, and the prefetch loop is
   // inserted between the two.
-  BasicBlock *Tail = CallBB->splitBasicBlock(CB->getNextNode(),
-                                             "batch.pf.tail");
+  BasicBlock *Tail =
+      CallBB->splitBasicBlock(CB->getNextNode(), "batch.pf.tail");
   // splitBasicBlock moved the call's old terminator into a branch to Tail;
   // the prefetch loop goes where that branch is, and its exit replaces it.
-  BasicBlock *Head = BasicBlock::Create(F.getContext(), "batch.pf.head", &F,
-                                        Tail);
-  BasicBlock *Body = BasicBlock::Create(F.getContext(), "batch.pf.body", &F,
-                                        Tail);
-  BasicBlock *Exit = BasicBlock::Create(F.getContext(), "batch.pf.exit", &F,
-                                        Tail);
+  BasicBlock *Head =
+      BasicBlock::Create(F.getContext(), "batch.pf.head", &F, Tail);
+  BasicBlock *Body =
+      BasicBlock::Create(F.getContext(), "batch.pf.body", &F, Tail);
+  BasicBlock *Exit =
+      BasicBlock::Create(F.getContext(), "batch.pf.exit", &F, Tail);
   CallBB->getTerminator()->eraseFromParent();
   BranchInst::Create(Head, CallBB);
 
@@ -9392,18 +9388,17 @@ bool UniversalDataPrefetch::generateMaskWalkCode(
   PHINode *Remain = PHINode::Create(MaskTy, 2, "batch.pf.remain", Head);
   Remain->addIncoming(Mask, CallBB);
   IRBuilder<> HB(Head);
-  Value *Done = HB.CreateICmpEQ(Remain, ConstantInt::get(MaskTy, 0),
-                                "batch.pf.done");
+  Value *Done =
+      HB.CreateICmpEQ(Remain, ConstantInt::get(MaskTy, 0), "batch.pf.done");
   HB.CreateCondBr(Done, Exit, Body);
 
   // The bit index of the lowest set bit, the array slot it names, and one
   // prefetch of that slot's pointer per distinct offset the group reads at.
   IRBuilder<> BB(Body);
-  Function *Ctz = Intrinsic::getOrInsertDeclaration(F.getParent(),
-                                                    Intrinsic::cttz, MaskTy);
+  Function *Ctz =
+      Intrinsic::getOrInsertDeclaration(F.getParent(), Intrinsic::cttz, MaskTy);
   Value *Idx = BB.CreateCall(Ctz, {Remain, BB.getFalse()}, "batch.pf.ctz");
-  Value *Slot = BB.CreateGEP(P0.BatchElemTy, P0.BatchArr, Idx,
-                             "batch.pf.slot");
+  Value *Slot = BB.CreateGEP(P0.BatchElemTy, P0.BatchArr, Idx, "batch.pf.slot");
   Value *Elem = BB.CreateLoad(P0.BatchElemTy, Slot, "batch.pf.elem");
   SmallSet<int64_t, 4> Offsets;
   for (const auto &[C, P] : Group) {
@@ -9413,8 +9408,8 @@ bool UniversalDataPrefetch::generateMaskWalkCode(
       continue;
     Value *Addr = Elem;
     if (!P->BatchOffset.isZero()) {
-      Value *Off = ConstantInt::get(Type::getInt64Ty(F.getContext()),
-                                    P->BatchOffset);
+      Value *Off =
+          ConstantInt::get(Type::getInt64Ty(F.getContext()), P->BatchOffset);
       Addr = BB.CreateGEP(Type::getInt8Ty(F.getContext()), Elem, Off,
                           "batch.pf.addr");
     }
@@ -9498,8 +9493,8 @@ bool UniversalDataPrefetch::generateBatchPrefetchCode(
       Ptr = Builder.CreatePointerCast(Ptr, Builder.getPtrTy());
     Value *Addr = Ptr;
     if (!P.BatchOffset.isZero()) {
-      Value *Off = ConstantInt::get(Type::getInt64Ty(F.getContext()),
-                                     P.BatchOffset);
+      Value *Off =
+          ConstantInt::get(Type::getInt64Ty(F.getContext()), P.BatchOffset);
       Addr = Builder.CreateGEP(Type::getInt8Ty(F.getContext()), Ptr, Off,
                                "batch_prefetch_addr");
     }
@@ -9518,8 +9513,7 @@ bool UniversalDataPrefetch::generateBatchPrefetchCode(
 
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchInserted", C.Load)
             << "Inserted batch-pipeline prefetch for load (latency="
-            << ore::NV("Latency", C.Profile.AvgLatency)
-            << ", direction=batch"
+            << ore::NV("Latency", C.Profile.AvgLatency) << ", direction=batch"
             << ", stores=" << ore::NV("Stores", P.BatchStores.size())
             << ", lead=" << ore::NV("Lead", P.BatchLead) << ")");
 
@@ -9543,8 +9537,7 @@ static bool chainPhiIsNullGuarded(const PHINode *PN, const Loop *L) {
   // collects one checked value per arm -- each arm's own terminator tested
   // the value it brings before taking the edge. The question is asked
   // recursively through those merges, of every value that arrives.
-  std::function<bool(const BasicBlock *, Value *, const BasicBlock *,
-                     unsigned)>
+  std::function<bool(const BasicBlock *, Value *, const BasicBlock *, unsigned)>
       GuardedEdge = [&](const BasicBlock *Src, Value *Incoming,
                         const BasicBlock *Dest, unsigned Depth) -> bool {
     if (Depth > 4)
@@ -9553,8 +9546,8 @@ static bool chainPhiIsNullGuarded(const PHINode *PN, const Loop *L) {
       if (Merge->getParent() != Src)
         return false;
       for (unsigned I = 0; I < Merge->getNumIncomingValues(); ++I)
-        if (!GuardedEdge(Merge->getIncomingBlock(I),
-                         Merge->getIncomingValue(I), Src, Depth + 1))
+        if (!GuardedEdge(Merge->getIncomingBlock(I), Merge->getIncomingValue(I),
+                         Src, Depth + 1))
           return false;
       return true;
     }
@@ -9599,8 +9592,8 @@ static bool chainPhiIsNullGuarded(const PHINode *PN, const Loop *L) {
     return IsEq ? !EdgeOnTrue : EdgeOnTrue;
   };
   const BasicBlock *Header = PN->getParent();
-  return GuardedEdge(Preheader, PN->getIncomingValueForBlock(Preheader),
-                     Header, 0) &&
+  return GuardedEdge(Preheader, PN->getIncomingValueForBlock(Preheader), Header,
+                     0) &&
          GuardedEdge(Latch, PN->getIncomingValueForBlock(Latch), Header, 0);
 }
 
@@ -9788,9 +9781,8 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
       // the copy is the redoing, and it is emitted once, below.
       if (isa<PHINode>(I) || I == TargetLoad)
         continue;
-      if (any_of(I->operands(), [&](const Use &U) {
-            return U.get() == TargetLoad;
-          }))
+      if (any_of(I->operands(),
+                 [&](const Use &U) { return U.get() == TargetLoad; }))
         continue;
       auto *Cloned = I->clone();
       Builder.Insert(Cloned, "chain.proj");
@@ -9818,15 +9810,13 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
     CopyVal = emitNonFaultingLoad(CopyAddr, TargetLoad->getType(), Builder,
                                   "chain.copy", EmittedFFR);
   } else {
-    auto *Copy = Builder.CreateAlignedLoad(TargetLoad->getType(), CopyAddr,
-                                           TargetLoad->getAlign(),
-                                           "chain.copy");
+    auto *Copy = Builder.CreateAlignedLoad(
+        TargetLoad->getType(), CopyAddr, TargetLoad->getAlign(), "chain.copy");
     // Keeping the original's ordering is what lets GVN fold the copy into
     // the loop's own load -- the one hoisted load this arrangement is --
     // rather than leaving the loop two reads of one address.
     if (TargetLoad->isAtomic())
-      Copy->setAtomic(TargetLoad->getOrdering(),
-                      TargetLoad->getSyncScopeID());
+      Copy->setAtomic(TargetLoad->getOrdering(), TargetLoad->getSyncScopeID());
     CopyVal = Copy;
   }
 
@@ -9855,15 +9845,14 @@ bool UniversalDataPrefetch::generateChainPrefetchCode(
 
   ++NumChainPipelines;
 
-  LLVM_DEBUG(dbgs() << "  [Chain] copy at " << Header->getName()
-                    << " reads " << *CopyAddr << "\n"
+  LLVM_DEBUG(dbgs() << "  [Chain] copy at " << Header->getName() << " reads "
+                    << *CopyAddr << "\n"
                     << "  [Chain] prefetches " << *PrefetchAddr << "\n");
 
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "ChainPrefetchInserted", TargetLoad)
             << "Inserted chain-slot prefetch (one-step copy, exposed stall="
-            << ore::NV("ExposedStall",
-                       (unsigned)effectiveExposedStall(C.Profile,
-                                                       L1LatencyCycles))
+            << ore::NV("ExposedStall", (unsigned)effectiveExposedStall(
+                                           C.Profile, L1LatencyCycles))
             << " cycles, iteration=" << ore::NV("IterTime", P.IterTime)
             << " cycles)");
 
@@ -9958,13 +9947,14 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   // clampAdvancedIVRuntimeDir emits. Without a preheader there is nowhere to
   // put either, and the candidate is refused.
   auto ConstStep = Info.constStep();
-  Value *StepVal = nullptr;      // the signed step, when it is not a constant
-  Value *NegStepVal = nullptr;   // and its negation, so no loop has to make it
+  Value *StepVal = nullptr;    // the signed step, when it is not a constant
+  Value *NegStepVal = nullptr; // and its negation, so no loop has to make it
   Value *StepIsNegative = nullptr;
   if (!ConstStep) {
     BasicBlock *Preheader = L->getLoopPreheader();
     if (!Preheader) {
-      LLVM_DEBUG(dbgs() << "  Run-time step with no preheader to build it in\n");
+      LLVM_DEBUG(
+          dbgs() << "  Run-time step with no preheader to build it in\n");
       PREFETCH_SKIP(NumSkippedSafety);
       return false;
     }
@@ -10021,10 +10011,10 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
   // the test runs, provided they run before it. Walking it back a step then
   // clamps one element short of what the loop reads, so it is the bound as it
   // stands. See findIVEndValue.
-  bool EndValIsLastTaken =
-      !EndValIsOnePast && EndCmp &&
-      all_of(Info.IndexLoads,
-             [&](const LoadInst *IL) { return DT->dominates(IL, EndCmp); });
+  bool EndValIsLastTaken = !EndValIsOnePast && EndCmp &&
+                           all_of(Info.IndexLoads, [&](const LoadInst *IL) {
+                             return DT->dominates(IL, EndCmp);
+                           });
   // Boundary check: clamp to bound. What the bound is depends on which route
   // answered. The recurrence gives the last value the induction variable takes,
   // which is already the bound; a latch-derived end value is where it stops, so
@@ -10103,12 +10093,12 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
       if (!Bound)
         SafeIV = advanceIV(IV, OffsetVal, Builder, "iv_advanced");
       else if (ConstStep)
-        SafeIV = clampAdvancedIV(IV, OffsetVal, Bound, ConstStep->second,
-                                 Builder);
+        SafeIV =
+            clampAdvancedIV(IV, OffsetVal, Bound, ConstStep->second, Builder);
       else
-        SafeIV = clampAdvancedIVRuntimeDir(IV, OffsetVal,
-                                           offsetFor(Distance, /*Negated=*/true),
-                                           Bound, StepIsNegative, Builder);
+        SafeIV = clampAdvancedIVRuntimeDir(
+            IV, OffsetVal, offsetFor(Distance, /*Negated=*/true), Bound,
+            StepIsNegative, Builder);
       LLVM_DEBUG(dbgs() << "  Advanced IV for " << Distance
                         << " iterations ahead: " << *SafeIV << "\n");
       VMap[IV] = SafeIV;
@@ -10299,8 +10289,8 @@ bool UniversalDataPrefetch::generateIndirectPrefetchCode(
 
   ORE->emit(OptimizationRemark(DEBUG_TYPE, "IndirectPrefetchInserted", C.Load)
             << "Inserted indirect prefetch (data distance=" << ore::NV("n", n)
-            << ", index prefetches="
-            << ore::NV("IndexPrefetches", Needed - 1) << ")");
+            << ", index prefetches=" << ore::NV("IndexPrefetches", Needed - 1)
+            << ")");
 
   return true;
 }
@@ -10456,9 +10446,8 @@ bool UniversalDataPrefetch::generatePromotedPrefetchCode(
 
   // Where the span will start, P.Distance outer iterations from now.
   const SCEV *Advanced = SE->getAddExpr(
-      SpanStart,
-      SE->getMulExpr(OuterStep,
-                     SE->getConstant(OuterStep->getType(), P.Distance)));
+      SpanStart, SE->getMulExpr(OuterStep, SE->getConstant(OuterStep->getType(),
+                                                           P.Distance)));
 
   BasicBlock *Preheader = C.L->getLoopPreheader();
   Instruction *InsertPt = Preheader->getTerminator();
@@ -10468,11 +10457,9 @@ bool UniversalDataPrefetch::generatePromotedPrefetchCode(
   for (unsigned K = 0; K < P.PromotedCount; ++K) {
     const SCEV *Addr = SE->getAddExpr(
         Advanced,
-        SE->getMulExpr(InnerStep,
-                       SE->getConstant(InnerStep->getType(),
-                                       K * P.PromotedItersPerLine)));
-    Value *AddrVal =
-        Expander.expandCodeFor(Addr, Builder.getPtrTy(), InsertPt);
+        SE->getMulExpr(InnerStep, SE->getConstant(InnerStep->getType(),
+                                                  K * P.PromotedItersPerLine)));
+    Value *AddrVal = Expander.expandCodeFor(Addr, Builder.getPtrTy(), InsertPt);
     emitPrefetch(Builder, AddrVal, &C.Profile);
   }
 
@@ -10491,7 +10478,7 @@ bool UniversalDataPrefetch::generatePromotedPrefetchCode(
 }
 
 bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
-                                          const PlacementDecision &P) {
+                                         const PlacementDecision &P) {
   if (P.Dir == PrefetchDirection::DirectionB) {
     // Direction B: Insert prefetch in loop for N-th iteration ahead
     Loop *L = P.TargetLoop;
@@ -10536,10 +10523,9 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
     Instruction *InsertPt = &*Header->getFirstInsertionPt();
     IRBuilder<> Builder(InsertPt);
     Type *I8PtrTy = Builder.getPtrTy();
-    SCEVExpander Expander(*SE, F.getDataLayout(),
-                          "prefetch_addr");
-    Value *PrefetchAddr = Expander.expandCodeFor(PrefetchAddrSCEV, I8PtrTy,
-                                                  InsertPt);
+    SCEVExpander Expander(*SE, F.getDataLayout(), "prefetch_addr");
+    Value *PrefetchAddr =
+        Expander.expandCodeFor(PrefetchAddrSCEV, I8PtrTy, InsertPt);
 
     CallInst *PrefetchCI = emitPrefetch(Builder, PrefetchAddr, &C.Profile);
 
@@ -10552,8 +10538,7 @@ bool UniversalDataPrefetch::generateCode(PrefetchCandidate &C,
 
     ORE->emit(OptimizationRemark(DEBUG_TYPE, "PrefetchInserted", C.Load)
               << "Inserted prefetch for load (latency="
-              << ore::NV("Latency", C.Profile.AvgLatency)
-              << ", direction=B"
+              << ore::NV("Latency", C.Profile.AvgLatency) << ", direction=B"
               << ", distance=" << ore::NV("Distance", Distance) << ")");
 
     return true;
@@ -10604,8 +10589,7 @@ void UniversalDataPrefetch::reportCandidateFields(raw_ostream &OS,
     OS << DL->getFilename() << ":" << DL->getLine();
   else
     OS << "<no debug location>";
-  if (const Function *Owner = C.Load->getFunction();
-      Owner && Owner != &F)
+  if (const Function *Owner = C.Load->getFunction(); Owner && Owner != &F)
     OS << " in " << Owner->getName();
   switch (C.Layer) {
   case CandidateLayer::LoopLocal:
@@ -10623,8 +10607,7 @@ void UniversalDataPrefetch::reportCandidateFields(raw_ostream &OS,
   OS << " src=";
   static constexpr StringLiteral Names[] = {"L1", "L2", "L3", "dram", "remote"};
   for (unsigned I = 0; I < LoadProfileEntry::NumDataSources; ++I)
-    OS << (I ? "/" : "") << Names[I] << ":"
-       << format("%.3f", P.sourceShare(I));
+    OS << (I ? "/" : "") << Names[I] << ":" << format("%.3f", P.sourceShare(I));
   OS << " tlbwalk=" << format("%.3f", P.tlbWalkShare())
      << " cachemiss=" << format("%.3f", cacheSlowShare(P))
      << " slowlat=" << format("%.1f", effectiveSlowLatency(P, L1LatencyCycles))
@@ -10776,8 +10759,7 @@ bool UniversalDataPrefetch::run() {
     for (const auto &D : DeferredMaskWalks) {
       if (!SameMaskWalk(D.second, P))
         continue;
-      if (D.second.BatchOffset.getSExtValue() ==
-          P.BatchOffset.getSExtValue()) {
+      if (D.second.BatchOffset.getSExtValue() == P.BatchOffset.getSExtValue()) {
         Cost = 0;
         break;
       }
@@ -10870,8 +10852,8 @@ bool UniversalDataPrefetch::run() {
           }
           if (generateCode(C, BP)) {
             if (!BP.BatchStores.empty())
-              BAfter = countHotPathInsts(LI->getLoopFor(
-                  BP.BatchStores.front().Store->getParent()));
+              BAfter = countHotPathInsts(
+                  LI->getLoopFor(BP.BatchStores.front().Store->getParent()));
             chargeBudget(BAfter - BBefore);
             Changed = true;
             reportInsertion(C, BP);
@@ -11042,8 +11024,7 @@ bool UniversalDataPrefetch::run() {
       Before = countHotPathInsts(P.TargetLoop);
     if (generateCode(C, P)) {
       unsigned After;
-      if (P.Dir == PrefetchDirection::DirectionBBatch &&
-          !P.BatchStores.empty())
+      if (P.Dir == PrefetchDirection::DirectionBBatch && !P.BatchStores.empty())
         After = countHotPathInsts(
             LI->getLoopFor(P.BatchStores.front().Store->getParent()));
       else
@@ -11067,9 +11048,8 @@ bool UniversalDataPrefetch::run() {
     SmallVector<std::pair<PrefetchCandidate *, const PlacementDecision *>, 4>
         Group;
     for (size_t J = I; J < DeferredMaskWalks.size(); ++J) {
-      if (Emitted[J] ||
-          !SameMaskWalk(DeferredMaskWalks[I].second,
-                        DeferredMaskWalks[J].second))
+      if (Emitted[J] || !SameMaskWalk(DeferredMaskWalks[I].second,
+                                      DeferredMaskWalks[J].second))
         continue;
       Emitted[J] = true;
       Group.emplace_back(DeferredMaskWalks[J].first,
@@ -11215,8 +11195,8 @@ ModulePass *llvm::createUniversalPrefetchAnnotationPass() {
 
 char UniversalDataPrefetchLegacyPass::ID = 0;
 INITIALIZE_PASS_BEGIN(UniversalDataPrefetchLegacyPass,
-                      "universal-data-prefetch",
-                      "Universal Data Prefetch", false, false)
+                      "universal-data-prefetch", "Universal Data Prefetch",
+                      false, false)
 INITIALIZE_PASS_DEPENDENCY(AAResultsWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(LazyBFIPass)
 INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
@@ -11227,8 +11207,7 @@ INITIALIZE_PASS_DEPENDENCY(ProfileSummaryInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(TargetLibraryInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
-INITIALIZE_PASS_END(UniversalDataPrefetchLegacyPass,
-                    "universal-data-prefetch",
+INITIALIZE_PASS_END(UniversalDataPrefetchLegacyPass, "universal-data-prefetch",
                     "Universal Data Prefetch", false, false)
 
 FunctionPass *llvm::createUniversalDataPrefetchPass() {
@@ -11239,8 +11218,8 @@ FunctionPass *llvm::createUniversalDataPrefetchPass() {
 // New PM pass
 // ============================================================================
 
-PreservedAnalyses
-UniversalDataPrefetchPass::run(Function &F, FunctionAnalysisManager &AM) {
+PreservedAnalyses UniversalDataPrefetchPass::run(Function &F,
+                                                 FunctionAnalysisManager &AM) {
   auto &AA = AM.getResult<AAManager>(F);
   auto &BFI = AM.getResult<BlockFrequencyAnalysis>(F);
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);

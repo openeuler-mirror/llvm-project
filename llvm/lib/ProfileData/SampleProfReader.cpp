@@ -1364,8 +1364,7 @@ SampleProfileReaderExtBinaryBase::readFuncMetadata(bool ProfileHasAttribute) {
   return sampleprof_error::success;
 }
 
-std::error_code
-SampleProfileReaderExtBinaryBase::readLoadProfileSection() {
+std::error_code SampleProfileReaderExtBinaryBase::readLoadProfileSection() {
   auto NumFuncs = readNumber<uint64_t>();
   if (std::error_code EC = NumFuncs.getError())
     return EC;

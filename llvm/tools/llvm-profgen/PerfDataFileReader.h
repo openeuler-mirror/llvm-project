@@ -35,12 +35,12 @@ struct PerfEventHeader {
 /// PERF_RECORD_AUXTRACE record
 struct PerfAuxtraceRecord {
   PerfEventHeader Header;
-  uint64_t AuxSize;    // Size of AUX trace data following this struct
-  uint64_t Offset;     // Offset within the AUX buffer
-  uint64_t Ref;        // Reference number
-  uint32_t Idx;        // AUX buffer index (CPU)
-  uint32_t Tid;        // Thread ID
-  uint32_t Cpu;        // CPU number
+  uint64_t AuxSize; // Size of AUX trace data following this struct
+  uint64_t Offset;  // Offset within the AUX buffer
+  uint64_t Ref;     // Reference number
+  uint32_t Idx;     // AUX buffer index (CPU)
+  uint32_t Tid;     // Thread ID
+  uint32_t Cpu;     // CPU number
   uint32_t Reserved;
 };
 
@@ -86,7 +86,9 @@ public:
   const std::vector<SPESampleChunk> &getSPEChunks() const { return SPEChunks; }
 
   /// Get MMAP2 events (binary loading addresses)
-  const std::vector<PerfMmap2Event> &getMmap2Events() const { return Mmap2Events; }
+  const std::vector<PerfMmap2Event> &getMmap2Events() const {
+    return Mmap2Events;
+  }
 
   /// Check if this is an ARM SPE perf.data
   bool isARMSPE() const { return AuxtraceType == 4; }
@@ -134,8 +136,7 @@ private:
   // through.
 
   /// Read raw bytes
-  template <typename T>
-  bool readRaw(T &Val) {
+  template <typename T> bool readRaw(T &Val) {
     if (remaining() < sizeof(T))
       return false;
     memcpy(&Val, Cur, sizeof(T));
@@ -166,12 +167,12 @@ struct SPESampleInfo {
   /// header does not have to pull in SampleProf.h.
   static constexpr uint8_t DS_UNKNOWN = 0xFF;
 
-  uint64_t PC;          // Instruction address
-  uint16_t Latency;     // Total latency in cycles
-  uint8_t DataSource;   // Memory level (0=L1, 1=L2, 2=L3, 3=DRAM, 0xFF=unknown)
-  bool TlbWalk;         // The access walked the page tables
-  uint32_t Cpu;         // CPU number
-  uint32_t Tid;         // Thread ID
+  uint64_t PC;        // Instruction address
+  uint16_t Latency;   // Total latency in cycles
+  uint8_t DataSource; // Memory level (0=L1, 1=L2, 2=L3, 3=DRAM, 0xFF=unknown)
+  bool TlbWalk;       // The access walked the page tables
+  uint32_t Cpu;       // CPU number
+  uint32_t Tid;       // Thread ID
 };
 
 /// Process all SPE chunks and extract load samples with latency

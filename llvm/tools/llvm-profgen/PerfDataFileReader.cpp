@@ -14,11 +14,11 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
-#include <map>
-#include "llvm/Support/Format.h"
 #include <cassert>
+#include <map>
 #include <tuple>
 
 using namespace llvm;
@@ -48,16 +48,16 @@ bool PerfDataFileReader::parseHeader() {
   uint64_t DataOff, DataSize;
   uint64_t EventTypesOff, EventTypesSize;
 
-  if (!readRaw(HeaderSize) || !readRaw(AttrSize) ||
-      !readRaw(AttrsOff) || !readRaw(AttrsSize) ||
-      !readRaw(DataOff) || !readRaw(DataSize) ||
+  if (!readRaw(HeaderSize) || !readRaw(AttrSize) || !readRaw(AttrsOff) ||
+      !readRaw(AttrsSize) || !readRaw(DataOff) || !readRaw(DataSize) ||
       !readRaw(EventTypesOff) || !readRaw(EventTypesSize))
     return false;
 
   LLVM_DEBUG(dbgs() << "[PerfData] Header size=" << HeaderSize
-                    << " attr_size=" << AttrSize
-                    << " attrs{off=" << AttrsOff << " size=" << AttrsSize << "}"
-                    << " data{off=" << DataOff << " size=" << DataSize << "}\n");
+                    << " attr_size=" << AttrSize << " attrs{off=" << AttrsOff
+                    << " size=" << AttrsSize << "}"
+                    << " data{off=" << DataOff << " size=" << DataSize
+                    << "}\n");
 
   // A capture killed mid-write leaves a header describing more data than the
   // file holds. Subtracting rather than adding keeps the check from wrapping.
@@ -148,12 +148,14 @@ bool PerfDataFileReader::parseAuxtrace(const PerfEventHeader &Hdr) {
   if (!readRaw(Aux.Reserved))
     return false;
 
-  LLVM_DEBUG(dbgs() << "[PerfData] AUXTRACE size=0x" << format_hex(Aux.AuxSize, 0, true)
+  LLVM_DEBUG(dbgs() << "[PerfData] AUXTRACE size=0x"
+                    << format_hex(Aux.AuxSize, 0, true)
                     << " offset=" << Aux.Offset << " idx=" << Aux.Idx
                     << " tid=" << Aux.Tid << " cpu=" << Aux.Cpu << "\n");
 
   // Read the raw SPE data
-  errs() << "[PerfData] AUXTRACE: aux_size=" << Aux.AuxSize << " data at offset " << (Cur - FileData.data()) << "\n";
+  errs() << "[PerfData] AUXTRACE: aux_size=" << Aux.AuxSize
+         << " data at offset " << (Cur - FileData.data()) << "\n";
   if (Aux.AuxSize > 0 && Aux.AuxSize <= remaining()) {
     SPESampleChunk Chunk;
     Chunk.Data.resize(Aux.AuxSize);
@@ -233,7 +235,8 @@ bool PerfDataFileReader::parseMmap2(const PerfEventHeader &Hdr) {
 bool PerfDataFileReader::seekPastRecord(size_t RecordStart,
                                         const PerfEventHeader &Hdr) {
   assert(Hdr.Size >= sizeof(Hdr) && "callers reject undersized records");
-  const uint8_t *Target = FileData.data() + RecordStart + Hdr.Size - sizeof(Hdr);
+  const uint8_t *Target =
+      FileData.data() + RecordStart + Hdr.Size - sizeof(Hdr);
   if (Target < Cur || Target > End) {
     errs() << "[PerfData] Record of size " << Hdr.Size
            << " extends past the data section\n";
@@ -255,7 +258,8 @@ bool PerfDataFileReader::parseEvent() {
 
   size_t RecordStart = Cur - FileData.data();
 
-  errs() << "[PerfData] Event type=" << Hdr.Type << " size=" << Hdr.Size << " at offset=" << (RecordStart) << "\n";
+  errs() << "[PerfData] Event type=" << Hdr.Type << " size=" << Hdr.Size
+         << " at offset=" << (RecordStart) << "\n";
   switch (Hdr.Type) {
   case PERF_RECORD_AUXTRACE_INFO:
     if (!parseAuxtraceInfo(Hdr))
@@ -332,10 +336,10 @@ bool PerfDataFileReader::parse() {
 /// An AUXTRACE record is a fragment of a per-CPU ring buffer, not a trace in
 /// its own right: a sampled record can straddle two of them, and they need not
 /// appear in the file in buffer order. Decoding each fragment on its own loses
-/// whichever record spans the seam and starts the next fragment's decode partway
-/// through a packet. The Offset field says where the fragment sits in its
-/// buffer, which is enough to put the pieces back in order and rejoin the ones
-/// that are adjacent.
+/// whichever record spans the seam and starts the next fragment's decode
+/// partway through a packet. The Offset field says where the fragment sits in
+/// its buffer, which is enough to put the pieces back in order and rejoin the
+/// ones that are adjacent.
 static std::vector<SPESampleChunk>
 spliceChunks(const std::vector<SPESampleChunk> &Chunks) {
   std::vector<const SPESampleChunk *> Order;
@@ -363,7 +367,8 @@ spliceChunks(const std::vector<SPESampleChunk> &Chunks) {
   return Out;
 }
 
-namespace llvm { namespace sampleprof {
+namespace llvm {
+namespace sampleprof {
 std::vector<SPESampleInfo>
 processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
   std::vector<SPESampleChunk> Chunks = spliceChunks(RawChunks);
@@ -382,86 +387,86 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
   for (const auto &Chunk : Chunks) {
     ArmSPEPktDecoder Decoder(Chunk.Data.data(), Chunk.Data.size());
     if (Chunk.Data.size() > 0)
-    while (Decoder.hasMore()) {
-      auto Rec = Decoder.decodeNextRecord();
-      if (!Rec) {
-        // The decoder gave up partway through. Say how much of the buffer went
-        // unread: silence here reads the same as a buffer that simply held
-        // fewer samples.
-        abandonedBytes += Chunk.Data.size() - Decoder.getOffset();
-        break;
+      while (Decoder.hasMore()) {
+        auto Rec = Decoder.decodeNextRecord();
+        if (!Rec) {
+          // The decoder gave up partway through. Say how much of the buffer
+          // went unread: silence here reads the same as a buffer that simply
+          // held fewer samples.
+          abandonedBytes += Chunk.Data.size() - Decoder.getOffset();
+          break;
+        }
+        totalRecords++;
+        if (Rec->IsLoad)
+          totalLoads++;
+        // Filter: only loads (if LoadsOnly)
+        if (LoadsOnly && !Rec->IsLoad)
+          continue;
+        if (!Rec->PC)
+          continue;
+        // A latency of zero is a measurement, not a missing one: it is what an
+        // L1 hit looks like. Dropping those leaves only the misses behind, and
+        // the average latency of a load that hits L1 nine times in ten then
+        // reads as a DRAM access. A record with no total-latency counter at all
+        // is the different case -- it says nothing about timing, so it stays
+        // out rather than being averaged in as zero.
+        if (!Rec->HasLatency) {
+          ++droppedNoLatency;
+          continue;
+        }
+        SPESampleInfo Info;
+        Info.PC = Rec->PC;
+        Info.Latency = (uint16_t)Rec->Latency;
+        // Prefer the DATA_SOURCE packet where it names a level we know; it says
+        // which level answered, where the events only say which were reached.
+        // Its payload is IMPDEF, though, and a core is free to emit the packet
+        // carrying a code the common encoding does not define -- the HiSilicon
+        // cores this was measured on emit 0x3 for every access. A code we
+        // cannot read tells us as little as no packet at all, so it falls back
+        // to the architected Events bitmask the same way, rather than standing
+        // as an answer of "unknown". Left as unknown, every sample is
+        // unattributed, and a consumer weighing how often a load waits on
+        // memory sees a distribution that places nothing anywhere.
+        //
+        // Where the two disagree about having left the last-level cache, the
+        // events win. A miss there is architected and it is dispositive -- the
+        // line was not in any cache, whatever level an IMPDEF code names -- and
+        // reading it off the packet instead is how the most valuable samples in
+        // a profile come to be labelled as hits. On the cores measured here the
+        // packet is emitted for the LLC-missing access alone, carrying 0x8,
+        // which the common encoding spells "L2": every access that reached
+        // memory was recorded as one that never left the near caches, and the
+        // loads worth fetching for were the ones hidden.
+        uint8_t FromPacket = Rec->HasDataSource
+                                 ? decodeDataSource(Rec->DataSource)
+                                 : (uint8_t)SPESampleInfo::DS_UNKNOWN;
+        if ((Rec->Events & EV_LLC_MISS) != 0)
+          FromPacket = SPESampleInfo::DS_UNKNOWN;
+        Info.DataSource = FromPacket != SPESampleInfo::DS_UNKNOWN
+                              ? FromPacket
+                              : dataSourceFromEvents(Rec->Events);
+        if (Rec->HasDataSource) {
+          ++sourceCodes[Rec->DataSource];
+          if (Rec->Events & EV_LLC_MISS)
+            ++codeWithLlcMiss[Rec->DataSource];
+        }
+        if (!Rec->HasDataSource)
+          ++noDataSource;
+        else if (FromPacket == SPESampleInfo::DS_UNKNOWN)
+          ++unreadableDataSource;
+        if (Info.DataSource == SPESampleInfo::DS_UNKNOWN)
+          ++unknownSource;
+        // A translation miss is a penalty on top of whatever level answered,
+        // and it is what the latency of an otherwise cache-resident load is
+        // made of when such a load is delinquent at all. Carried separately
+        // from the level for that reason.
+        Info.TlbWalk = (Rec->Events & EV_TLB_WALK) != 0;
+        if (Info.TlbWalk)
+          ++tlbWalks;
+        Info.Cpu = Chunk.Cpu;
+        Info.Tid = Chunk.Tid;
+        Samples.push_back(Info);
       }
-      totalRecords++;
-      if (Rec->IsLoad)
-        totalLoads++;
-      // Filter: only loads (if LoadsOnly)
-      if (LoadsOnly && !Rec->IsLoad)
-        continue;
-      if (!Rec->PC)
-        continue;
-      // A latency of zero is a measurement, not a missing one: it is what an L1
-      // hit looks like. Dropping those leaves only the misses behind, and the
-      // average latency of a load that hits L1 nine times in ten then reads as
-      // a DRAM access. A record with no total-latency counter at all is the
-      // different case -- it says nothing about timing, so it stays out rather
-      // than being averaged in as zero.
-      if (!Rec->HasLatency) {
-        ++droppedNoLatency;
-        continue;
-      }
-      SPESampleInfo Info;
-      Info.PC = Rec->PC;
-      Info.Latency = (uint16_t)Rec->Latency;
-      // Prefer the DATA_SOURCE packet where it names a level we know; it says
-      // which level answered, where the events only say which were reached.
-      // Its payload is IMPDEF, though, and a core is free to emit the packet
-      // carrying a code the common encoding does not define -- the HiSilicon
-      // cores this was measured on emit 0x3 for every access. A code we cannot
-      // read tells us as little as no packet at all, so it falls back to the
-      // architected Events bitmask the same way, rather than standing as an
-      // answer of "unknown". Left as unknown, every sample is unattributed,
-      // and a consumer weighing how often a load waits on memory sees a
-      // distribution that places nothing anywhere.
-      //
-      // Where the two disagree about having left the last-level cache, the
-      // events win. A miss there is architected and it is dispositive -- the
-      // line was not in any cache, whatever level an IMPDEF code names -- and
-      // reading it off the packet instead is how the most valuable samples in
-      // a profile come to be labelled as hits. On the cores measured here the
-      // packet is emitted for the LLC-missing access alone, carrying 0x8,
-      // which the common encoding spells "L2": every access that reached
-      // memory was recorded as one that never left the near caches, and the
-      // loads worth fetching for were the ones hidden.
-      uint8_t FromPacket = Rec->HasDataSource
-                               ? decodeDataSource(Rec->DataSource)
-                               : (uint8_t)SPESampleInfo::DS_UNKNOWN;
-      if ((Rec->Events & EV_LLC_MISS) != 0)
-        FromPacket = SPESampleInfo::DS_UNKNOWN;
-      Info.DataSource = FromPacket != SPESampleInfo::DS_UNKNOWN
-                            ? FromPacket
-                            : dataSourceFromEvents(Rec->Events);
-      if (Rec->HasDataSource) {
-        ++sourceCodes[Rec->DataSource];
-        if (Rec->Events & EV_LLC_MISS)
-          ++codeWithLlcMiss[Rec->DataSource];
-      }
-      if (!Rec->HasDataSource)
-        ++noDataSource;
-      else if (FromPacket == SPESampleInfo::DS_UNKNOWN)
-        ++unreadableDataSource;
-      if (Info.DataSource == SPESampleInfo::DS_UNKNOWN)
-        ++unknownSource;
-      // A translation miss is a penalty on top of whatever level answered, and
-      // it is what the latency of an otherwise cache-resident load is made of
-      // when such a load is delinquent at all. Carried separately from the
-      // level for that reason.
-      Info.TlbWalk = (Rec->Events & EV_TLB_WALK) != 0;
-      if (Info.TlbWalk)
-        ++tlbWalks;
-      Info.Cpu = Chunk.Cpu;
-      Info.Tid = Chunk.Tid;
-      Samples.push_back(Info);
-    }
   }
 
   errs() << "[SPE] data source codes seen:";
@@ -469,11 +474,10 @@ processSPEChunks(const std::vector<SPESampleChunk> &RawChunks, bool LoadsOnly) {
     errs() << " 0x" << Twine::utohexstr(KV.first) << "=" << KV.second << "("
            << codeWithLlcMiss[KV.first] << " with LLC miss)";
   errs() << "\n";
-  errs() << "[SPE] Total records: " << totalRecords
-         << " loads: " << totalLoads
-         << " samples: " << Samples.size()
-         << " (from " << RawChunks.size() << " auxtrace records spliced into "
-         << Chunks.size() << " buffers; dropped " << droppedNoLatency
+  errs() << "[SPE] Total records: " << totalRecords << " loads: " << totalLoads
+         << " samples: " << Samples.size() << " (from " << RawChunks.size()
+         << " auxtrace records spliced into " << Chunks.size()
+         << " buffers; dropped " << droppedNoLatency
          << " without a latency counter; " << noDataSource
          << " had no data source packet, " << unreadableDataSource
          << " carried a code outside the common encoding, " << unknownSource

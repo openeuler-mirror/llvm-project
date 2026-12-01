@@ -330,9 +330,9 @@ struct LoadProfileEntry {
   };
   static constexpr unsigned NumDataSources = 5;
 
-  uint64_t Count = 0;       // Number of SPE samples for this load
-  uint32_t AvgLatency = 0;  // Average latency in cycles
-  uint16_t MaxLatency = 0;  // Maximum observed latency in cycles
+  uint64_t Count = 0;      // Number of SPE samples for this load
+  uint32_t AvgLatency = 0; // Average latency in cycles
+  uint16_t MaxLatency = 0; // Maximum observed latency in cycles
 
   /// How the samples divide across the levels, indexed by DataSourceType.
   ///
@@ -465,7 +465,8 @@ struct LoadProfileEntry {
   /// \p MinAttributedShare is passed through to slowLatency(); where it
   /// withholds trust the spread-back is skipped as well, the mean having
   /// already counted every access.
-  float exposedStall(float FastBaseline, float MinAttributedShare = 0.0f) const {
+  float exposedStall(float FastBaseline,
+                     float MinAttributedShare = 0.0f) const {
     float Slow = slowLatency(FastBaseline, MinAttributedShare);
     if (Slow <= FastBaseline)
       return 0.0f;
@@ -483,8 +484,9 @@ struct LoadProfileEntry {
   uint8_t dominantSource() const {
     if (!attributedCount())
       return DS_UNKNOWN;
-    return (uint8_t)(std::max_element(SourceCounts.begin(), SourceCounts.end()) -
-                     SourceCounts.begin());
+    return (
+        uint8_t)(std::max_element(SourceCounts.begin(), SourceCounts.end()) -
+                 SourceCounts.begin());
   }
 
   bool operator==(const LoadProfileEntry &O) const {
@@ -1175,10 +1177,10 @@ public:
   const LoadProfileMap &getLoadProfiles() const { return LoadProfiles; }
 
   /// Find the load profile entry at the given location.
-  const LoadProfileEntry *
-  findLoadProfile(uint32_t LineOffset, uint32_t Discriminator) const {
-    auto I = LoadProfiles.find(mapIRLocToProfileLoc(
-        LineLocation(LineOffset, Discriminator)));
+  const LoadProfileEntry *findLoadProfile(uint32_t LineOffset,
+                                          uint32_t Discriminator) const {
+    auto I = LoadProfiles.find(
+        mapIRLocToProfileLoc(LineLocation(LineOffset, Discriminator)));
     return I == LoadProfiles.end() ? nullptr : &I->second;
   }
 
@@ -1269,13 +1271,12 @@ public:
       const LoadProfileEntry &OtherEntry = I.second;
       auto &MyEntry = LoadProfiles[Loc];
       uint64_t OldTotalLat = (uint64_t)MyEntry.AvgLatency * MyEntry.Count;
-      uint64_t NewTotalLat = (uint64_t)OtherEntry.AvgLatency *
-                             OtherEntry.Count * Weight;
+      uint64_t NewTotalLat =
+          (uint64_t)OtherEntry.AvgLatency * OtherEntry.Count * Weight;
       MyEntry.Count += OtherEntry.Count * Weight;
       if (MyEntry.Count > 0)
         MyEntry.AvgLatency = (OldTotalLat + NewTotalLat) / MyEntry.Count;
-      MyEntry.MaxLatency =
-          std::max(MyEntry.MaxLatency, OtherEntry.MaxLatency);
+      MyEntry.MaxLatency = std::max(MyEntry.MaxLatency, OtherEntry.MaxLatency);
       for (unsigned I = 0; I < LoadProfileEntry::NumDataSources; ++I)
         MyEntry.SourceCounts[I] += OtherEntry.SourceCounts[I] * Weight;
       MyEntry.TlbWalkCount += OtherEntry.TlbWalkCount * Weight;

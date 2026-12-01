@@ -43,8 +43,8 @@ enum class ArmSPEPktType {
 /// A single decoded ARM SPE packet
 struct ArmSPEPkt {
   ArmSPEPktType Type = ArmSPEPktType::UNKNOWN;
-  unsigned Index = 0;      // Sub-type index
-  uint64_t Payload = 0;   // Raw payload value
+  unsigned Index = 0;   // Sub-type index
+  uint64_t Payload = 0; // Raw payload value
 
   /// For ADDRESS packets: the address value
   /// For COUNTER packets: the latency value
@@ -62,68 +62,68 @@ struct ArmSPEPkt {
 /// Profiling Extension: the Events packet payload bit N corresponds to event N,
 /// starting with "Exception generated" at bit 0.
 enum ArmSPEEvent : uint64_t {
-  EV_EXCEPTION     = 1ULL << 0,
-  EV_RETIRED       = 1ULL << 1,
-  EV_L1D_ACCESS    = 1ULL << 2,
-  EV_L1D_REFILL    = 1ULL << 3,
-  EV_TLB_ACCESS    = 1ULL << 4,
-  EV_TLB_WALK      = 1ULL << 5,
-  EV_NOT_TAKEN     = 1ULL << 6,
-  EV_MISPRED       = 1ULL << 7,
-  EV_LLC_ACCESS    = 1ULL << 8,
-  EV_LLC_MISS      = 1ULL << 9,
+  EV_EXCEPTION = 1ULL << 0,
+  EV_RETIRED = 1ULL << 1,
+  EV_L1D_ACCESS = 1ULL << 2,
+  EV_L1D_REFILL = 1ULL << 3,
+  EV_TLB_ACCESS = 1ULL << 4,
+  EV_TLB_WALK = 1ULL << 5,
+  EV_NOT_TAKEN = 1ULL << 6,
+  EV_MISPRED = 1ULL << 7,
+  EV_LLC_ACCESS = 1ULL << 8,
+  EV_LLC_MISS = 1ULL << 9,
   EV_REMOTE_ACCESS = 1ULL << 10,
-  EV_ALIGNMENT     = 1ULL << 11,
+  EV_ALIGNMENT = 1ULL << 11,
 };
 
 /// OP_TYPE sub-types
 enum ArmSPEOpType : unsigned {
-  OP_OTHER       = 0,
-  OP_LD_ST_ATOM  = 1,
-  OP_BR_ERET     = 2,
+  OP_OTHER = 0,
+  OP_LD_ST_ATOM = 1,
+  OP_BR_ERET = 2,
 };
 
 /// OP_TYPE flags (in payload)
 enum ArmSPEOpFlags : uint64_t {
-  OP_STORE       = 1ULL << 0,  // bit 0: 1=store, 0=load
-  OP_BRANCH      = 1ULL << 0,  // for BR_ERET: taken
+  OP_STORE = 1ULL << 0,  // bit 0: 1=store, 0=load
+  OP_BRANCH = 1ULL << 0, // for BR_ERET: taken
 };
 
 /// COUNTER index sub-types
 enum ArmSPECounterIndex : unsigned {
-  CNT_TOTAL_LAT  = 0,  // Total latency
-  CNT_ISSUE_LAT  = 1,  // Issue latency
-  CNT_TRANS_LAT  = 2,  // Translation latency
+  CNT_TOTAL_LAT = 0, // Total latency
+  CNT_ISSUE_LAT = 1, // Issue latency
+  CNT_TRANS_LAT = 2, // Translation latency
 };
 
 /// ADDRESS index sub-types
 enum ArmSPEAddrIndex : unsigned {
-  ADDR_INS         = 0,  // PC (instruction address)
-  ADDR_BRANCH      = 1,  // Branch target
-  ADDR_DATA_VIRT   = 2,  // Data virtual address
-  ADDR_DATA_PHYS   = 3,  // Data physical address
-  ADDR_PREV_BRANCH = 4,  // Previous branch target
+  ADDR_INS = 0,         // PC (instruction address)
+  ADDR_BRANCH = 1,      // Branch target
+  ADDR_DATA_VIRT = 2,   // Data virtual address
+  ADDR_DATA_PHYS = 3,   // Data physical address
+  ADDR_PREV_BRANCH = 4, // Previous branch target
 };
 
 /// A decoded SPE record (one complete sampling operation)
 struct ArmSPERecord {
   uint64_t Timestamp = 0;
-  uint64_t PC = 0;             // Instruction address (from ADDRESS index 0)
-  uint64_t DataVirtAddr = 0;   // Data virtual address (from ADDRESS index 2)
-  uint32_t Latency = 0;        // Total latency in cycles (from COUNTER index 0)
+  uint64_t PC = 0;           // Instruction address (from ADDRESS index 0)
+  uint64_t DataVirtAddr = 0; // Data virtual address (from ADDRESS index 2)
+  uint32_t Latency = 0;      // Total latency in cycles (from COUNTER index 0)
   // Zero latency and no latency counter are different: the first is an L1 hit,
   // the second is a record that says nothing about timing.
   bool HasLatency = false;
-  uint16_t DataSource = 0;     // Data source code (from DATA_SOURCE)
+  uint16_t DataSource = 0; // Data source code (from DATA_SOURCE)
   // Code 0 means L1, so an absent DATA_SOURCE packet would otherwise read as a
   // record that hit L1.
   bool HasDataSource = false;
-  uint32_t Events = 0;         // Event bitmask (from EVENTS)
-  uint32_t OpType = 0;         // Operation type (from OP_TYPE)
-  uint64_t ContextID = 0;      // PID/TID (from CONTEXT)
-  bool IsLoad = false;         // True if this is a load operation
-  bool IsStore = false;        // True if this is a store operation
-  bool IsValid = false;        // True if record has valid data
+  uint32_t Events = 0;    // Event bitmask (from EVENTS)
+  uint32_t OpType = 0;    // Operation type (from OP_TYPE)
+  uint64_t ContextID = 0; // PID/TID (from CONTEXT)
+  bool IsLoad = false;    // True if this is a load operation
+  bool IsStore = false;   // True if this is a store operation
+  bool IsValid = false;   // True if record has valid data
 };
 
 /// ARM SPE packet decoder

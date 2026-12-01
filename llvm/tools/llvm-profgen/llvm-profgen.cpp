@@ -17,11 +17,10 @@
 #include "llvm/DebugInfo/Symbolize/SymbolizableModule.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/VirtualFileSystem.h"
-#include "llvm/Support/Format.h"
-#include "llvm/Support/FileSystem.h"
 #include <algorithm>
 #include <array>
 
@@ -55,10 +54,10 @@ static cl::opt<std::string> SampleProfFilename(
     "llvm-sample-profile", cl::value_desc("llvm sample profile"),
     cl::desc("Path of the LLVM sample profile"), cl::cat(ProfGenCategory));
 
-static cl::opt<std::string> SPEOutputFile(
-    "spe-out", cl::value_desc("spe-out"), cl::init(""),
-    cl::desc("Output profile file path"),
-    cl::cat(ProfGenCategory));
+static cl::opt<std::string> SPEOutputFile("spe-out", cl::value_desc("spe-out"),
+                                          cl::init(""),
+                                          cl::desc("Output profile file path"),
+                                          cl::cat(ProfGenCategory));
 
 static cl::opt<std::string>
     BinaryPath("binary", cl::value_desc("binary"), cl::Required,
@@ -90,16 +89,16 @@ static cl::opt<std::string> SPEPerfDataFilename(
              "Use --spe-raw-decode to decode SPE packets directly."),
     cl::cat(ProfGenCategory));
 
-static cl::opt<bool> SPERawDecode(
-    "spe-raw-decode", cl::init(false),
-    cl::desc("Decode ARM SPE packets directly from perf.data "
-             "to generate load latency profile (SecLoadProfile)"),
-    cl::cat(ProfGenCategory));
+static cl::opt<bool>
+    SPERawDecode("spe-raw-decode", cl::init(false),
+                 cl::desc("Decode ARM SPE packets directly from perf.data "
+                          "to generate load latency profile (SecLoadProfile)"),
+                 cl::cat(ProfGenCategory));
 
-static cl::opt<unsigned> SPETopN(
-    "spe-top-n", cl::init(0),
-    cl::desc("Only keep the top N hottest load addresses (0=all)"),
-    cl::cat(ProfGenCategory));
+static cl::opt<unsigned>
+    SPETopN("spe-top-n", cl::init(0),
+            cl::desc("Only keep the top N hottest load addresses (0=all)"),
+            cl::cat(ProfGenCategory));
 
 static cl::opt<unsigned> SPEMinLatency(
     "spe-min-latency", cl::init(0),
@@ -167,7 +166,8 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
   //     This maps runtime virtual addresses to binary preferred addresses
   for (const auto &Evt : Reader.getMmap2Events()) {
     StringRef MmapPath(Evt.Filename);
-    if (!MmapPath.contains(sys::path::filename(BinaryPath)) || !(Evt.Prot & 0x4))
+    if (!MmapPath.contains(sys::path::filename(BinaryPath)) ||
+        !(Evt.Prot & 0x4))
       continue;
     // A binary can have several executable mappings. canonicalizeVirtualAddress
     // computes Addr - BaseAddress + PreferredBaseAddress, where the preferred
@@ -200,22 +200,21 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
   // 5. Sort by hotness (count * avg_latency)
   std::vector<std::pair<uint64_t, AddrStats>> Sorted;
   for (const auto &KV : Stats) {
-    uint64_t Hotness = KV.second.TotalCount *
-                       (KV.second.TotalLatency / KV.second.TotalCount);
+    uint64_t Hotness =
+        KV.second.TotalCount * (KV.second.TotalLatency / KV.second.TotalCount);
     Sorted.emplace_back(KV.first, KV.second);
     Sorted.back().second.TotalCount = Hotness; // reuse for sorting
   }
-  std::sort(Sorted.begin(), Sorted.end(),
-            [](const auto &A, const auto &B) {
-              return A.second.TotalCount > B.second.TotalCount;
-            });
+  std::sort(Sorted.begin(), Sorted.end(), [](const auto &A, const auto &B) {
+    return A.second.TotalCount > B.second.TotalCount;
+  });
 
   // 6. Generate SampleProfileMap with SecLoadProfile
   SampleProfileMap ProfileMap;
   std::set<std::string> NameStorage;
 
-  unsigned NumToProcess = SPETopN > 0 ? std::min((size_t)SPETopN, Sorted.size())
-                                      : Sorted.size();
+  unsigned NumToProcess =
+      SPETopN > 0 ? std::min((size_t)SPETopN, Sorted.size()) : Sorted.size();
 
   for (unsigned i = 0; i < NumToProcess; i++) {
     uint64_t Addr = Sorted[i].first;
@@ -266,9 +265,8 @@ static int runSPERawDecode(StringRef BinaryPath, StringRef PerfDataPath,
     // The address is printed alongside the source location because several
     // loads of one line are one entry in the profile and separate ones here,
     // and telling them apart is what says which of them the samples went to.
-    errs() << "[SPE] " << FuncId << " off=" << LineOffset
-           << " at " << format_hex(Addr, 0, true)
-           << " lat=" << Entry.AvgLatency
+    errs() << "[SPE] " << FuncId << " off=" << LineOffset << " at "
+           << format_hex(Addr, 0, true) << " lat=" << Entry.AvgLatency
            << " count=" << Entry.Count << " src={";
     for (unsigned K = 0; K < LoadProfileEntry::NumDataSources; ++K)
       errs() << (K ? "," : "") << Entry.SourceCounts[K];
@@ -380,7 +378,8 @@ int main(int argc, const char *argv[]) {
   // SPE raw decode mode: decode ARM SPE packets directly from perf.data
   if (SPERawDecode) {
     std::string Output = SPEOutputFile.getNumOccurrences() > 0
-        ? SPEOutputFile.getValue() : "spe_profile.afdo";
+                             ? SPEOutputFile.getValue()
+                             : "spe_profile.afdo";
     return runSPERawDecode(BinaryPath, SPEPerfDataFilename, Output);
   }
 
