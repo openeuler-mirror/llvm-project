@@ -188,9 +188,7 @@ public:
     AMD,
     Mesa,
     SUSE,
-#if defined(BUILD_FOR_EMBEDDED) || defined(BUILD_FOR_OPENEULER)
     openEuler,
-#endif
     OpenEmbedded,
     LastVendorType = OpenEmbedded
   };
