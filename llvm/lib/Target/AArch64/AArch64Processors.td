@@ -1196,7 +1196,7 @@ def : ProcessorModel<"thunderx3t110", ThunderX3T110Model,
                      ProcessorFeatures.ThunderX3T110, [TuneThunderX3T110]>;
 def : ProcessorModel<"tsv110", TSV110Model, ProcessorFeatures.TSV110,
                      [TuneTSV110]>;
-def : ProcessorModel<"hip12", HIP12Model, ProcessorFeatures.HIP12,
+def : ProcessorModel<"hip12", NeoverseV2Model, ProcessorFeatures.HIP12,
                      [TuneHIP12]>;
 
 
