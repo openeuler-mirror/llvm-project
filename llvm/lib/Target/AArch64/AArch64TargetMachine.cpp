@@ -156,6 +156,27 @@ static cl::opt<bool>
                            cl::desc("Enable the loop data prefetch pass"),
                            cl::init(true));
 
+static cl::opt<bool> EnableUniversalPrefetcher(
+    "enable-universal-prefetcher", cl::Hidden,
+    cl::desc("Enable the universal data prefetch pass"), cl::init(false));
+
+// Composition with the pass the universal prefetcher was meant to replace.
+// Design doc 4.1 states the displacement as intent; the OpenVSwitch flow100k
+// measurement (OpenVSwitch/auto_prefetch/FINDINGS.md, 2026-09-17) says what
+// it costs there: enabling the universal prefetcher removes the ~24
+// constant-distance prefetches LoopDataPrefetch places on the
+// ThinLTO-inlined loops (worth +3.51% of the lto control's gain) and the
+// profile-driven placements that replace them are net negative on that
+// workload (auto vs lto = -4.4pp). Off by default: every measurement so far
+// ran the universal prefetcher alone, and flipping the default owes its own
+// A/B.
+static cl::opt<bool> KeepLoopDataPrefetch(
+    "prefetch-keep-loop-data-prefetch", cl::Hidden,
+    cl::desc("When the universal prefetcher is enabled, also run the default "
+             "LoopDataPrefetch pass ahead of it (composition rather than "
+             "replacement). Off by default."),
+    cl::init(false));
+
 static cl::opt<int> EnableGlobalISelAtO(
     "aarch64-enable-global-isel-at-O", cl::Hidden,
     cl::desc("Enable GlobalISel at or below an opt level (-1 to disable)"),
@@ -618,7 +639,19 @@ void AArch64PassConfig::addIRPasses() {
   // Run this before LSR to remove the multiplies involved in computing the
   // pointer values N iterations ahead.
   if (TM->getOptLevel() != CodeGenOptLevel::None) {
-    if (EnableLoopDataPrefetch)
+    if (EnableUniversalPrefetcher) {
+      // Composition: keep the constant-distance pass running under the
+      // profile-driven one, at its original pipeline position (option and
+      // motivation above).
+      if (KeepLoopDataPrefetch && EnableLoopDataPrefetch)
+        addPass(createLoopDataPrefetchPass());
+      // What the profile says about each load is written onto the load first,
+      // once for the whole module; the prefetcher then reads it off the IR.
+      // The profile is -prefetch-profile-file's alone: the file given to
+      // -fprofile-sample-use is the execution profile, and is not read here.
+      addPass(createUniversalPrefetchAnnotationPass());
+      addPass(createUniversalDataPrefetchPass());
+    } else if (EnableLoopDataPrefetch)
       addPass(createLoopDataPrefetchPass());
     if (EnableFalkorHWPFFix)
       addPass(createFalkorMarkStridedAccessesPass());

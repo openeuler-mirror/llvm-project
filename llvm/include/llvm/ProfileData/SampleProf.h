@@ -123,6 +123,7 @@ enum SecType {
   SecFuncOffsetTable = 4,
   SecFuncMetadata = 5,
   SecCSNameTable = 6,
+  SecLoadProfile = 7,
   // marker for the first type of profile.
   SecFuncProfileFirst = 32,
   SecLBRProfile = SecFuncProfileFirst
@@ -144,6 +145,8 @@ static inline std::string getSecName(SecType Type) {
     return "FunctionMetadata";
   case SecCSNameTable:
     return "CSNameTableSection";
+  case SecLoadProfile:
+    return "LoadProfileSection";
   case SecLBRProfile:
     return "LBRProfileSection";
   default:
@@ -311,6 +314,198 @@ struct LineLocationHash {
 };
 
 raw_ostream &operator<<(raw_ostream &OS, const LineLocation &Loc);
+
+/// Representation of a load profile entry collected by ARM SPE or similar
+/// hardware profiling. Each entry describes the memory access latency
+/// characteristics of a single load instruction at a given source location.
+struct LoadProfileEntry {
+  // Memory data source classification.
+  enum DataSourceType : uint8_t {
+    DS_L1 = 0,
+    DS_L2 = 1,
+    DS_L3 = 2,
+    DS_DRAM = 3,
+    DS_REMOTE = 4,
+    DS_UNKNOWN = 0xFF
+  };
+  static constexpr unsigned NumDataSources = 5;
+
+  uint64_t Count = 0;      // Number of SPE samples for this load
+  uint32_t AvgLatency = 0; // Average latency in cycles
+  uint16_t MaxLatency = 0; // Maximum observed latency in cycles
+
+  /// How the samples divide across the levels, indexed by DataSourceType.
+  ///
+  /// A load is answered by whatever level happens to hold the line that time,
+  /// so what characterizes it is not one level but the shares. A load answered
+  /// by DRAM one time in ten and out of L1 the rest is a different thing from
+  /// one answered by DRAM every time, even where the two average out the same,
+  /// and how far ahead to fetch and whether fetching pays differ accordingly.
+  /// Samples whose level could not be determined are counted in none of these
+  /// and are the difference between their sum and \p Count.
+  std::array<uint64_t, NumDataSources> SourceCounts = {};
+
+  /// How many of the samples walked the page tables. A translation miss is a
+  /// penalty on top of whatever level answered, and it is what the latency of
+  /// an otherwise cache-resident load is made of when it is delinquent at all.
+  uint64_t TlbWalkCount = 0;
+
+  /// The number of samples whose level was determined.
+  uint64_t attributedCount() const {
+    uint64_t Sum = 0;
+    for (uint64_t C : SourceCounts)
+      Sum += C;
+    return Sum;
+  }
+
+  /// The share of the attributed samples answered by \p Level, or zero where no
+  /// sample's level was determined.
+  float sourceShare(uint8_t Level) const {
+    uint64_t Attributed = attributedCount();
+    if (!Attributed || Level >= NumDataSources)
+      return 0.0f;
+    return (float)SourceCounts[Level] / Attributed;
+  }
+
+  /// The share of the samples that walked the page tables.
+  float tlbWalkShare() const {
+    return Count ? (float)TlbWalkCount / Count : 0.0f;
+  }
+
+  /// The share of the accesses that waited on something further away than a
+  /// nearby cache, and so had a wait a fetch issued ahead of them could have
+  /// absorbed.
+  ///
+  /// A page walk is a chain of memory accesses in its own right, laid on top of
+  /// whatever level answered the load; a sample that walked waited on memory
+  /// whether or not the level it names says so.
+  float slowShare() const {
+    float Share = 0.0f;
+    for (uint8_t Level : {DS_L3, DS_DRAM, DS_REMOTE})
+      Share += sourceShare(Level);
+    return std::max(Share, tlbWalkShare());
+  }
+
+  /// Whether the profile placed enough of this load's samples at a level for
+  /// the share arithmetic below to mean what it says.
+  ///
+  /// The recovery in slowLatency() bills every sample the slow share leaves
+  /// out at the fast baseline, which is a measurement only when those samples
+  /// were placed somewhere. A profile that attributed no level to any sample
+  /// knows how often the load walked and nothing about where the rest of it
+  /// was answered, and dividing the mean by the walk share does not supply
+  /// the missing placement: it multiplies whatever the unplaced samples cost
+  /// by one over the share, and a share of one in twenty turns a wrong guess
+  /// about them into hundreds of cycles the load never waited.
+  ///
+  /// \p MinAttributedShare is the floor on the placed fraction. A zero keeps
+  /// the original reading, which trusted any evidence at all -- one placed
+  /// sample, or a single walk. Below a positive floor a load is read the same
+  /// way as one whose entry holds no evidence at all, and page walks alone
+  /// never clear it, since a walk places no sample at a level.
+  bool attributionTrusted(float MinAttributedShare) const {
+    if (MinAttributedShare <= 0.0f)
+      return attributedCount() > 0 || TlbWalkCount > 0;
+    return Count && (float)attributedCount() / Count >= MinAttributedShare;
+  }
+
+  /// What the slow accesses alone cost, recovered from an average taken over
+  /// all of them.
+  ///
+  /// The average is a mixture: \p AvgLatency is slowShare() of the slow figure
+  /// and the rest of \p FastBaseline, the cost of being answered nearby. What a
+  /// prefetch stands to remove is the slow figure, not the mixture, and the two
+  /// part company exactly where the load is worth fetching for -- a load slow
+  /// one time in ten averages out close to a hit while the tenth waits on
+  /// memory for as long as any load does.
+  ///
+  /// Zero where nothing waited. The result is bounded below by the average it
+  /// came from, which it can only exceed, and above by the longest latency the
+  /// profile actually saw, so that a profile whose shares and mean disagree
+  /// cannot recover a figure nothing measured.
+  ///
+  /// \p MinAttributedShare licenses the recovery through attributionTrusted():
+  /// below it the entry's placed samples cover too little of the mean for the
+  /// fast half of the mixture to be a measurement, and the mean is returned
+  /// whole, as for an entry that holds no evidence at all. The default keeps
+  /// the original reading, which trusted any evidence at all.
+  float slowLatency(float FastBaseline, float MinAttributedShare = 0.0f) const {
+    if (!Count)
+      return 0.0f;
+    float Mean = (float)AvgLatency;
+    // A profile that placed none of its samples at any level and saw no page
+    // walk describes nothing beyond its mean, and the mean is then the whole of
+    // what is known about the wait. One whose attribution is too thin to carry
+    // the recovery describes nothing beyond it either: the formula below bills
+    // the samples the slow share leaves out at the fast baseline, and where
+    // they were never placed that bill is a guess the division amplifies by
+    // one over the share. attributionTrusted() refuses both.
+    if (!attributionTrusted(MinAttributedShare))
+      return Mean;
+    float Share = slowShare();
+    if (Share <= 0.0f)
+      return 0.0f;
+    float Slow = (Mean - (1.0f - Share) * FastBaseline) / Share;
+    return std::clamp(Slow, Mean, std::max((float)MaxLatency, Mean));
+  }
+
+  /// The wait a fetch issued ahead of this load could have removed, spread back
+  /// over every one of its accesses.
+  ///
+  /// This is the quantity a prefetch has to pay for, because a prefetch is
+  /// issued on every iteration whether or not that iteration was going to
+  /// stall. It is what separates a load whose slow accesses are worth reaching
+  /// from one whose are simply too rare: both wait as long when they wait, and
+  /// only one of them waits often enough to earn an instruction per iteration.
+  ///
+  /// Where the profile's mean and its distribution agree this is exactly
+  /// \p AvgLatency less \p FastBaseline. Where they do not, the distribution is
+  /// followed, since it is the measurement the mean was summarized from.
+  ///
+  /// \p MinAttributedShare is passed through to slowLatency(); where it
+  /// withholds trust the spread-back is skipped as well, the mean having
+  /// already counted every access.
+  float exposedStall(float FastBaseline,
+                     float MinAttributedShare = 0.0f) const {
+    float Slow = slowLatency(FastBaseline, MinAttributedShare);
+    if (Slow <= FastBaseline)
+      return 0.0f;
+    // Where the attribution is not trusted the slow figure is the mean whole,
+    // which already includes every access; weighting it back by the share
+    // would spread the slow accesses over every access a second time. The test
+    // is the one slowLatency() made, so that the two always read the entry the
+    // same way.
+    float Share = attributionTrusted(MinAttributedShare) ? slowShare() : 1.0f;
+    return Share * (Slow - FastBaseline);
+  }
+
+  /// The level that answered the most samples, or DS_UNKNOWN where none was
+  /// determined.
+  uint8_t dominantSource() const {
+    if (!attributedCount())
+      return DS_UNKNOWN;
+    return (
+        uint8_t)(std::max_element(SourceCounts.begin(), SourceCounts.end()) -
+                 SourceCounts.begin());
+  }
+
+  bool operator==(const LoadProfileEntry &O) const {
+    return Count == O.Count && AvgLatency == O.AvgLatency &&
+           MaxLatency == O.MaxLatency && SourceCounts == O.SourceCounts &&
+           TlbWalkCount == O.TlbWalkCount;
+  }
+
+  void print(raw_ostream &OS) const {
+    OS << "Count=" << Count << " AvgLat=" << AvgLatency
+       << " MaxLat=" << MaxLatency << " Src={";
+    for (unsigned I = 0; I < NumDataSources; ++I)
+      OS << (I ? "," : "") << SourceCounts[I];
+    OS << "} TlbWalk=" << TlbWalkCount;
+  }
+  void dump() const;
+};
+
+raw_ostream &operator<<(raw_ostream &OS, const LoadProfileEntry &LPE);
 
 /// Representation of a single sample record.
 ///
@@ -734,6 +929,7 @@ using BodySampleMap = std::map<LineLocation, SampleRecord>;
 // memory, which is *very* significant for large profiles.
 using FunctionSamplesMap = std::map<FunctionId, FunctionSamples>;
 using CallsiteSampleMap = std::map<LineLocation, FunctionSamplesMap>;
+using LoadProfileMap = std::map<LineLocation, LoadProfileEntry>;
 using LocToLocMap =
     std::unordered_map<LineLocation, LineLocation, LineLocationHash>;
 
@@ -977,6 +1173,43 @@ public:
     return CallsiteSamples;
   }
 
+  /// Return all the load profile entries collected for this function.
+  const LoadProfileMap &getLoadProfiles() const { return LoadProfiles; }
+
+  /// Find the load profile entry at the given location.
+  const LoadProfileEntry *findLoadProfile(uint32_t LineOffset,
+                                          uint32_t Discriminator) const {
+    auto I = LoadProfiles.find(
+        mapIRLocToProfileLoc(LineLocation(LineOffset, Discriminator)));
+    return I == LoadProfiles.end() ? nullptr : &I->second;
+  }
+
+  /// Merge a load profile entry into the one at the given location.
+  ///
+  /// Several samples routinely land on the same location -- one per SPE buffer
+  /// chunk, or one per profile being merged -- so this accumulates instead of
+  /// assigning. Overwriting would let a single cold sample erase a load that
+  /// was observed tens of thousands of times.
+  void addLoadProfile(uint32_t LineOffset, uint32_t Discriminator,
+                      const LoadProfileEntry &Entry) {
+    LoadProfileEntry &Cur = LoadProfiles[mapIRLocToProfileLoc(
+        LineLocation(LineOffset, Discriminator))];
+    uint64_t TotalCount = Cur.Count + Entry.Count;
+    if (TotalCount) {
+      // Weight each side by its sample count so the result is the average over
+      // all samples, not the average of two averages.
+      Cur.AvgLatency = static_cast<uint32_t>(
+          (static_cast<uint64_t>(Cur.AvgLatency) * Cur.Count +
+           static_cast<uint64_t>(Entry.AvgLatency) * Entry.Count) /
+          TotalCount);
+    }
+    Cur.MaxLatency = std::max(Cur.MaxLatency, Entry.MaxLatency);
+    for (unsigned I = 0; I < LoadProfileEntry::NumDataSources; ++I)
+      Cur.SourceCounts[I] += Entry.SourceCounts[I];
+    Cur.TlbWalkCount += Entry.TlbWalkCount;
+    Cur.Count = TotalCount;
+  }
+
   /// Return the maximum of sample counts in a function body. When SkipCallSite
   /// is false, which is the default, the return count includes samples in the
   /// inlined functions. When SkipCallSite is true, the return count only
@@ -1030,6 +1263,23 @@ public:
       for (const auto &Rec : I.second)
         mergeSampleProfErrors(Result,
                               FSMap[Rec.first].merge(Rec.second, Weight));
+    }
+    // Merge load profile entries. When merging, accumulate counts and
+    // recompute average/max latency.
+    for (const auto &I : Other.getLoadProfiles()) {
+      const LineLocation &Loc = I.first;
+      const LoadProfileEntry &OtherEntry = I.second;
+      auto &MyEntry = LoadProfiles[Loc];
+      uint64_t OldTotalLat = (uint64_t)MyEntry.AvgLatency * MyEntry.Count;
+      uint64_t NewTotalLat =
+          (uint64_t)OtherEntry.AvgLatency * OtherEntry.Count * Weight;
+      MyEntry.Count += OtherEntry.Count * Weight;
+      if (MyEntry.Count > 0)
+        MyEntry.AvgLatency = (OldTotalLat + NewTotalLat) / MyEntry.Count;
+      MyEntry.MaxLatency = std::max(MyEntry.MaxLatency, OtherEntry.MaxLatency);
+      for (unsigned I = 0; I < LoadProfileEntry::NumDataSources; ++I)
+        MyEntry.SourceCounts[I] += OtherEntry.SourceCounts[I] * Weight;
+      MyEntry.TlbWalkCount += OtherEntry.TlbWalkCount * Weight;
     }
     return Result;
   }
@@ -1224,7 +1474,8 @@ public:
            TotalSamples == Other.TotalSamples &&
            TotalHeadSamples == Other.TotalHeadSamples &&
            BodySamples == Other.BodySamples &&
-           CallsiteSamples == Other.CallsiteSamples;
+           CallsiteSamples == Other.CallsiteSamples &&
+           LoadProfiles == Other.LoadProfiles;
   }
 
   bool operator!=(const FunctionSamples &Other) const {
@@ -1273,6 +1524,14 @@ private:
   /// in the call to bar() at line offset 1, the other for all the samples
   /// collected in the call to baz() at line offset 8.
   CallsiteSampleMap CallsiteSamples;
+
+  /// Map load instruction locations to their SPE-collected latency profile.
+  ///
+  /// Each entry contains the memory access latency information collected by
+  /// ARM SPE (Statistical Profiling Extension) or similar hardware profiling.
+  /// This is used by the universal data prefetcher to identify delinquent
+  /// loads (high-latency memory accesses) and insert prefetch instructions.
+  LoadProfileMap LoadProfiles;
 
   /// IR to profile location map generated by stale profile matching.
   ///

@@ -326,6 +326,9 @@ void AArch64Subtarget::initializeProperties(bool HasMinSize) {
     break;
   case HIP09:
     CacheLineSize = 64;
+    PrefetchDistance = 280;
+    MinPrefetchStride = 1024;
+    MaxPrefetchIterationsAhead = 8;
     PrefFunctionAlignment = Align(16);
     PrefLoopAlignment = Align(4);
     VScaleForTuning = 2;
@@ -333,6 +336,9 @@ void AArch64Subtarget::initializeProperties(bool HasMinSize) {
     break;
   case HIP12:
     CacheLineSize = 64;
+    PrefetchDistance = 280;
+    MinPrefetchStride = 1024;
+    MaxPrefetchIterationsAhead = 8;
     PrefFunctionAlignment = Align(16);
     PrefLoopAlignment = Align(4);
     VScaleForTuning = 2;

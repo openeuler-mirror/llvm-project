@@ -336,7 +336,8 @@ std::error_code SampleProfileReaderText::readImpl() {
   std::vector<SampleContext *> FlatSamples;
 
   ProfileIsFS = ProfileIsFSDisciminator;
-  FunctionSamples::ProfileIsFS = ProfileIsFS;
+  if (UpdatesGlobalFlags)
+    FunctionSamples::ProfileIsFS = ProfileIsFS;
   for (; !LineIt.is_at_eof(); ++LineIt) {
     size_t pos = LineIt->find_first_not_of(' ');
     if (pos == LineIt->npos || (*LineIt)[pos] == '#')
@@ -464,9 +465,11 @@ std::error_code SampleProfileReaderText::readImpl() {
           TopLevelProbeProfileCount == Profiles.size()) &&
          "Cannot have both probe-based profiles and regular profiles");
   ProfileIsProbeBased = (TopLevelProbeProfileCount > 0);
-  FunctionSamples::ProfileIsProbeBased = ProfileIsProbeBased;
-  FunctionSamples::ProfileIsCS = ProfileIsCS;
-  FunctionSamples::ProfileIsPreInlined = ProfileIsPreInlined;
+  if (UpdatesGlobalFlags) {
+    FunctionSamples::ProfileIsProbeBased = ProfileIsProbeBased;
+    FunctionSamples::ProfileIsCS = ProfileIsCS;
+    FunctionSamples::ProfileIsPreInlined = ProfileIsPreInlined;
+  }
 
   if (Result == sampleprof_error::success)
     computeSummary();
@@ -711,7 +714,8 @@ SampleProfileReaderBinary::readFuncProfile(const uint8_t *Start) {
 
 std::error_code SampleProfileReaderBinary::readImpl() {
   ProfileIsFS = ProfileIsFSDisciminator;
-  FunctionSamples::ProfileIsFS = ProfileIsFS;
+  if (UpdatesGlobalFlags)
+    FunctionSamples::ProfileIsFS = ProfileIsFS;
   while (Data < End) {
     if (std::error_code EC = readFuncProfile(Data))
       return EC;
@@ -730,12 +734,21 @@ std::error_code SampleProfileReaderExtBinaryBase::readOneSection(
       return EC;
     if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagPartial))
       Summary->setPartialProfile(true);
-    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagFullContext))
-      FunctionSamples::ProfileIsCS = ProfileIsCS = true;
-    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagIsPreInlined))
-      FunctionSamples::ProfileIsPreInlined = ProfileIsPreInlined = true;
-    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagFSDiscriminator))
-      FunctionSamples::ProfileIsFS = ProfileIsFS = true;
+    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagFullContext)) {
+      ProfileIsCS = true;
+      if (UpdatesGlobalFlags)
+        FunctionSamples::ProfileIsCS = true;
+    }
+    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagIsPreInlined)) {
+      ProfileIsPreInlined = true;
+      if (UpdatesGlobalFlags)
+        FunctionSamples::ProfileIsPreInlined = true;
+    }
+    if (hasSecFlag(Entry, SecProfSummaryFlags::SecFlagFSDiscriminator)) {
+      ProfileIsFS = true;
+      if (UpdatesGlobalFlags)
+        FunctionSamples::ProfileIsFS = true;
+    }
     break;
   case SecNameTable: {
     bool FixedLengthMD5 =
@@ -744,8 +757,10 @@ std::error_code SampleProfileReaderExtBinaryBase::readOneSection(
     // UseMD5 means if THIS section uses MD5, ProfileIsMD5 means if the entire
     // profile uses MD5 for function name matching in IPO passes.
     ProfileIsMD5 = ProfileIsMD5 || UseMD5;
-    FunctionSamples::HasUniqSuffix =
+    ProfileHasUniqSuffix =
         hasSecFlag(Entry, SecNameTableFlags::SecFlagUniqSuffix);
+    if (UpdatesGlobalFlags)
+      FunctionSamples::HasUniqSuffix = ProfileHasUniqSuffix;
     if (std::error_code EC = readNameTableSec(UseMD5, FixedLengthMD5))
       return EC;
     break;
@@ -776,7 +791,8 @@ std::error_code SampleProfileReaderExtBinaryBase::readOneSection(
   case SecFuncMetadata: {
     ProfileIsProbeBased =
         hasSecFlag(Entry, SecFuncMetadataFlags::SecFlagIsProbeBased);
-    FunctionSamples::ProfileIsProbeBased = ProfileIsProbeBased;
+    if (UpdatesGlobalFlags)
+      FunctionSamples::ProfileIsProbeBased = ProfileIsProbeBased;
     ProfileHasAttribute =
         hasSecFlag(Entry, SecFuncMetadataFlags::SecFlagHasAttribute);
     if (std::error_code EC = readFuncMetadata(ProfileHasAttribute))
@@ -785,6 +801,10 @@ std::error_code SampleProfileReaderExtBinaryBase::readOneSection(
   }
   case SecProfileSymbolList:
     if (std::error_code EC = readProfileSymbolList())
+      return EC;
+    break;
+  case SecLoadProfile:
+    if (std::error_code EC = readLoadProfileSection())
       return EC;
     break;
   default:
@@ -1341,6 +1361,81 @@ SampleProfileReaderExtBinaryBase::readFuncMetadata(bool ProfileHasAttribute) {
   }
 
   assert(Data == End && "More data is read than expected");
+  return sampleprof_error::success;
+}
+
+std::error_code SampleProfileReaderExtBinaryBase::readLoadProfileSection() {
+  auto NumFuncs = readNumber<uint64_t>();
+  if (std::error_code EC = NumFuncs.getError())
+    return EC;
+
+  for (uint64_t I = 0; I < *NumFuncs; ++I) {
+    auto FContextHash(readSampleContextFromTable());
+    if (std::error_code EC = FContextHash.getError())
+      return EC;
+
+    auto &[FContext, Hash] = *FContextHash;
+
+    FunctionSamples *FProfile = nullptr;
+    auto It = Profiles.find(FContext);
+    if (It != Profiles.end())
+      FProfile = &It->second;
+
+    auto NumEntries = readNumber<uint32_t>();
+    if (std::error_code EC = NumEntries.getError())
+      return EC;
+
+    for (uint32_t J = 0; J < *NumEntries; ++J) {
+      auto LineOffset = readNumber<uint32_t>();
+      if (std::error_code EC = LineOffset.getError())
+        return EC;
+
+      auto Discriminator = readNumber<uint32_t>();
+      if (std::error_code EC = Discriminator.getError())
+        return EC;
+
+      auto Count = readNumber<uint64_t>();
+      if (std::error_code EC = Count.getError())
+        return EC;
+
+      auto AvgLatency = readNumber<uint32_t>();
+      if (std::error_code EC = AvgLatency.getError())
+        return EC;
+
+      auto MaxLatency = readNumber<uint16_t>();
+      if (std::error_code EC = MaxLatency.getError())
+        return EC;
+
+      auto NumSources = readNumber<uint32_t>();
+      if (std::error_code EC = NumSources.getError())
+        return EC;
+
+      LoadProfileEntry Entry;
+      Entry.Count = *Count;
+      Entry.AvgLatency = *AvgLatency;
+      Entry.MaxLatency = *MaxLatency;
+
+      // A profile written against a hierarchy with more levels than this build
+      // knows keeps the levels in common; the counts past them are read so the
+      // stream stays in step, and are left out of the distribution.
+      for (uint32_t K = 0; K < *NumSources; ++K) {
+        auto SourceCount = readNumber<uint64_t>();
+        if (std::error_code EC = SourceCount.getError())
+          return EC;
+        if (K < LoadProfileEntry::NumDataSources)
+          Entry.SourceCounts[K] = *SourceCount;
+      }
+
+      auto TlbWalkCount = readNumber<uint64_t>();
+      if (std::error_code EC = TlbWalkCount.getError())
+        return EC;
+      Entry.TlbWalkCount = *TlbWalkCount;
+
+      if (FProfile)
+        FProfile->addLoadProfile(*LineOffset, *Discriminator, Entry);
+    }
+  }
+
   return sampleprof_error::success;
 }
 

@@ -419,6 +419,52 @@ SampleProfileWriterExtBinaryBase::writeProfileSymbolListSection() {
   return sampleprof_error::success;
 }
 
+std::error_code SampleProfileWriterExtBinaryBase::writeLoadProfileSection(
+    const SampleProfileMap &ProfileMap) {
+  auto &OS = *OutputStream;
+
+  // Count how many functions have load profile entries.
+  uint64_t NumFuncsWithLoadProfile = 0;
+  for (const auto &I : ProfileMap)
+    if (!I.second.getLoadProfiles().empty())
+      NumFuncsWithLoadProfile++;
+
+  encodeULEB128(NumFuncsWithLoadProfile, OS);
+
+  for (const auto &I : ProfileMap) {
+    const auto &FS = I.second;
+    if (FS.getLoadProfiles().empty())
+      continue;
+
+    // Write function context index.
+    if (std::error_code EC = writeContextIdx(FS.getContext()))
+      return EC;
+
+    // Write number of load profile entries for this function.
+    encodeULEB128(FS.getLoadProfiles().size(), OS);
+
+    // Write each load profile entry.
+    for (const auto &LP : FS.getLoadProfiles()) {
+      const LineLocation &Loc = LP.first;
+      const LoadProfileEntry &Entry = LP.second;
+      encodeULEB128(Loc.LineOffset, OS);
+      encodeULEB128(Loc.Discriminator, OS);
+      encodeULEB128(Entry.Count, OS);
+      encodeULEB128(Entry.AvgLatency, OS);
+      encodeULEB128(Entry.MaxLatency, OS);
+      // The distribution over the levels, written in full rather than collapsed
+      // to the level that answered most of the samples: the shares are what the
+      // consumer weighs, and which level is largest is recoverable from them.
+      encodeULEB128(LoadProfileEntry::NumDataSources, OS);
+      for (uint64_t C : Entry.SourceCounts)
+        encodeULEB128(C, OS);
+      encodeULEB128(Entry.TlbWalkCount, OS);
+    }
+  }
+
+  return sampleprof_error::success;
+}
+
 std::error_code SampleProfileWriterExtBinaryBase::writeOneSection(
     SecType Type, uint32_t LayoutIdx, const SampleProfileMap &ProfileMap) {
   // The setting of SecFlagCompress should happen before markSectionStart.
@@ -468,6 +514,10 @@ std::error_code SampleProfileWriterExtBinaryBase::writeOneSection(
     if (auto EC = writeProfileSymbolListSection())
       return EC;
     break;
+  case SecLoadProfile:
+    if (auto EC = writeLoadProfileSection(ProfileMap))
+      return EC;
+    break;
   default:
     if (auto EC = writeCustomSection(Type))
       return EC;
@@ -497,6 +547,8 @@ std::error_code SampleProfileWriterExtBinary::writeDefaultLayout(
   if (auto EC = writeOneSection(SecFuncOffsetTable, 3, ProfileMap))
     return EC;
   if (auto EC = writeOneSection(SecFuncMetadata, 6, ProfileMap))
+    return EC;
+  if (auto EC = writeOneSection(SecLoadProfile, 7, ProfileMap))
     return EC;
   return sampleprof_error::success;
 }
@@ -538,6 +590,8 @@ std::error_code SampleProfileWriterExtBinary::writeCtxSplitLayout(
   if (auto EC = writeOneSection(SecProfileSymbolList, 6, ProfileMap))
     return EC;
   if (auto EC = writeOneSection(SecFuncMetadata, 7, ProfileMap))
+    return EC;
+  if (auto EC = writeOneSection(SecLoadProfile, 8, ProfileMap))
     return EC;
 
   return sampleprof_error::success;

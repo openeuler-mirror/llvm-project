@@ -18,7 +18,6 @@
 #include <utility>
 
 cl::opt<std::string> OutputFilename("output", cl::value_desc("output"),
-                                    cl::Required,
                                     cl::desc("Output profile file"));
 static cl::alias OutputA("o", cl::desc("Alias for --output"),
                          cl::aliasopt(OutputFilename));
@@ -166,6 +165,9 @@ void ProfileGeneratorBase::write(std::unique_ptr<SampleProfileWriter> Writer,
 }
 
 void ProfileGeneratorBase::write() {
+  if (OutputFilename.empty()) {
+    exitWithError("no output file specified. Use --output or --spe-out.");
+  }
   auto WriterOrErr = SampleProfileWriter::create(OutputFilename, OutputFormat);
   if (std::error_code EC = WriterOrErr.getError())
     exitWithError(EC, OutputFilename);

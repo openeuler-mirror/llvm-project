@@ -21,6 +21,7 @@ namespace llvm {
 
 class Function;
 class FunctionPass;
+class ModulePass;
 class Pass;
 
 //===----------------------------------------------------------------------===//
@@ -193,6 +194,15 @@ FunctionPass *createNaryReassociatePass();
 // LoopDataPrefetch - Perform data prefetching in loops.
 //
 FunctionPass *createLoopDataPrefetchPass();
+
+FunctionPass *createUniversalDataPrefetchPass();
+
+//===----------------------------------------------------------------------===//
+//
+// UniversalPrefetchAnnotation - Write each load's sample profile onto the
+// load as !load_prof metadata.
+//
+ModulePass *createUniversalPrefetchAnnotationPass();
 
 //===----------------------------------------------------------------------===//
 //

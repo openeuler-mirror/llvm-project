@@ -185,6 +185,7 @@ tools.extend(
         "llvm-cov",
         "llvm-ctxprof-util",
         "llvm-cxxdump",
+        "llvm-create-load-profile",
         "llvm-cvtres",
         "llvm-debuginfod-find",
         "llvm-debuginfo-analyzer",
