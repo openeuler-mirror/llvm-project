@@ -17,7 +17,7 @@ def HIP12Model : SchedMachineModel {
   let LoadLatency           =   4; // Basic latency for most load instructions.
   let MispredictPenalty     =  10; // Based on ALU pipeline depth.
   let LoopMicroOpBufferSize =  16; // Based on the instruction queue size.
-  let CompleteModel = 0;
+  let CompleteModel         =   1;
 
   list<Predicate> UnsupportedFeatures = !listconcat(SVE2Unsupported.F,
                                                     PAUnsupported.F,
