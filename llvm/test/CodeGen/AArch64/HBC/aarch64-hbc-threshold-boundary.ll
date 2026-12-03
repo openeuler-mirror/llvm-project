@@ -1,6 +1,8 @@
 ; RUN: llc -O2 -mtriple=aarch64-unknown-linux-gnu -enable-hbc -biased-branch-threshold=0.9  < %s 2>&1 | FileCheck %s --check-prefix=THR09
 ; RUN: llc -O2 -mtriple=aarch64-unknown-linux-gnu -enable-hbc -biased-branch-threshold=0.75 < %s 2>&1 | FileCheck %s --check-prefix=THR075
 ; RUN: llc -O2 -mtriple=aarch64-unknown-linux-gnu -enable-hbc -biased-branch-threshold=0.5  < %s 2>&1 | FileCheck %s --check-prefix=THR05
+; RUN: llc -O2 -mtriple=aarch64-unknown-linux-gnu -enable-hbc -biased-branch-threshold=2.0  < %s 2>&1 | FileCheck %s --check-prefix=THR-NOCONVERT
+; RUN: llc -O2 -mtriple=aarch64-unknown-linux-gnu -enable-hbc -biased-branch-threshold=-1.0 < %s 2>&1 | FileCheck %s --check-prefix=THR-ALLCONVERT
 
 ; Boundary (>=) behavior of -biased-branch-threshold. The HBC pass converts a
 ; conditional branch when max(P(taken), 1-P(taken)) >= threshold.
@@ -20,14 +22,6 @@
 ;   branch_09    convert          convert          convert
 ;   branch_075   keep             convert          convert
 ;   branch_05    keep             keep             convert
-;
-; NOTE: on the MBPI-based HBC pass, @branch_09 at threshold=0.9 does NOT
-; convert, because 9/10 is not a power-of-two fraction: MBPI scales the edge
-; probability to a 2^N denominator (integer rounding), yielding Bias slightly
-; below 0.9 (0.8999999...). The extractBranchWeights-based pass reads the
-; weights directly (double 9.0/10.0 == 0.9 literal), so 0.9 >= 0.9 holds and
-; @branch_09 converts at threshold=0.9. The 0.75 (3/4) and 0.5 (1/2) cases are
-; exact power-of-two fractions and convert at the boundary on both passes.
 
 declare void @sideeffect_a(i32)
 declare void @sideeffect_b(i32)
@@ -39,6 +33,10 @@ define dso_local noundef i32 @branch_09(i32 noundef %a, i32 noundef %b) #0 !prof
 ; THR075: bc.ne
 ; THR05-LABEL: branch_09:
 ; THR05: bc.ne
+; THR-NOCONVERT-LABEL: branch_09:
+; THR-NOCONVERT-NOT: bc.ne
+; THR-ALLCONVERT-LABEL: branch_09:
+; THR-ALLCONVERT: bc.ne
 entry:
   %cmp = icmp eq i32 %a, %b
   br i1 %cmp, label %t, label %e, !prof !2
@@ -57,6 +55,10 @@ define dso_local noundef i32 @branch_075(i32 noundef %a, i32 noundef %b) #0 !pro
 ; THR075: bc.ne
 ; THR05-LABEL: branch_075:
 ; THR05: bc.ne
+; THR-NOCONVERT-LABEL: branch_075:
+; THR-NOCONVERT-NOT: bc.ne
+; THR-ALLCONVERT-LABEL: branch_075:
+; THR-ALLCONVERT: bc.ne
 entry:
   %cmp = icmp eq i32 %a, %b
   br i1 %cmp, label %t, label %e, !prof !3
@@ -75,6 +77,10 @@ define dso_local noundef i32 @branch_05(i32 noundef %a, i32 noundef %b) #0 !prof
 ; THR075-NOT: bc.ne
 ; THR05-LABEL: branch_05:
 ; THR05: bc.ne
+; THR-NOCONVERT-LABEL: branch_05:
+; THR-NOCONVERT-NOT: bc.ne
+; THR-ALLCONVERT-LABEL: branch_05:
+; THR-ALLCONVERT: bc.ne
 entry:
   %cmp = icmp eq i32 %a, %b
   br i1 %cmp, label %t, label %e, !prof !4
