@@ -17653,23 +17653,40 @@ bool AArch64TargetLowering::lowerInterleavedStoreWithShuffle(
   Type *PtrTy = SI->getPointerOperandType();
   auto *STVTy = FixedVectorType::get(SubVecTy->getElementType(), LaneLen);
 
+  // Types larger than 128 bits must be split into multiple interleaved
+  // accesses, otherwise we would end up creating an StN intrinsic with
+  // illegal vector operands.
+  unsigned NumStores = getNumInterleavedAccesses(STVTy, DL, UseScalable);
+  unsigned StoreLaneLen = LaneLen / NumStores;
+  auto *StoreVTy =
+      FixedVectorType::get(SubVecTy->getElementType(), StoreLaneLen);
+
   Value *BaseAddr = SI->getPointerOperand();
   Function *StNFunc = getStructuredStoreFunction(
-      SI->getModule(), MaxSupportedFactor, UseScalable, STVTy, PtrTy);
+      SI->getModule(), MaxSupportedFactor, UseScalable, StoreVTy, PtrTy);
   for (unsigned N = 0; N < (Factor / MaxSupportedFactor); N++) {
-    SmallVector<Value *, 5> Ops;
-    for (unsigned OpIdx = 0; OpIdx < MaxSupportedFactor; OpIdx++)
-      Ops.push_back(Shuffles[N * MaxSupportedFactor + OpIdx]);
+    for (unsigned StoreCount = 0; StoreCount < NumStores; StoreCount++) {
+      SmallVector<Value *, 5> Ops;
+      for (unsigned OpIdx = 0; OpIdx < MaxSupportedFactor; OpIdx++) {
+        Value *V = Shuffles[N * MaxSupportedFactor + OpIdx];
+        if (StoreLaneLen != LaneLen)
+          V = Builder.CreateShuffleVector(
+              V, createSequentialMask(StoreCount * StoreLaneLen, StoreLaneLen,
+                                      0));
+        Ops.push_back(V);
+      }
 
-    if (N > 0) {
-      // We will compute the pointer operand of each store from the original
-      // base address using GEPs. Cast the base address to a pointer to the
-      // scalar  element type.
-      BaseAddr = Builder.CreateConstGEP1_32(
-          SubVecTy->getElementType(), BaseAddr, LaneLen * MaxSupportedFactor);
+      if (N != 0 || StoreCount != 0) {
+        // We will compute the pointer operand of each store from the original
+        // base address using GEPs. Cast the base address to a pointer to the
+        // scalar  element type.
+        BaseAddr = Builder.CreateConstGEP1_32(
+            SubVecTy->getElementType(), BaseAddr,
+            StoreLaneLen * MaxSupportedFactor);
+      }
+      Ops.push_back(Builder.CreateBitCast(BaseAddr, PtrTy));
+      Builder.CreateCall(StNFunc, Ops);
     }
-    Ops.push_back(Builder.CreateBitCast(BaseAddr, PtrTy));
-    Builder.CreateCall(StNFunc, Ops);
   }
   return true;
 }
