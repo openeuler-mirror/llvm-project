@@ -214,15 +214,26 @@ bool AArch64BiasedBranchOpt::runOnMachineFunction(MachineFunction &MF) {
 
       MachineBasicBlock *TargetMBB = TII->getBranchDestBlock(MI);
       BranchProbability TakenProb = MBPI.getEdgeProbability(&MBB, TargetMBB);
-      double PTaken =
-          (double)TakenProb.getNumerator() / TakenProb.getDenominator();
-      double Bias = std::max(PTaken, 1.0 - PTaken);
-      LLVM_DEBUG(dbgs() << ": Bias=" << Bias << " P(taken)=" << PTaken << "\n");
-      if (Bias < BiasedBranchThreshold)
+      // Compare in the native fixed-point domain of BranchProbability rather
+      // than converting to double, to avoid precision loss on non-power-of-two
+      // ratios (e.g. 9/10 -> 0.8999999... as a double).
+      //
+      // Clamp the threshold to [0, 1]: BranchProbability::getBranchProbability
+      // requires Numerator <= Denominator and rejects negative values (the
+      // double is cast to uint64_t), so an out-of-range threshold (> 1.0 or
+      // < 0.0) would otherwise trip the assert / invoke UB. > 1.0 means "never
+      // convert" and <= 0.0 means "always convert", matching the old
+      // double-comparison semantics.
+      double ClampedThreshold =
+          std::clamp(static_cast<double>(BiasedBranchThreshold), 0.0, 1.0);
+      BranchProbability ThresholdProb = BranchProbability::getBranchProbability(
+          static_cast<uint64_t>(ClampedThreshold * BranchProbability::getDenominator()),
+          BranchProbability::getDenominator());
+      bool ShouldConvert =
+          TakenProb >= ThresholdProb || TakenProb.getCompl() >= ThresholdProb;
+      if (!ShouldConvert)
         continue;
 
-      LLVM_DEBUG(dbgs() << ": Bias=" << Bias << " P(taken)=" << PTaken
-                        << " -> HBC\n");
       LLVM_DEBUG(dbgs() << ": Old MI: ");
       LLVM_DEBUG(MI.dump());
       const DebugLoc &DL = MI.getDebugLoc();
