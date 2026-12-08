@@ -248,10 +248,9 @@ static bool isReInterleaveMask(ShuffleVectorInst *SVI, unsigned &Factor,
   }
 
   if (InterleaveWithShuffles) {
-    unsigned VF = SVI->getShuffleMask().size();
     for (unsigned i = 1; MaxFactor * i <= 16; i *= 2) {
       Factor = i * MaxFactor;
-      if (Factor < VF && SVI->isInterleave(Factor))
+      if (SVI->isInterleave(Factor))
         return true;
     }
   }
@@ -474,7 +473,7 @@ bool InterleavedAccessImpl::lowerInterleavedStore(
   // Check if the shufflevector is RE-interleave shuffle.
   unsigned Factor;
   if (!isReInterleaveMask(SVI, Factor, MaxFactor,
-                          TLI->isProfitableToInterleaveWithGatherScatter()))
+                          TLI->hasInterleaveWithGatherScatter()))
     return false;
 
   LLVM_DEBUG(dbgs() << "IA: Found an interleaved store: " << *SI << "\n");

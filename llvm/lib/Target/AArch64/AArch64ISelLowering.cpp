@@ -17372,12 +17372,10 @@ bool AArch64TargetLowering::lowerInterleavedStore(StoreInst *SI,
                                                   ShuffleVectorInst *SVI,
                                                   unsigned Factor) const {
 
-  if (isProfitableToInterleaveWithGatherScatter() &&
-      Factor > getMaxSupportedInterleaveFactor())
-    return lowerInterleavedStoreWithShuffle(SI, SVI, Factor);
+  assert(Factor >= 2 && "Invalid interleave factor");
 
-  assert(Factor >= 2 && Factor <= getMaxSupportedInterleaveFactor() &&
-         "Invalid interleave factor");
+  if (Factor > getMaxSupportedInterleaveFactor())
+    return lowerInterleavedStoreWithShuffle(SI, SVI, Factor);
 
   auto *VecTy = cast<FixedVectorType>(SVI->getType());
   assert(VecTy->getNumElements() % Factor == 0 && "Invalid interleaved store");
@@ -17556,7 +17554,7 @@ bool AArch64TargetLowering::lowerInterleavedStoreWithShuffle(
 
   unsigned LaneLen = VecTy->getNumElements() / Factor;
   Type *EltTy = VecTy->getElementType();
-  auto *SubVecTy = FixedVectorType::get(EltTy, Factor);
+  auto *SubVecTy = FixedVectorType::get(EltTy, LaneLen);
 
   const DataLayout &DL = SI->getModule()->getDataLayout();
   bool UseScalable;
@@ -17572,16 +17570,43 @@ bool AArch64TargetLowering::lowerInterleavedStoreWithShuffle(
     return false;
 
   std::deque<Value *> Shuffles;
-  Shuffles.push_back(SVI);
+  // If Only one operand is there in root shuffle.
+  if (isa<PoisonValue>(SVI->getOperand(1)) &&
+      SVI->getType() == SVI->getOperand(0)->getType()) {
+    Value *Op0 = SVI->getOperand(0);
+    Shuffles.push_back(dyn_cast<Value>(Op0));
+  } else
+    Shuffles.push_back(SVI);
   unsigned ConcatLevel = Factor;
+  unsigned ConcatElt = Factor * LaneLen;
   // Getting all the interleaved operands.
   while (ConcatLevel > 1) {
     unsigned InterleavedOperands = Shuffles.size();
-    for (unsigned i = 0; i < InterleavedOperands; i++) {
-      ShuffleVectorInst *SFL = dyn_cast<ShuffleVectorInst>(Shuffles.front());
+    for (unsigned Ops = 0; Ops < InterleavedOperands; Ops++) {
+      auto *V = Shuffles.front();
+      Shuffles.pop_front();
+      if (isa<ConstantAggregateZero, PoisonValue>(V)) {
+        VectorType *Ty = cast<VectorType>(V->getType());
+        auto *HalfTy = VectorType::getHalfElementsVectorType(Ty);
+        Value *SplitValue = nullptr;
+        if (isa<ConstantAggregateZero>(V))
+          SplitValue = ConstantAggregateZero::get(HalfTy);
+        else
+          SplitValue = PoisonValue::get(HalfTy);
+
+        Shuffles.push_back(SplitValue);
+        Shuffles.push_back(SplitValue);
+        continue;
+      }
+      if (V->getType() == SubVecTy) {
+        Shuffles.push_back(V);
+        continue;
+      }
+      ShuffleVectorInst *SFL = dyn_cast<ShuffleVectorInst>(V);
       if (!SFL)
         return false;
-      Shuffles.pop_front();
+      if (SVI != SFL && !SFL->isIdentityMask(SFL->getShuffleMask(), ConcatElt))
+        return false;
 
       Value *Op0 = SFL->getOperand(0);
       Value *Op1 = SFL->getOperand(1);
@@ -17590,28 +17615,35 @@ bool AArch64TargetLowering::lowerInterleavedStoreWithShuffle(
       Shuffles.push_back(dyn_cast<Value>(Op1));
     }
     ConcatLevel >>= 1;
+    ConcatElt >>= 1;
   }
 
   IRBuilder<> Builder(SI);
   auto Mask = createInterleaveMask(LaneLen, 2);
   SmallVector<int, 16> UpperHalfMask(LaneLen), LowerHalfMask(LaneLen);
-  for (unsigned i = 0; i < LaneLen; i++) {
-    LowerHalfMask[i] = Mask[i];
-    UpperHalfMask[i] = Mask[i + LaneLen];
+  for (unsigned Idx = 0; Idx < LaneLen; Idx++) {
+    LowerHalfMask[Idx] = Mask[Idx];
+    UpperHalfMask[Idx] = Mask[Idx + LaneLen];
   }
 
   unsigned InterleaveFactor = Factor >> 1;
   while (InterleaveFactor >= MaxSupportedFactor) {
     std::deque<Value *> ShufflesIntermediate;
     ShufflesIntermediate.resize(Factor);
-    for (unsigned j = 0; j < Factor; j += (InterleaveFactor * 2)) {
-      for (unsigned i = 0; i < InterleaveFactor; i++) {
+    for (unsigned Idx = 0; Idx < Factor; Idx += (InterleaveFactor * 2)) {
+      for (unsigned GroupIdx = 0; GroupIdx < InterleaveFactor; GroupIdx++) {
+        assert(Shuffles[Idx + GroupIdx]->getType() == SubVecTy &&
+               Shuffles[Idx + GroupIdx + InterleaveFactor]->getType() ==
+                   SubVecTy &&
+               "Type of interleaving candidates are not matching\n");
         auto *Shuffle = Builder.CreateShuffleVector(
-            Shuffles[i + j], Shuffles[i + j + InterleaveFactor], LowerHalfMask);
-        ShufflesIntermediate[i + j] = Shuffle;
+            Shuffles[Idx + GroupIdx],
+            Shuffles[Idx + GroupIdx + InterleaveFactor], LowerHalfMask);
+        ShufflesIntermediate[Idx + GroupIdx] = Shuffle;
         Shuffle = Builder.CreateShuffleVector(
-            Shuffles[i + j], Shuffles[i + j + InterleaveFactor], UpperHalfMask);
-        ShufflesIntermediate[i + j + InterleaveFactor] = Shuffle;
+            Shuffles[Idx + GroupIdx],
+            Shuffles[Idx + GroupIdx + InterleaveFactor], UpperHalfMask);
+        ShufflesIntermediate[Idx + GroupIdx + InterleaveFactor] = Shuffle;
       }
     }
     Shuffles = ShufflesIntermediate;
@@ -17621,23 +17653,40 @@ bool AArch64TargetLowering::lowerInterleavedStoreWithShuffle(
   Type *PtrTy = SI->getPointerOperandType();
   auto *STVTy = FixedVectorType::get(SubVecTy->getElementType(), LaneLen);
 
+  // Types larger than 128 bits must be split into multiple interleaved
+  // accesses, otherwise we would end up creating an StN intrinsic with
+  // illegal vector operands.
+  unsigned NumStores = getNumInterleavedAccesses(STVTy, DL, UseScalable);
+  unsigned StoreLaneLen = LaneLen / NumStores;
+  auto *StoreVTy =
+      FixedVectorType::get(SubVecTy->getElementType(), StoreLaneLen);
+
   Value *BaseAddr = SI->getPointerOperand();
   Function *StNFunc = getStructuredStoreFunction(
-      SI->getModule(), MaxSupportedFactor, UseScalable, STVTy, PtrTy);
-  for (unsigned i = 0; i < (Factor / MaxSupportedFactor); i++) {
-    SmallVector<Value *, 5> Ops;
-    for (unsigned j = 0; j < MaxSupportedFactor; j++)
-      Ops.push_back(Shuffles[i * MaxSupportedFactor + j]);
+      SI->getModule(), MaxSupportedFactor, UseScalable, StoreVTy, PtrTy);
+  for (unsigned N = 0; N < (Factor / MaxSupportedFactor); N++) {
+    for (unsigned StoreCount = 0; StoreCount < NumStores; StoreCount++) {
+      SmallVector<Value *, 5> Ops;
+      for (unsigned OpIdx = 0; OpIdx < MaxSupportedFactor; OpIdx++) {
+        Value *V = Shuffles[N * MaxSupportedFactor + OpIdx];
+        if (StoreLaneLen != LaneLen)
+          V = Builder.CreateShuffleVector(
+              V, createSequentialMask(StoreCount * StoreLaneLen, StoreLaneLen,
+                                      0));
+        Ops.push_back(V);
+      }
 
-    if (i > 0) {
-      // We will compute the pointer operand of each store from the original
-      // base address using GEPs. Cast the base address to a pointer to the
-      // scalar  element type.
-      BaseAddr = Builder.CreateConstGEP1_32(
-          SubVecTy->getElementType(), BaseAddr, LaneLen * MaxSupportedFactor);
+      if (N != 0 || StoreCount != 0) {
+        // We will compute the pointer operand of each store from the original
+        // base address using GEPs. Cast the base address to a pointer to the
+        // scalar  element type.
+        BaseAddr = Builder.CreateConstGEP1_32(
+            SubVecTy->getElementType(), BaseAddr,
+            StoreLaneLen * MaxSupportedFactor);
+      }
+      Ops.push_back(Builder.CreateBitCast(BaseAddr, PtrTy));
+      Builder.CreateCall(StNFunc, Ops);
     }
-    Ops.push_back(Builder.CreateBitCast(BaseAddr, PtrTy));
-    Builder.CreateCall(StNFunc, Ops);
   }
   return true;
 }

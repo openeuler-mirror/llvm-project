@@ -705,9 +705,7 @@ public:
 
   bool hasPairedLoad(EVT LoadedType, Align &RequiredAligment) const override;
 
-  bool isProfitableToInterleaveWithGatherScatter() const override {
-    return true;
-  }
+  bool hasInterleaveWithGatherScatter() const override { return true; }
 
   unsigned getMaxSupportedInterleaveFactor() const override { return 4; }
 

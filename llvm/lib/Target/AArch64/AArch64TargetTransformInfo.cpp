@@ -4058,21 +4058,13 @@ InstructionCost AArch64TTIImpl::getInterleavedMemoryOpCost(
       VectorType::get(VecVTy->getElementType(),
                       VecVTy->getElementCount().divideCoefficientBy(Factor));
 
-  if (TLI->isProfitableToInterleaveWithGatherScatter() &&
-      Opcode == Instruction::Store && (0 == Factor % MaxSupportedFactor) &&
-      Factor > MaxSupportedFactor) {
+  if (TLI->hasInterleaveWithGatherScatter() && Opcode == Instruction::Store &&
+      (0 == Factor % MaxSupportedFactor) && Factor > MaxSupportedFactor) {
     isInterleaveWithShuffle = true;
-    SmallVector<int, 16> Mask;
-    // preparing interleave Mask.
-    for (unsigned i = 0; i < VecVTy->getElementCount().getKnownMinValue() / 2;
-         i++) {
-      for (unsigned j = 0; j < 2; j++)
-        Mask.push_back(j * Factor + i);
-    }
 
     NumLoadStores = Factor / MaxSupportedFactor;
     ShuffleCost =
-        (Factor * getShuffleCost(TargetTransformInfo::SK_Splice, VecVTy, Mask,
+        (Factor * getShuffleCost(TargetTransformInfo::SK_Splice, VecVTy, {},
                                  CostKind, 0, SubVecTy));
   }
 
