@@ -1,0 +1,305 @@
+# RUN: llc -mtriple=aarch64-linux-gnu -mattr=+sve,+sve2 -mcpu=hip12 -run-pass=aarch64-expand-pseudo -verify-machineinstrs %s -o - | FileCheck %s
+
+# Regression test for the mov->movprfx forward scan in AArch64ExpandPseudo.
+#
+# When a `mov zD, zS` (ORR_ZZZ with both sources equal) is followed by a
+# destructive SVE/SVE2 instruction that uses zD as both the tied def and the
+# destructive operand, the forward scan rewrites the pair into a bundled
+# `movprfx zD, zS; <destructive> zD, ...`. The build switch must reproduce
+# *every* operand of the original destructive instruction, including the
+# trailing rotate/immediate operand carried by FCADD_ZPmZ, CPY_ZPmI
+# and CMLA_ZZZ/SQRDCMLAH_ZZZ.
+#
+# Before the fix the rotate/imm operand was dropped for these opcodes (because
+# they were grouped with instructions that have no such operand), producing
+# "Too few operands" / miscompiled code. Each case below checks that the
+# rotate/imm operand survives the rewrite with its original value.
+
+--- |
+  target triple = "aarch64-linux-gnu"
+
+  define void @fcadd_h() nounwind { ret void }
+  define void @fcadd_s() nounwind { ret void }
+  define void @fcadd_d() nounwind { ret void }
+
+  define void @cpy_b() nounwind { ret void }
+  define void @cpy_h() nounwind { ret void }
+  define void @cpy_s() nounwind { ret void }
+  define void @cpy_d() nounwind { ret void }
+
+  define void @cmla_b() nounwind { ret void }
+  define void @cmla_h() nounwind { ret void }
+  define void @cmla_s() nounwind { ret void }
+  define void @cmla_d() nounwind { ret void }
+
+  define void @sqrdcmlah_b() nounwind { ret void }
+  define void @sqrdcmlah_h() nounwind { ret void }
+  define void @sqrdcmlah_s() nounwind { ret void }
+  define void @sqrdcmlah_d() nounwind { ret void }
+...
+---
+name:            fcadd_h
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$p0' }
+  - { reg: '$z1' }
+body:             |
+  bb.0:
+    liveins: $z3, $p0, $z1
+    ; CHECK-LABEL: name: fcadd_h
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = FCADD_ZPmZ_H $p0, internal killed $z0, $z1, 90
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = FCADD_ZPmZ_H $p0, $z0, $z1, 90
+    RET_ReallyLR implicit $z0
+...
+---
+name:            fcadd_s
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$p0' }
+  - { reg: '$z1' }
+body:             |
+  bb.0:
+    liveins: $z3, $p0, $z1
+    ; CHECK-LABEL: name: fcadd_s
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = FCADD_ZPmZ_S $p0, internal killed $z0, $z1, 270
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = FCADD_ZPmZ_S $p0, $z0, $z1, 270
+    RET_ReallyLR implicit $z0
+...
+---
+name:            fcadd_d
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$p0' }
+  - { reg: '$z1' }
+body:             |
+  bb.0:
+    liveins: $z3, $p0, $z1
+    ; CHECK-LABEL: name: fcadd_d
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = FCADD_ZPmZ_D $p0, internal killed $z0, $z1, 90
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = FCADD_ZPmZ_D $p0, $z0, $z1, 90
+    RET_ReallyLR implicit $z0
+...
+---
+name:            cpy_b
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$p0' }
+body:             |
+  bb.0:
+    liveins: $z3, $p0
+    ; CHECK-LABEL: name: cpy_b
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = CPY_ZPmI_B internal killed $z0, $p0, 7, 8
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = CPY_ZPmI_B $z0, $p0, 7, 8
+    RET_ReallyLR implicit $z0
+...
+---
+name:            cpy_h
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$p0' }
+body:             |
+  bb.0:
+    liveins: $z3, $p0
+    ; CHECK-LABEL: name: cpy_h
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = CPY_ZPmI_H internal killed $z0, $p0, -3, 8
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = CPY_ZPmI_H $z0, $p0, -3, 8
+    RET_ReallyLR implicit $z0
+...
+---
+name:            cpy_s
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$p0' }
+body:             |
+  bb.0:
+    liveins: $z3, $p0
+    ; CHECK-LABEL: name: cpy_s
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = CPY_ZPmI_S internal killed $z0, $p0, 100, 0
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = CPY_ZPmI_S $z0, $p0, 100, 0
+    RET_ReallyLR implicit $z0
+...
+---
+name:            cpy_d
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$p0' }
+body:             |
+  bb.0:
+    liveins: $z3, $p0
+    ; CHECK-LABEL: name: cpy_d
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = CPY_ZPmI_D internal killed $z0, $p0, -128, 0
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = CPY_ZPmI_D $z0, $p0, -128, 0
+    RET_ReallyLR implicit $z0
+...
+---
+name:            cmla_b
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$z1' }
+  - { reg: '$z2' }
+body:             |
+  bb.0:
+    liveins: $z3, $z1, $z2
+    ; CHECK-LABEL: name: cmla_b
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = CMLA_ZZZ_B internal killed $z0, $z1, $z2, 90
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = CMLA_ZZZ_B $z0, $z1, $z2, 90
+    RET_ReallyLR implicit $z0
+...
+---
+name:            cmla_h
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$z1' }
+  - { reg: '$z2' }
+body:             |
+  bb.0:
+    liveins: $z3, $z1, $z2
+    ; CHECK-LABEL: name: cmla_h
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = CMLA_ZZZ_H internal killed $z0, $z1, $z2, 180
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = CMLA_ZZZ_H $z0, $z1, $z2, 180
+    RET_ReallyLR implicit $z0
+...
+---
+name:            cmla_s
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$z1' }
+  - { reg: '$z2' }
+body:             |
+  bb.0:
+    liveins: $z3, $z1, $z2
+    ; CHECK-LABEL: name: cmla_s
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = CMLA_ZZZ_S internal killed $z0, $z1, $z2, 270
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = CMLA_ZZZ_S $z0, $z1, $z2, 270
+    RET_ReallyLR implicit $z0
+...
+---
+name:            cmla_d
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$z1' }
+  - { reg: '$z2' }
+body:             |
+  bb.0:
+    liveins: $z3, $z1, $z2
+    ; CHECK-LABEL: name: cmla_d
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = CMLA_ZZZ_D internal killed $z0, $z1, $z2, 0
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = CMLA_ZZZ_D $z0, $z1, $z2, 0
+    RET_ReallyLR implicit $z0
+...
+---
+name:            sqrdcmlah_b
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$z1' }
+  - { reg: '$z2' }
+body:             |
+  bb.0:
+    liveins: $z3, $z1, $z2
+    ; CHECK-LABEL: name: sqrdcmlah_b
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = SQRDCMLAH_ZZZ_B internal killed $z0, $z1, $z2, 90
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = SQRDCMLAH_ZZZ_B $z0, $z1, $z2, 90
+    RET_ReallyLR implicit $z0
+...
+---
+name:            sqrdcmlah_h
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$z1' }
+  - { reg: '$z2' }
+body:             |
+  bb.0:
+    liveins: $z3, $z1, $z2
+    ; CHECK-LABEL: name: sqrdcmlah_h
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = SQRDCMLAH_ZZZ_H internal killed $z0, $z1, $z2, 180
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = SQRDCMLAH_ZZZ_H $z0, $z1, $z2, 180
+    RET_ReallyLR implicit $z0
+...
+---
+name:            sqrdcmlah_s
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$z1' }
+  - { reg: '$z2' }
+body:             |
+  bb.0:
+    liveins: $z3, $z1, $z2
+    ; CHECK-LABEL: name: sqrdcmlah_s
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = SQRDCMLAH_ZZZ_S internal killed $z0, $z1, $z2, 270
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = SQRDCMLAH_ZZZ_S $z0, $z1, $z2, 270
+    RET_ReallyLR implicit $z0
+...
+---
+name:            sqrdcmlah_d
+tracksRegLiveness: true
+liveins:
+  - { reg: '$z3' }
+  - { reg: '$z1' }
+  - { reg: '$z2' }
+body:             |
+  bb.0:
+    liveins: $z3, $z1, $z2
+    ; CHECK-LABEL: name: sqrdcmlah_d
+    ; CHECK: $z0 = MOVPRFX_ZZ $z3
+    ; CHECK-NOT: ORR_ZZZ
+    ; CHECK: $z0 = SQRDCMLAH_ZZZ_D internal killed $z0, $z1, $z2, 0
+    $z0 = ORR_ZZZ $z3, $z3
+    $z0 = SQRDCMLAH_ZZZ_D $z0, $z1, $z2, 0
+    RET_ReallyLR implicit $z0
+...

@@ -2677,9 +2677,6 @@ bool AArch64ExpandPseudo::optimizeMI(MachineInstr &MI, MachineInstr &DefUseMI,
     case AArch64::FADDP_ZPmZZ_H:
     case AArch64::FADDP_ZPmZZ_S:
     case AArch64::FADDP_ZPmZZ_D:
-    case AArch64::FCADD_ZPmZ_H:
-    case AArch64::FCADD_ZPmZ_S:
-    case AArch64::FCADD_ZPmZ_D:
     case AArch64::FMAXNMP_ZPmZZ_H:
     case AArch64::FMAXNMP_ZPmZZ_S:
     case AArch64::FMAXNMP_ZPmZZ_D:
@@ -2714,6 +2711,14 @@ bool AArch64ExpandPseudo::optimizeMI(MachineInstr &MI, MachineInstr &DefUseMI,
           .addReg(DefUseMI.getOperand(DOPIdx).getReg(), RegState::Kill)
           .add(DefUseMI.getOperand(SrcIdx));
       break;
+    case AArch64::FCADD_ZPmZ_H:
+    case AArch64::FCADD_ZPmZ_S:
+    case AArch64::FCADD_ZPmZ_D:
+      DOP.add(DefUseMI.getOperand(PredIdx))
+          .addReg(DefUseMI.getOperand(DOPIdx).getReg(), RegState::Kill)
+          .add(DefUseMI.getOperand(SrcIdx))
+          .add(DefUseMI.getOperand(SrcIdx + 1));
+      break;
     case AArch64::SQABS_ZPmZ_B:
     case AArch64::SQABS_ZPmZ_H:
     case AArch64::SQABS_ZPmZ_S:
@@ -2722,10 +2727,6 @@ bool AArch64ExpandPseudo::optimizeMI(MachineInstr &MI, MachineInstr &DefUseMI,
     case AArch64::SQNEG_ZPmZ_H:
     case AArch64::SQNEG_ZPmZ_S:
     case AArch64::SQNEG_ZPmZ_D:
-    case AArch64::CPY_ZPmI_B:
-    case AArch64::CPY_ZPmI_H:
-    case AArch64::CPY_ZPmI_S:
-    case AArch64::CPY_ZPmI_D:
     case AArch64::FCPY_ZPmI_H:
     case AArch64::FCPY_ZPmI_S:
     case AArch64::FCPY_ZPmI_D:
@@ -2742,6 +2743,15 @@ bool AArch64ExpandPseudo::optimizeMI(MachineInstr &MI, MachineInstr &DefUseMI,
       DOP.addReg(DefUseMI.getOperand(DOPIdx).getReg(), RegState::Kill)
           .add(DefUseMI.getOperand(PredIdx))
           .add(DefUseMI.getOperand(SrcIdx));
+      break;
+    case AArch64::CPY_ZPmI_B:
+    case AArch64::CPY_ZPmI_H:
+    case AArch64::CPY_ZPmI_S:
+    case AArch64::CPY_ZPmI_D:
+      DOP.addReg(DefUseMI.getOperand(DOPIdx).getReg(), RegState::Kill)
+          .add(DefUseMI.getOperand(PredIdx))
+          .add(DefUseMI.getOperand(SrcIdx))
+          .add(DefUseMI.getOperand(SrcIdx + 1));
       break;
     case AArch64::SABALB_ZZZ_D:
     case AArch64::SABALB_ZZZ_H:
@@ -2796,10 +2806,6 @@ bool AArch64ExpandPseudo::optimizeMI(MachineInstr &MI, MachineInstr &DefUseMI,
     case AArch64::SQCADD_ZZI_H:
     case AArch64::SQCADD_ZZI_S:
     case AArch64::SQCADD_ZZI_D:
-    case AArch64::CMLA_ZZZ_B:
-    case AArch64::CMLA_ZZZ_H:
-    case AArch64::CMLA_ZZZ_S:
-    case AArch64::CMLA_ZZZ_D:
     case AArch64::SMLALB_ZZZ_H:
     case AArch64::SMLALB_ZZZ_S:
     case AArch64::SMLALB_ZZZ_D:
@@ -2824,10 +2830,6 @@ bool AArch64ExpandPseudo::optimizeMI(MachineInstr &MI, MachineInstr &DefUseMI,
     case AArch64::SQDMLSLBT_ZZZ_H:
     case AArch64::SQDMLSLBT_ZZZ_S:
     case AArch64::SQDMLSLBT_ZZZ_D:
-    case AArch64::SQRDCMLAH_ZZZ_B:
-    case AArch64::SQRDCMLAH_ZZZ_H:
-    case AArch64::SQRDCMLAH_ZZZ_S:
-    case AArch64::SQRDCMLAH_ZZZ_D:
     case AArch64::SQDMLALB_ZZZ_H:
     case AArch64::SQDMLALB_ZZZ_S:
     case AArch64::SQDMLALB_ZZZ_D:
@@ -2938,6 +2940,19 @@ bool AArch64ExpandPseudo::optimizeMI(MachineInstr &MI, MachineInstr &DefUseMI,
       DOP.addReg(DefUseMI.getOperand(DOPIdx).getReg(), RegState::Kill)
           .add(DefUseMI.getOperand(SrcIdx))
           .add(DefUseMI.getOperand(Src2Idx));
+      break;
+    case AArch64::CMLA_ZZZ_B:
+    case AArch64::CMLA_ZZZ_H:
+    case AArch64::CMLA_ZZZ_S:
+    case AArch64::CMLA_ZZZ_D:
+    case AArch64::SQRDCMLAH_ZZZ_B:
+    case AArch64::SQRDCMLAH_ZZZ_H:
+    case AArch64::SQRDCMLAH_ZZZ_S:
+    case AArch64::SQRDCMLAH_ZZZ_D:
+      DOP.addReg(DefUseMI.getOperand(DOPIdx).getReg(), RegState::Kill)
+          .add(DefUseMI.getOperand(SrcIdx))
+          .add(DefUseMI.getOperand(Src2Idx))
+          .add(DefUseMI.getOperand(Src2Idx + 1));
       break;
     // 4-source no-predicate: (Zda, $_Zda, Zn, Zm, imm/iop).
     case AArch64::CDOT_ZZZ_S:
