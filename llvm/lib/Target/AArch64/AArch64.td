@@ -842,7 +842,6 @@ include "AArch64SchedNeoverseN1.td"
 include "AArch64SchedNeoverseN2.td"
 include "AArch64SchedNeoverseV1.td"
 include "AArch64SchedNeoverseV2.td"
-include "AArch64SchedHIP12.td"
 
 def TuneA35     : SubtargetFeature<"a35", "ARMProcFamily", "CortexA35",
                                 "Cortex-A35 ARM processors">;
@@ -1683,7 +1682,7 @@ def : ProcessorModel<"thunderx3t110", ThunderX3T110Model,
                      ProcessorFeatures.ThunderX3T110, [TuneThunderX3T110]>;
 def : ProcessorModel<"tsv110", TSV110Model, ProcessorFeatures.TSV110,
                      [TuneTSV110]>;
-def : ProcessorModel<"hip12", HIP12Model, ProcessorFeatures.HIP12,
+def : ProcessorModel<"hip12", NeoverseV2Model, ProcessorFeatures.HIP12,
                      [TuneHIP12]>;
 
 // Support cyclone as an alias for apple-a7 so we can still LTO old bitcode.
