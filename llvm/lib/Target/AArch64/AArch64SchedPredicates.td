@@ -240,6 +240,12 @@ def RegExtendedFn     : TIIPredicate<"hasExtendedReg",
                                            CheckNot<CheckZeroOperand<3>>>>],
                                        MCReturnStatement<FalsePred>>>;
 def RegExtendedPred   : MCSchedPredicate<RegExtendedFn>;
+def IsExtWorXPred     : MCSchedPredicate<
+                          CheckAny<
+                            [CheckExtUXTW,
+                             CheckExtSXTW,
+                             CheckExtUXTX,
+                             CheckExtSXTX]>>;
 
 // Identify arithmetic and logic instructions with a shifted register.
 def RegShiftedFn      : TIIPredicate<"hasShiftedReg",
