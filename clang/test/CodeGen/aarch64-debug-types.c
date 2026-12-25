@@ -1,3 +1,5 @@
+// REQUIRES: aarch64-registered-target
+
 // RUN:  %clang_cc1 -triple aarch64-none-linux-gnu -target-feature +neon  -target-feature +fp8 \
 // RUN:  -emit-llvm -o - %s -debug-info-kind=limited 2>&1 | FileCheck %s
 #include<arm_neon.h>
